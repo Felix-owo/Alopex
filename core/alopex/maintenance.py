@@ -1,4 +1,4 @@
-"""环境与reference构建事务、Doctor固定路线和原始输入自检。"""
+"""Environment and reference build transactions, fixed Doctor routes, and raw-input checks."""
 from __future__ import annotations
 
 import sys
@@ -67,7 +67,7 @@ from .runtime import effective_cpu_count
 
 
 def begin_reference_build(reference: Path, output: Path, annotation: Path | None = None) -> None:
-    """工具启动前绑定实际FASTA/FAI及可选GTF，供完成边界复核，非额外运行gate。"""
+    """Bind the actual FASTA, FAI, and optional GTF before tools start so completion can recheck those inputs."""
     ref = reference.resolve()
     payload = {"reference": reference_sequence_identity(ref), "fasta_state": list(_reference_file_state(ref))}
     if annotation is not None:
@@ -78,7 +78,7 @@ def begin_reference_build(reference: Path, output: Path, annotation: Path | None
 
 def seal_reference_component(reference: Path, kind: str, *, build_input: Path | None = None,
                              root: Path | None = None) -> None:
-    """在现有构建事务内、完整文件组安装后写最后标记，失败由该事务恢复。"""
+    """Write the final marker after all files are installed within the existing recoverable build transaction."""
     identity = reference_sequence_identity(reference) if kind != "fasta" else None
     if kind != "fasta":
         if build_input is None:
@@ -88,7 +88,7 @@ def seal_reference_component(reference: Path, kind: str, *, build_input: Path | 
             raise ValueError("reference changed during component build")
     receipt = reference_binding_path(reference, kind, root=root)
     with checked_fasta_index(reference) if kind == "fasta" else nullcontext():
-        # fasta重建时旧receipt已由组装事务撤销；只在此边界计算每个新工件的一次完整hash。
+        # FASTA assembly has already invalidated the old receipt. Compute a complete digest of each new artifact once at this boundary.
         files = {os.path.relpath(p, receipt.parent): _reference_file_record(p)
                  for p in reference_component_files(reference, kind, root)}
     if kind.startswith("bismark-"):
@@ -123,10 +123,10 @@ def seal_downstream_reference_bindings(reference: Path, annotation: Path, tss: P
 
 
 def relocate_downstream_bindings(reference: Path, tss: Path, cpg: Path) -> None:
-    """只在持锁Doctor自身rename后刷新ctime，不重复哈希已验证的同inode工件。
+    """Refresh ctime only after Doctor renames the already verified file under its lock. The inode's content digest remains valid.
 
-    输入/结果在事务期间禁止外部原位改写；该边界与发布硬链接的ctime处理一致，
-    不承诺识别任意并发、同inode等长且恢复mtime的外部篡改。
+    Keep transaction inputs and outputs free of external in-place writes under the same contract as hardlink publication.
+    Arbitrary concurrent same-inode changes that restore mtime and preserve length are outside this verification boundary.
     """
     identity = reference_sequence_identity(reference)
     for path, kind in ((tss, "tss"), (cpg, "single-cpg")):
@@ -142,17 +142,17 @@ def relocate_downstream_bindings(reference: Path, tss: Path, cpg: Path) -> None:
         if current[:4] != record["state"][:4]:
             raise ValueError(f"downstream artifact changed across owned rename: {path}")
         record["state"] = current
-        # 标准构建候选使用tss.bed等内部名称；同inode rename后同步正式basename，保原内容摘要。
+        # Name build candidates with internal basenames such as tss.bed. Update to the public basename after a same-inode rename and retain its content digest.
         payload["files"] = {path.name: record}
         atomic_write_json(receipt, payload)
 
 
 def import_reference_binding(reference: Path, kind: str, *, root: Path | None = None,
                              artifact: Path | None = None, annotation: Path | None = None) -> None:
-    """接收已封存组件：全内容核对成功后仅刷新目标文件系统状态，不重签科学身份。
+    """Accept sealed components by verifying their full contents and refreshing only the target filesystem state.
 
-    必须已有 producer 回执；缺失、错代或任何 digest 不符均拒绝，不能据此批准旧索引。
-    跨平台索引格式是否可用另由目标平台的实际小数据比对验收。
+    Require the producer receipt and reject missing, mismatched-generation, or mismatched-digest receipts.
+    Validate cross-platform index compatibility separately by aligning a small dataset on the destination platform.
     """
     if artifact is None:
         receipt = reference_binding_path(reference, kind, root=root)
@@ -173,7 +173,7 @@ def import_reference_binding(reference: Path, kind: str, *, root: Path | None = 
 
 
 def write_envs_section_spec(envs_path: str | Path, role: str, destination: str | Path) -> Path:
-    """导出原生安装规格；默认频道由 Doctor 的空 CONDA_CHANNELS 禁用。"""
+    """Export a native installation spec. Doctor disables default channels with an empty CONDA_CHANNELS."""
     from ruamel.yaml import YAML
 
     section = dict(envs_section(envs_path, role))
@@ -182,7 +182,7 @@ def write_envs_section_spec(envs_path: str | Path, role: str, destination: str |
         not isinstance(channel, str) or not channel.strip() for channel in channels
     ):
         raise ValueError(f"environment role {role!r} requires explicit channels")
-    # nodefaults 是频道策略，不是下载地址；Conda 的新版 YAML 入口会把它当作频道。
+    # nodefaults expresses channel policy. New Conda YAML readers can interpret it as a channel address.
     section["channels"] = [channel for channel in channels if channel != "nodefaults"]
     if not section["channels"]:
         raise ValueError(f"environment role {role!r} has no package channel")
@@ -203,7 +203,7 @@ def record_environment_identity(
     spec_name: str,
     spec_sha256: str,
 ) -> Mapping[str, object]:
-    """为一个 Conda prefix 记录最小的受管环境契约（spec 身份为逻辑名+section SHA）。"""
+    """Record the managed-environment contract for a Conda prefix using the logical name and section digest."""
 
     prefix_path = Path(prefix).expanduser().resolve()
     if not prefix_path.is_dir():
@@ -235,7 +235,7 @@ RELEASE_ROLES = ("control", "biscuit", "bismark", "rastair", "notebook")
 
 
 def finalize_release(release_s: str, release_id: str, expected_subdir: str) -> None:
-    """为一个完整构建的 release 写出 0o444 的 release manifest（提交前最后一步）。"""
+    """Write the read-only 0o444 release manifest as the final step before committing a complete build."""
     release_path = Path(release_s).expanduser().absolute()
     if release_path.name != release_id:
         raise ValueError(f"release id/path mismatch: {release_id} != {release_path.name}")
@@ -267,7 +267,7 @@ def finalize_release(release_s: str, release_id: str, expected_subdir: str) -> N
 
 
 def publish_release(current_s: str, target_s: str) -> None:
-    """以临时 symlink + 一次 os.replace 原子切换 conda/current（唯一 COMMIT 点）。"""
+    """Atomically switch conda/current by replacing it with a temporary symlink at the commit point."""
     current = Path(current_s).expanduser().absolute()
     target = Path(target_s).expanduser().resolve(strict=True)
     if not target.is_dir():
@@ -287,7 +287,7 @@ def publish_release(current_s: str, target_s: str) -> None:
 
 
 def _check_installed_environment(prefix: Path, role: str, expected_subdir: str, envs_path: str) -> None:
-    """只读核对已安装包；不导入目标环境的科学、绘图或 Notebook 模块。"""
+    """Check installed packages without loading their scientific, plotting, or notebook modules."""
     from conda.models.match_spec import MatchSpec
     from conda.models.version import VersionSpec
     from email.parser import BytesHeaderParser
@@ -310,8 +310,8 @@ def _check_installed_environment(prefix: Path, role: str, expected_subdir: str, 
 
     records: dict[str, dict[str, Any]] = {}
     native = False
-    # 包记录在共享文件系统上逐个同步读取会累积 I/O 等待；有界重叠读取，
-    # 按原枚举顺序消费全部记录，保留坏 JSON、重复包和未请求包的平台拒绝。
+    # Overlap a bounded number of package-record reads to reduce shared-filesystem latency.
+    # Consume them in original enumeration order and retain rejection of invalid JSON, duplicate packages, and unexpected package platforms.
     with os.scandir(managed_path(prefix / "conda-meta")) as entries, ThreadPoolExecutor(
         max_workers=min(4, effective_cpu_count())
     ) as reader:
@@ -335,10 +335,10 @@ def _check_installed_environment(prefix: Path, role: str, expected_subdir: str, 
     marker_environment = default_environment()
     marker_environment.update(python_version=python_short, python_full_version=python_version)
     normalize = lambda value: re.sub(r"[-_.]+", "-", value).lower()
-    # Python 包可能由 pip 安装或覆盖；有效版本来自 dist-info，不由残留 Conda 记录代替。
+    # Packages can be installed or replaced by pip. Use dist-info for the effective Python version even when older Conda records remain.
     python_distributions = {name: name for name in (
-        "anndata", "backports.zstd", "h5py", "ipykernel", "jupyterlab", "numba", "numpy", "packaging", "pandas",
-        "pyyaml", "scikit-learn", "seaborn", "jsonschema", "snakemake",
+        "anndata", "backports.zstd", "h5py", "ipykernel", "ipython", "jupyterlab", "numba", "numpy",
+        "packaging", "pandas", "pyyaml", "scikit-learn", "scipy", "seaborn", "jsonschema", "snakemake",
         "snakemake-executor-plugin-slurm", "pip", "pysam", "cutadapt", "multiqc",
         "rich", "psutil", "conda", "conda-libmamba-solver",
     )}
@@ -392,7 +392,7 @@ def _check_installed_environment(prefix: Path, role: str, expected_subdir: str, 
 
 
 def validate_release(current_s: str, expected_subdir: str, envs_path: str, *, installed: bool = False) -> None:
-    """只读校验 current 指针、release manifest、role prefix 与 envs section SHA 契约。"""
+    """Validate the current pointer, release manifest, role prefix, and environment-section SHA without writes."""
     current = Path(current_s).expanduser().absolute()
     if not current.is_symlink():
         raise ValueError(f"current is not a symlink: {current}")
@@ -420,7 +420,7 @@ def validate_release(current_s: str, expected_subdir: str, envs_path: str, *, in
         if not isinstance(record, dict) or record.get("relative_path") != role:
             raise ValueError(f"{role} release record is invalid")
         recorded_resolved = record.get("resolved_prefix")
-        # producer 已保存解析后的绝对路径；再次 resolve 会掩盖原目录被换成链接的漂移。
+        # The producer stored resolved absolute paths. Resolving them again could hide a directory that was replaced by a symlink.
         if (not isinstance(recorded_resolved, str)
                 or not Path(recorded_resolved).is_absolute()
                 or Path(recorded_resolved) != prefix):
@@ -436,7 +436,7 @@ def validate_release(current_s: str, expected_subdir: str, envs_path: str, *, in
 
 
 def environment_is_reusable(prefix_s: str, role: str, envs_path: str) -> None:
-    """判断既有 prefix 可否复用：身份记录存在、role 匹配且 envs section SHA 未变。"""
+    """Allow prefix reuse only with an existing identity record, matching role, and unchanged environment-section SHA."""
     environment = read_environment_identity(prefix_s)
     if environment.get("role") != role:
         raise ValueError(f"{role} environment identity role mismatch")
@@ -468,7 +468,7 @@ def _gtf_attributes(raw: str) -> dict[str, str]:
 
 
 _GENCODE_RELEASES = {"hg38": ("GRCh38.p14", "48"), "mm10": ("GRCm38.p6", "M25")}
-# 官方 CHR / PRI 完整 GTF 解压后的 SHA-256，两个版本的主核基因与 TSS 坐标逐项一致。
+# SHA-256 of the decompressed official CHR and PRI GTFs. They agree at every primary nuclear gene and TSS coordinate.
 _GENCODE_ANNOTATION_SHA256 = {
     "94fac30910407d25e0a261b278a2fdce09e79f91d53e72dd3e56b21bc3ead557": "hg38",
     "0bc33e92c494f98f0ad91b0c4cde56f7caafe8e62d270a9f8554d0991765a155": "hg38",
@@ -478,7 +478,7 @@ _GENCODE_ANNOTATION_SHA256 = {
 
 
 def _gencode_rows(annotation: Path, species: str | None) -> Iterator[tuple[int, str]]:
-    """读取同一发行版与组装的 GTF 记录，保留物理行号。"""
+    """Read GTF records for the same release and assembly, preserving physical line numbers."""
     if species is not None and species not in _GENCODE_RELEASES:
         raise ValueError(f"unsupported standard species: {species}")
     expected = _GENCODE_RELEASES.values() if species is None else [_GENCODE_RELEASES[species]]
@@ -519,7 +519,7 @@ def _host_contig_lengths(records, species: str | None) -> dict[str, int]:
 
 def _gencode_tss(annotation: Path, species: str | None,
                  contig_lengths: Mapping[str, int]) -> Iterator[tuple[str, str, str, int]]:
-    """按原注释顺序给出主核蛋白编码基因及其链定向的 BED 边界。"""
+    """Return primary nuclear protein-coding genes in annotation order, with strand-oriented BED boundaries."""
     seen_genes: set[str] = set()
     for line_number, raw in _gencode_rows(annotation, species):
         if "\x00" in raw:
@@ -555,7 +555,7 @@ def _gencode_tss(annotation: Path, species: str | None,
 
 
 def _annotation_species(records, species: str | None) -> str | None:
-    """用完整主染色体长度识别标准组装，区域参考沿用调用者的物种。"""
+    """Identify standard assemblies by all primary chromosome lengths. Use the caller's species for a regional reference."""
     observed = {name: length for name, length, *_ in records}
     for standard, primary in _PRIMARY_CONTIGS.items():
         if all(observed.get(name) == length for name, length in primary):
@@ -567,7 +567,7 @@ def _annotation_species(records, species: str | None) -> str | None:
 
 def validate_gencode_annotation(annotation: Path | None, species: str | None, reference: Path,
                                 verified_sha256: str | None = None) -> None:
-    """已核验的官方全文摘要确定注释来源。其他可用源与构建共用基因及表头检查。"""
+    """Recognize official annotation sources by their verified full-content digests, and apply the same gene and header checks to other sources."""
     records = read_fasta_index(Path(f"{reference.resolve()}.fai"))
     species = _annotation_species(records, species)
     assembly = _GENCODE_ANNOTATION_SHA256.get(verified_sha256)
@@ -589,10 +589,10 @@ def build_downstream_references(
     tss_bed: str | Path,
     single_cpg_bed: str | Path,
 ) -> Mapping[str, object]:
-    """构建 TSS bins 与 SingleCpG 使用的双链位点 BED。
+    """Build the TSS bins and the strand-paired reference BED for SingleCpG.
 
-    CpG BED 为 BED3、0-based half-open，每条 interval 覆盖 CpG 二核苷酸 ``[C, G+1)``，
-    因此两条链上报出的胞嘧啶坐标都落入同一个矩阵特征。
+    The CpG reference uses BED3 and zero-based half-open intervals. Each interval spans the dinucleotide [C, G+1),
+    placing reported cytosines from both strands in the same feature.
     """
 
     reference = Path(fasta).expanduser().resolve()
@@ -638,7 +638,7 @@ def build_downstream_references(
                         bin_start = bin_end - 20
                     if bin_start < 0 or bin_end > contig_lengths[chrom]:
                         continue
-                    # 同一基因组区间可属于多个gene的不同offset；不能按坐标删掉这些观测。
+                    # A genomic interval can occur at different offsets in multiple genes. Retain each observation.
                     region = f"{chrom}:{bin_start}-{bin_end}"
                     output.write(
                         f"{chrom}\t{bin_start}\t{bin_end}\t{region}\t.\t{strand}\t"
@@ -686,7 +686,7 @@ def build_downstream_references(
         if cpg_count == 0:
             raise ValueError(f"reference produced no CpG sites: {reference}")
 
-        # 换成员前先验证构建输入仍同代；外层Doctor持有可恢复发布事务。
+        # Verify that the build inputs still match before replacing members. Doctor's surrounding transaction handles recovery.
         with publication_locks(locks):
             _downstream_build_inputs(reference, annotation, binding_input)
             require_distinct_paths(members, label=path_label)
@@ -694,7 +694,7 @@ def build_downstream_references(
                 receipt.unlink(missing_ok=True)
             os.replace(tss_tmp, tss)
             os.replace(cpg_tmp, cpg)
-            # 不区分大小写的文件系统上，首次写出后才能按 inode 识别原先均不存在的别名。
+            # On case-insensitive filesystems, write the first file before comparing inodes for previously nonexistent aliases.
             require_distinct_paths(members, label=path_label)
             seal_downstream_reference_bindings(reference, annotation, tss, cpg, binding_input)
     finally:
@@ -719,7 +719,7 @@ def _source_spike_bases(name: str, fasta: Path) -> bytes:
         if not handle.readline().startswith(b">"):
             raise ValueError(f"missing {name} FASTA header: {fasta}")
         bases = bytearray()
-        # 误选整份宿主 FASTA 时也只读取一条对照所需的空间。
+        # Read only enough sequence for one control, even if a full host FASTA is supplied by mistake.
         for line in iter(lambda: handle.readline(SPIKE_CONTIGS[name] + 2), b""):
             bases.extend(line.rstrip(b"\r\n"))
             if len(bases) > SPIKE_CONTIGS[name]:
@@ -728,7 +728,7 @@ def _source_spike_bases(name: str, fasta: Path) -> bytes:
 
 
 def append_spikein_contigs(lambda_fasta: Path, puc19_fasta: Path, target_fasta: Path) -> None:
-    """两份对照均匹配固定序列后，再写入临时组装。"""
+    """Check both controls against their fixed sequences before writing either to temporary staging."""
     controls = [(name, _source_spike_bases(name, path))
                 for name, path in (("lambda", lambda_fasta), ("pUC19", puc19_fasta))]
     with target_fasta.open("ab") as handle:
@@ -738,8 +738,8 @@ def append_spikein_contigs(lambda_fasta: Path, puc19_fasta: Path, target_fasta: 
                 handle.write(sequence[offset : offset + 60] + b"\n")
 
 
-# NCBI GRCh38 analysis-set CEN/PAR/WGS 与 GRC exclusions 的保留序列子集。
-# 原始坐标/内容SHA及稳定来源见 ANALYSIS_PARAMETERS；BED0/half-open，长度不变。
+# Retained-sequence subset for NCBI GRCh38 analysis-set CEN/PAR/WGS and GRC exclusions.
+# See ANALYSIS_PARAMETERS for original coordinates, content digests, and stable sources. Use zero-based half-open BED coordinates with unchanged sequence lengths.
 _ANALYSIS_MASK_INTERVALS = {
     "hg38": {
         "chr5": (
@@ -840,7 +840,7 @@ _ANALYSIS_MASK_INTERVALS = {
 
 
 def _reference_mask_blocks(species: str, fasta: Path, record: tuple[str, int, int, int, int], intervals):
-    """按 FAI 定位官方 analysis-set 区间，保留原 FASTA 换行及所有坐标（BED0）。"""
+    """Locate official analysis-set intervals through the FAI while preserving FASTA line breaks and BED0 coordinates."""
     name, length, offset, line_bases, line_width = record
     if length != dict(managed_alignment_contigs(species)).get(name):
         raise ValueError(f"analysis masking requires standard {species} contig {name}")
@@ -859,10 +859,10 @@ def _reference_mask_blocks(species: str, fasta: Path, record: tuple[str, int, in
 
 
 def mask_analysis_reference(species: str, fasta: Path) -> None:
-    """仅修改 Doctor 未提交的候选 FASTA；等长屏蔽官方 analysis-set 区间。
+    """Apply a length-preserving mask to official analysis-set intervals in Doctor's uncommitted candidate FASTA.
 
-    PAR 的可比对同源信号保留在 X，不能再解释为 X 独有覆盖。mm10 PAR
-    含 gap/序列差异，不宣称 X/Y 整段逐碱基相同或全部信号可无损回收。
+    Alignable PAR homology remains on X and can include Y-derived signal. The mm10 PAR
+    contains gaps and sequence differences that prevent assuming exact basewise identity or lossless recovery of all signal.
     https://www.ncbi.nlm.nih.gov/grc/human （GRCh38 PAR1/PAR2）
     https://www.ncbi.nlm.nih.gov/grc/mouse （GRCm38 PAR）
     """
@@ -871,7 +871,7 @@ def mask_analysis_reference(species: str, fasta: Path) -> None:
     records = read_fasta_index(Path(str(fasta) + ".fai"))
     verify_fasta_layout(fasta, records)
     by_name = {row[0]: row for row in records}
-    # 所有目标区间写前验证；只改碱基、不改布局，原 FAI 仍精确有效。
+    # Validate every interval before writing. Change bases only, keeping the file layout and FAI valid.
     blocks = []
     for name, intervals in _ANALYSIS_MASK_INTERVALS[species].items():
         if name not in by_name:
@@ -887,7 +887,7 @@ def mask_analysis_reference(species: str, fasta: Path) -> None:
 
 
 def fai_contract_check(mode: str, label: str, fai: Path, fasta: Path) -> bool:
-    """核对 FAI 布局、宿主范围与组装顺序、analysis-set mask 及两条对照的内容。"""
+    """Verify FAI layout, host scope and assembly order, the analysis-set mask, and both control sequences."""
     required = managed_alignment_contigs(label) if mode == "assembled" and label in MANAGED_CONTIGS else None
     try:
         records = read_fasta_index(fai)
@@ -913,10 +913,10 @@ def fai_contract_check(mode: str, label: str, fai: Path, fasta: Path) -> bool:
 
 
 def rebuild_source_fai(label: str, fasta: Path, samtools: str) -> int:
-    """仅验证成功且输入未更换时，才将同卷私有候选发布为 source FAI。"""
+    """Publish the same-volume private candidate as the source FAI only after validation and an input identity recheck."""
     target = Path(str(fasta) + ".fai")
     state = _reference_file_state(fasta)
-    # 用私有目录，让 samtools 按当前 umask 创建索引，并在同一挂载点原子替换。
+    # Use a private directory so samtools can create the index under the current umask. Replace atomically on the same mount.
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".source-fai.") as stage:
         candidate = Path(stage) / target.name
         status = subprocess.run([samtools, "faidx", "--fai-idx", candidate,
@@ -930,11 +930,11 @@ def rebuild_source_fai(label: str, fasta: Path, samtools: str) -> int:
         if _reference_file_state(fasta) != state:
             raise RuntimeError(f"source FASTA changed while building its index: {fasta}")
         os.replace(candidate, target)
-        _fsync_directory(target.parent, strict=True)
+        _fsync_directory(target.parent)
     return 0
 
 
-# Doctor 维护：测试路线和 fixture
+# Doctor test routes and fixtures
 
 DEFAULT_ROUTE = "hg38-cabernet-bismark"
 
@@ -957,7 +957,7 @@ TEST_ROUTES: dict[str, dict[str, str]] = {
 
 
 def resolve_route(route: str) -> str:
-    """返回具体 route id；空值与 auto 应用隐式默认。"""
+    """Return the concrete route ID. Empty or auto values select the implicit default."""
     name = str(route or "").strip()
     if name == "auto" or not name:
         return DEFAULT_ROUTE
@@ -967,9 +967,9 @@ def resolve_route(route: str) -> str:
 
 
 def apply_common_route_config(cfg: dict[str, Any], route_id: str) -> None:
-    """把 route 定义的分析子集应用到目标 config（各消费者共享的唯一实现）。
+    """Apply the route's analysis subset to the target configuration through one shared implementation.
 
-    写出前合并内置默认，保证合成的项目/运行时 config 总是完整可校验。
+    Merge built-in defaults before writing fully validatable project and runtime configuration.
     """
     meta = TEST_ROUTES[resolve_route(route_id)]
     cfg["species"] = meta["species"]
@@ -991,10 +991,10 @@ def apply_common_route_config(cfg: dict[str, Any], route_id: str) -> None:
 
 
 def synthesize_route_config(source: Path, destination: Path, route: str) -> None:
-    """把项目 config 与 route 覆盖合成为 test 模式 effective config。"""
+    """Combine project configuration and route overrides into the effective test-mode configuration."""
     import yaml
 
-    # Doctor 也必须先拒绝重复键/非法源配置，不能先覆盖路线再把错误输入洗成合法配置。
+    # Validate the source configuration and reject duplicate keys before applying route overrides.
     cfg = load_project_config(source)
     apply_common_route_config(cfg, resolve_route(route))
 
@@ -1031,7 +1031,7 @@ def _benchmark_fastq_pairs(r1: Path, r2: Path) -> Iterable[tuple[bytes, bytes]]:
 
 
 def validate_benchmark(root: Path, manifest_path: Path) -> None:
-    """核对真实抽样的文件身份、逐记录配对、来源序号与当前 fixture schema；运行时不访问 HPC。"""
+    """Verify sampled file identities, paired records, source ordinals, and fixture schema without runtime HPC access."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != BENCHMARK_SCHEMA_VERSION or manifest.get("benchmark_id") != BENCHMARK_ID:
         raise ValueError("Unsupported Doctor benchmark schema/id")
@@ -1081,7 +1081,7 @@ def _write_benchmark_fastqs(project: Path, stem: str, pairs: Sequence[tuple[str,
 
 
 def stage_benchmark_supplement(project: Path, reference: Path, label: str, route: str) -> dict[str, object]:
-    """为真实抽样补充明确命名的合成对照、重复/CpH，原始记录不改写。"""
+    """Supplement real samples with explicitly named synthetic controls, duplicates, and CpH records while retaining the original records."""
     backend = TEST_ROUTES[route]["methylation_backend"]
     samtools = PIPELINE_ROOT / "conda/current" / backend / "bin/samtools"
     fasta = subprocess.check_output([str(samtools), "faidx", str(reference), "chrM", "lambda", "pUC19"], text=True)
@@ -1123,7 +1123,7 @@ def stage_benchmark_supplement(project: Path, reference: Path, label: str, route
 
 
 def stage_taps_truth(project: Path, reference: Path) -> None:
-    """从固定参考窗口生成独立 TAPS 双链/重叠/重复/9 bp gap 真值 FASTQ，不复用转化文库 fixture。"""
+    """Generate independent TAPS truth FASTQs for both strands, overlaps, duplicates, and a 9 bp gap from fixed reference windows."""
     samtools = PIPELINE_ROOT / "conda/current/rastair/bin/samtools"
     text = subprocess.check_output([str(samtools), "faidx", str(reference), "chr1:1000001-1006000", "lambda", "pUC19"], text=True)
     sequences: dict[str, str] = {}
@@ -1171,7 +1171,7 @@ def stage_taps_truth(project: Path, reference: Path) -> None:
 
 
 def verify_taps_truth(project: Path) -> None:
-    """核对独立 TAPS FASTQ 真值、BAM 保留、对照分母和 sealed 交付的边界。"""
+    """Check independent TAPS FASTQ truth, BAM retention, control denominators, and sealed delivery boundaries."""
     truth = json.loads((project / "04_logs/taps_truth.json").read_text())
     with (project / "03_results/QC_Results/sample_manifest.tsv").open() as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
@@ -1204,7 +1204,7 @@ def verify_taps_truth(project: Path) -> None:
 
 
 def stage_route_config(project: Path, reference: Path, route: str) -> None:
-    """由 Doctor 在独立项目内统一配置环境已准备好的路线、真实抽样及显式合成补充。"""
+    """Have Doctor prepare a ready test route, sampled reads, and explicit synthetic additions in an isolated project."""
     import yaml
 
     route_id = resolve_route(route)
@@ -1267,7 +1267,7 @@ def _benchmark_cpg_metrics(path: Path) -> dict[str, dict[str, int]]:
 
 
 def verify_route_outputs(project: Path, benchmark_path: Path, route: str) -> None:
-    """核对多 cell 的拆分/过滤守恒、实际宿主和对照 CpG及密封交付，保存可追溯回归报告。"""
+    """Validate conservation across cell splitting and filtering, host and control CpGs, and sealed delivery. Save a traceable report."""
     if route not in TEST_ROUTES:
         raise ValueError(f"unsupported route: {route}")
     benchmark = json.loads(benchmark_path.read_text())

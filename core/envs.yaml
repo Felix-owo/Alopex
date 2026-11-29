@@ -88,6 +88,7 @@ notebook:
   - anndata>=0.10,<0.11
   - backports.zstd>=1.8,<2
   - ipykernel
+  - ipython>=9,<10
   - jupyterlab
   - matplotlib-base>=3.9,<4
   - numba>=0.61,<0.63
@@ -98,5 +99,6 @@ notebook:
   - h5py>=3.11,<4
   - pyyaml>=6,<7
   - scikit-learn>=1.5,<2
+  - scipy>=1.14.1,<1.15
   - seaborn>=0.13,<0.14
   - zstd>=1.5,<2

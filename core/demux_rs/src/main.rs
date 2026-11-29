@@ -1,4 +1,4 @@
-//! 解复用入口、共享记录类型与孔板处理；Droplet阶段实现由职责模块承载。
+//! Demultiplexing entrypoint, shared record types, and plate processing. Submodules handle Droplet stages.
 mod barcode_map;
 mod cli;
 mod compression;
@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 static DNA_NATIVE_TABLE: OnceLock<[u8; 256]> = OnceLock::new();
 static DNA_BISULFITE_TABLE: OnceLock<[u8; 256]> = OnceLock::new();
 
-const ME_SEQ: &[u8] = b"AGATGTGTATAAGAGACAG";
+const ME_SEQ: &[u8; 19] = b"AGATGTGTATAAGAGACAG";
 const LEN_GAP_AFTER_ME: usize = 9;
 const MIN_R1_LEN: usize = 20;
 const DEFAULT_CHUNK_SIZE: usize = 20_000;
@@ -555,6 +555,7 @@ enum TerminalFate {
     Short,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ProcResult<'a> {
     trim_start: usize,
     category: &'a str,
@@ -569,13 +570,6 @@ impl<'a> ProcResult<'a> {
             category: "unmatched",
             is_valid: false,
             fate: TerminalFate::Unmatched,
-        }
-    }
-
-    fn cross_layout_ambiguous() -> Self {
-        Self {
-            fate: TerminalFate::Ambiguous,
-            ..Self::unmatched()
         }
     }
 
@@ -928,7 +922,7 @@ fn bucket_key_for_result(result: &ProcResult<'_>) -> BucketKey {
 }
 
 fn init_tables() {
-    DNA_NATIVE_TABLE.get_or_init(|| {
+    let native = DNA_NATIVE_TABLE.get_or_init(|| {
         let mut table = [0u8; 256];
         for (idx, value) in table.iter_mut().enumerate() {
             *value = (idx as u8).to_ascii_uppercase();
@@ -936,10 +930,7 @@ fn init_tables() {
         table
     });
     DNA_BISULFITE_TABLE.get_or_init(|| {
-        let mut table = [0u8; 256];
-        for (idx, value) in table.iter_mut().enumerate() {
-            *value = idx as u8;
-        }
+        let mut table = *native;
         table[b'G' as usize] = b'A';
         table[b'g' as usize] = b'A';
         table
@@ -1496,13 +1487,66 @@ mod tests {
                     anchor.remove(8);
                 }
                 let read = [b"ACGTACGT".as_slice(), &anchor, b"NNNNNNNNN", b"GACTACGT"].concat();
-                let assigned = match_dna_read(&read, &index, lut, 0).unwrap();
+                let assigned = process_read(&read, std::slice::from_ref(&index), lut, 0);
                 assert!(assigned.is_valid);
                 assert_eq!(
                     &read[assigned.trim_start..],
                     b"GACTACGT",
                     "insertion={insertion}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn plate_me_requires_a_unique_insert_boundary_at_a_supported_barcode() {
+        init_tables();
+        let index = BarcodeIndex::from_barcodes(["TTACCGAC".to_owned()], 8);
+        for lut in [DNA_NATIVE_TABLE.get().unwrap(), DNA_BISULFITE_TABLE.get().unwrap()] {
+            for spacer in [b"".as_slice(), b"TTT".as_slice()] {
+                // A later exact ME belongs to the insert. The on-layout ME has a two-base deletion.
+                let mut anchor = ME_SEQ.to_vec();
+                anchor.drain(7..9);
+                let read = [b"TTACCGAC", spacer, &anchor, b"NNNNNNNNN", ME_SEQ].concat();
+                let hit = process_read(&read, std::slice::from_ref(&index), lut, spacer.len());
+                assert!(hit.is_valid);
+                assert_eq!(&read[hit.trim_start..], ME_SEQ);
+            }
+            // An internal deletion near the end can also pass the fixed-length mismatch test.
+            let mut anchor = ME_SEQ.to_ascii_lowercase();
+            anchor.remove(16);
+            let read = [b"TTACCGAC".as_slice(), &anchor, b"NNNNNNNNN", b"TCAA"].concat();
+            let hit = process_read(&read, std::slice::from_ref(&index), lut, 0);
+            assert!(hit.is_valid);
+            assert_eq!(&read[hit.trim_start..], b"TCAA");
+
+            // The final ME base could be substituted or deleted. Either choice costs one edit.
+            let read = [b"TTACCGAC".as_slice(), &ME_SEQ[..18], b"NNNNNNNNN", b"TCAA"].concat();
+            let hit = process_read(&read, std::slice::from_ref(&index), lut, 0);
+            assert_eq!(hit.fate, TerminalFate::Ambiguous);
+        }
+    }
+
+    #[test]
+    fn plate_me_compares_scores_across_barcode_lengths_and_rejects_tied_wells() {
+        init_tables();
+        let lut = DNA_NATIVE_TABLE.get().unwrap();
+        for (short, long, observed, expected) in [
+            ("GTCATCGT", "CGTCTTCGTA", "CGTCTTCGTA", TerminalFate::DnaAssigned),
+            ("ACGTACGT", "GTACGTACGT", "TACGTACGT", TerminalFate::Ambiguous),
+        ] {
+            let short_index = BarcodeIndex::from_barcodes([short.to_owned()], 8);
+            let long_index = BarcodeIndex::from_barcodes([long.to_owned()], 10);
+            let mut indices = [short_index, long_index];
+            let read = [observed.as_bytes(), ME_SEQ, b"NNNNNNNNN", b"TCAA"].concat();
+            for _ in 0..2 {
+                let result = process_read(&read, &indices, lut, 0);
+                assert_eq!(result.fate, expected);
+                if result.is_valid {
+                    assert_eq!(result.category, long);
+                    assert_eq!(&read[result.trim_start..], b"TCAA");
+                }
+                indices.reverse();
             }
         }
     }
@@ -1544,13 +1588,13 @@ mod tests {
         no_insert.extend_from_slice(ME_SEQ);
         no_insert.extend_from_slice(&vec![b'N'; LEN_GAP_AFTER_ME]);
         let rejected =
-            match_dna_read(&no_insert, &index, lut, 0).expect("layout evidence should exist");
+            process_read(&no_insert, std::slice::from_ref(&index), lut, 0);
         assert!(!rejected.is_valid);
         assert_eq!(rejected.fate, TerminalFate::Unmatched);
 
         no_insert.push(b'G');
         let assigned =
-            match_dna_read(&no_insert, &index, lut, 0).expect("insert should complete layout");
+            process_read(&no_insert, std::slice::from_ref(&index), lut, 0);
         assert!(assigned.is_valid);
         assert_eq!(assigned.fate, TerminalFate::DnaAssigned);
     }

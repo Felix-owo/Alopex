@@ -1,4 +1,4 @@
-"""定位当前安装；不依赖工作目录或相邻 Pipeline。"""
+"""Find the current installation independently of the working directory or nearby pipelines."""
 import sys
 
 _LOADED_MODULE_CODE = sys._getframe().f_code

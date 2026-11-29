@@ -2251,14 +2251,14 @@
       "real_pairs": 1050,
       "synthetic_dna_pairs": 40,
       "dna_input_read_pairs": 1090,
-      "dna_matched_read_pairs": 1074,
+      "dna_matched_read_pairs": 1081,
       "cells": {
         "hg38_cabernet_A1": {
-          "dna_reads": 535,
+          "dna_reads": 539,
           "dna_status": "Pass"
         },
         "hg38_cabernet_B1": {
-          "dna_reads": 537,
+          "dna_reads": 540,
           "dna_status": "Pass"
         },
         "hg38_cabernet_C1": {

@@ -1,9 +1,10 @@
-"""将当前 Alopex 交付接入 MethylTree；不转换公开 CpG，也不修改 MethylTree。"""
+"""Expose the current Alopex delivery to MethylTree while preserving the published CpG files and MethylTree installation."""
 from __future__ import annotations
 
 import importlib.metadata
 import json
 import os
+from numbers import Integral
 from pathlib import Path
 import sys
 import uuid
@@ -17,8 +18,14 @@ from ..paths import CORE_ROOT
 _LOADED_SOURCE_CODES = capture_loaded_source_codes()
 
 
+def _count_cutoff(value, name):
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return int(value)
+
+
 def _sample_info(frame, cells, nCG_cutoff):
-    """保留原 QC 和 sealed 身份；MethylTree 的别名只改变字段名或百分比单位。"""
+    """Preserve the original QC and sealed identities. MethylTree aliases change field names or percentage units only."""
     ids = [cell["sample_id"] for cell in cells]
     frame = qc._require_exact_sample_ids(frame, ids, "MethylTree QC").copy()
     frame["sample"] = frame["Sample_ID"]
@@ -44,7 +51,7 @@ def _sample_info(frame, cells, nCG_cutoff):
     frame["lambda_nCG"] = frame["Lambda_Unique_CpG_Sites"].astype("int64")
     frame["pUC19_nCG"] = frame["pUC19_Unique_CpG_Sites"].astype("int64")
     frame["Mapping_efficiency"] = frame["Native_Mapping%"]
-    # 此处 reads 是拆分后本细胞、trimming 前的 R1 数，即 input pairs；不是文库原始总量。
+    # Here reads counts R1 records after demultiplexing and before trimming for this cell, equivalent to input pairs.
     frame["reads"] = [int(cell["cutadapt_input_pairs"]) for cell in cells]
     for column in ("native_mapping_policy", "native_mapping_unit", "methylation_backend"):
         frame[column] = [cell[column] for cell in cells]
@@ -55,7 +62,7 @@ def _sample_info(frame, cells, nCG_cutoff):
 
 
 def _write_csr_subset(source, destination, obs, provenance, before_commit):
-    """有界复制CSR及HDF5注释；不将全参考var标签或整个X载入内存。"""
+    """Copy CSR arrays and HDF5 annotations in bounded chunks, keeping the full feature labels and X out of memory."""
     import h5py
     from anndata.experimental import write_elem
     from . import matrix
@@ -91,17 +98,16 @@ def prepare_methyltree_inputs(
     nCG_cutoff: int = 100000,
     import_nCG_cutoff: int = 500000,
 ):
-    """从已完成 QC 导出全部细胞注释及所选细胞的独立、标准 backed H5AD。
+    """Export QC annotations for all cells and a standard backed H5AD for the selected cells.
 
-    先运行 qc.run_qc_processor。公开输出只读；复用标准 SingleCpG 的科学校验，
-    导出始终覆盖 06_downstream/methyltree/allCpGs.h5ad，不复用用户分析后的文件。
-    双链按已覆盖胞嘧啶 fraction 的均值合并，不改成合并计数之比；原始整数保存在已发布的四列 CpG。
+    Run qc.run_qc_processor first. Read the published outputs and reuse the scientific checks from standard SingleCpG export.
+    Write the export to 06_downstream/methyltree/allCpGs.h5ad on each run. User-annotated files serve separate analyses.
+    Merge strands by averaging observed cytosine fractions. The published four-column CpG table preserves the original counts.
     """
     import pandas as pd
 
-    for name, value in (("nCG_cutoff", nCG_cutoff), ("import_nCG_cutoff", import_nCG_cutoff)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{name} must be a nonnegative integer")
+    nCG_cutoff = _count_cutoff(nCG_cutoff, "nCG_cutoff")
+    import_nCG_cutoff = _count_cutoff(import_nCG_cutoff, "import_nCG_cutoff")
     assert_loaded_sources_current(_LOADED_SOURCE_CODES)
     run_paths = qc.build_paths(paths.project_dir)
     if run_paths.qc_results_dir != paths.qc_results_dir:
@@ -153,7 +159,6 @@ def prepare_methyltree_inputs(
             qc._atomic_write_json({"input": provenance, "h5ad": qc._published_file_binding(output),
                                    "sample_sheet": qc._published_file_binding(sample_sheet)},
                                   completion, before_commit=assert_current)
-            assert_current()
             return samples, output
         finally:
             temporary.unlink(missing_ok=True)

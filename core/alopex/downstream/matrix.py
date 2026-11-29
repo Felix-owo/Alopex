@@ -1,4 +1,4 @@
-"""可移植 H5AD/CSR：有界读取、原始整数计数和观测零/缺失语义。"""
+"""Portable H5AD and CSR I/O with bounded reads, original integer counts, and distinct observed and missing values."""
 from __future__ import annotations
 
 import sys
@@ -26,7 +26,7 @@ SINGLE_CPG_INTERVAL_CONVENTION = "half-open"
 
 
 class CSRReader:
-    """直接切片磁盘CSR，不由AnnData将整个obsm或var标签载入内存。"""
+    """Slice on-disk CSR arrays directly, keeping the full obsm and feature labels out of memory."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -54,7 +54,7 @@ class CSRReader:
                     or indices.ndim != 1 or indices.dtype.kind not in "iu" or data.shape != indices.shape):
                 raise ValueError("Invalid CSR index or data arrays")
             self.indptr = pointers[:]
-            # 相邻比较避免无符号行指针回绕；先验整数类型，SciPy 才不会截断错误列号。
+            # Compare adjacent values directly to avoid unsigned subtraction wraparound. Check integer types before SciPy can truncate invalid column indices.
             if (self.indptr[0] != 0 or np.any(self.indptr[1:] < self.indptr[:-1])
                     or int(self.indptr[-1]) != len(data)):
                 raise ValueError("Invalid CSR pointers")
@@ -77,11 +77,6 @@ class CSRReader:
             raise ValueError("CSR indices must be sorted and unique")
         return value
 
-    def iter_rows(self, size=4):
-        for start in range(0, self.n_obs, size):
-            stop = min(start + size, self.n_obs)
-            yield self.read_rows(start, stop), start, stop
-
     def feature_names(self, start=0, stop=None):
         group = self.handle["var"]
         return group[group.attrs["_index"]].asstr()[start:stop]
@@ -91,7 +86,7 @@ class CSRReader:
 
 
 class CSRWriter:
-    """增量写一个由调用方负责事务提交的标准H5AD；显式零不会被消除。"""
+    """Write a standard H5AD incrementally while preserving explicit zeros. The caller manages publication."""
 
     def __init__(self, path, obs, *, n_vars=0, uns=None):
         ad.AnnData(obs=obs, uns=uns or {}).write_h5ad(path)
@@ -104,7 +99,7 @@ class CSRWriter:
             for name, data_type in (("data", np.float32), ("indices", np.int64)):
                 self.group.create_dataset(name, (0,), maxshape=(None,), chunks=(65536,), dtype=data_type,
                                           compression="gzip", compression_opts=1, shuffle=True)
-            # 保持 dataset 打开，让 HDF5 缓存跨细胞的压缩块，关闭文件时统一刷盘。
+            # Keep the dataset open so HDF5 caches compressed chunks across cells and flushes them when the file closes.
             self.data, self.indices = self.group["data"], self.group["indices"]
             self.indptr = self.group.create_dataset("indptr", data=np.zeros(len(obs) + 1, dtype=np.int64))
             var = self.handle["var"]
@@ -134,7 +129,7 @@ class CSRWriter:
         for target, values in ((self.data, value.data), (self.indices, value.indices)):
             target.resize((stop,))
             target[self.nnz:stop] = values
-        # SciPy 可用 int32 表示单块，磁盘行指针累计的是所有细胞的观测项。
+        # SciPy can use int32 for one block. On-disk row pointers count observations across all cells.
         pointers = np.add(value.indptr[1:], self.nnz, dtype=np.int64)
         self.indptr[self.rows + 1:self.rows + value.shape[0] + 1] = pointers
         self.nnz, self.rows = stop, self.rows + value.shape[0]
@@ -144,7 +139,7 @@ class CSRWriter:
 
 
 class CpGCounts(NamedTuple):
-    """一个细胞的有序观测，共用全参考索引，保留原始整数计数。"""
+    """Ordered observations for one cell, with original integer counts and indices into the full reference."""
 
     indices: np.ndarray
     methyl: np.ndarray
@@ -206,7 +201,7 @@ def _parse_cpg_block(data, names, name_offsets, lengths, chromosome_offsets, pre
             return used, previous_chrom, remaining, 2
         if position <= previous_positions[chrom]:
             return used, previous_chrom, remaining, 3
-        # 覆盖均非负。整行可表示时，染色体、QC 分组、Gini 和 1 Mb 窗口的各个子和均可表示。
+        # Coverage is nonnegative, so representable row totals bound every chromosome, QC group, Gini, and 1 Mb subtotal.
         if coverage > remaining:
             return used, previous_chrom, remaining, 4
         remaining -= coverage
@@ -220,7 +215,7 @@ def _parse_cpg_block(data, names, name_offsets, lengths, chromosome_offsets, pre
 
 
 def read_cpg_counts(handle, path, reference, base):
-    """严格解析单细胞原始四列流，保留整数与染色体内顺序，不生成稠密数组。"""
+    """Parse one cell's four-column stream, preserving integer counts and within-chromosome order in sparse form."""
     if handle.readline().rstrip("\n") != "chrom\tpos\tmethyl\tunmethyl":
         raise ValueError(f"CpG input has an invalid header: {path}")
     encoded = [str(name).encode() for name in reference.reference_seq_name]
@@ -263,7 +258,7 @@ def read_cpg_counts(handle, path, reference, base):
 
 
 def cpg_reference(chrom_sizes, base):
-    """Canonical 全参考列布局，保留所有 contig 和实际坐标基准。"""
+    """Lay out canonical reference columns for every contig in the supplied coordinate base."""
     names = sorted(chrom_sizes)
     lengths = np.asarray([chrom_sizes[name] for name in names], dtype=np.uint64)
     return pd.DataFrame({"reference_seq_name": names, "reference_seq_length": lengths + base,
@@ -271,7 +266,7 @@ def cpg_reference(chrom_sizes, base):
 
 
 def interval_lookup(starts, ends, columns):
-    """保留参考列身份；仅对尚未按起点排列的区间作稳定排序。"""
+    """Preserve reference column IDs and use a stable sort if the intervals are out of start order."""
     if np.any(starts[1:] < starts[:-1]):
         order = np.argsort(starts, kind="stable")
         starts, ends, columns = starts[order], ends[order], columns[order]
@@ -307,7 +302,7 @@ def _region_observations(positions, methyl, coverage, starts, ends, max_end, col
 
 
 def aggregate_row(reader, row, index):
-    """返回有观测区间的列号、逐胞嘧啶平均 fraction 和 methyl 整数和，保留真实零。"""
+    """Return observed interval column IDs, mean cytosine fractions, and integer methylated counts. Preserve observed zeros."""
     reference = reader.reference
     lengths = reference.reference_seq_length.to_numpy(dtype=np.int64)
     offsets = np.r_[0, np.cumsum(lengths)]
@@ -327,7 +322,7 @@ def aggregate_row(reader, row, index):
     if not parts:
         return (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64),
                 np.empty(0, dtype=np.int64))
-    # 大多数 BED 的列按染色体成段。交错或嵌套的列仍按原列号稳定归并。
+    # Most BED columns occur in chromosome blocks. Merge interleaved or nested intervals stably by original column ID.
     parts.sort(key=lambda part: part[0][0])
     columns, fractions, methyl = (np.concatenate(items) for items in zip(*parts, strict=True))
     if np.any(columns[1:] < columns[:-1]):
@@ -340,7 +335,7 @@ def aggregate_row(reader, row, index):
 
 
 def exact_integers(values, dtype):
-    """从原文或已精确解析的整数列读取，保留有符号边界和整值十进制写法。"""
+    """Read raw or precisely parsed integers, preserving signed bounds and integral decimal spellings."""
     bounds = np.iinfo(dtype)
     if values.dtype.kind not in "iu":
         if values.dtype.kind == "f":
@@ -365,7 +360,7 @@ def exact_integers(values, dtype):
 
 
 class _BedText(TextIOBase):
-    """在 pandas 的 C 解析器截短 NUL 字段前检查解压后的原文。"""
+    """Check the decompressed text before the pandas C parser can truncate fields at a NUL byte."""
 
     def __init__(self, source, path):
         self.source = source
@@ -379,7 +374,7 @@ class _BedText(TextIOBase):
 
 
 def bed_blocks(path, columns, integer_types):
-    """按字面制表符读 BED。只有遇到非整数推断时才重读原文，避免浮点舍入。"""
+    """Read BED fields separated by literal tabs. Reread noninteger type inferences from the source text to avoid rounding."""
     options = dict(sep="\t", header=None, names=range(max(columns) + 1), usecols=list(columns),
                    index_col=False, quoting=csv.QUOTE_NONE, keep_default_na=False, chunksize=100000)
 
@@ -393,7 +388,7 @@ def bed_blocks(path, columns, integer_types):
         raw_blocks, previous_raw = None, -1
         for index, block in enumerate(blocks):
             if any(block[i].dtype.kind not in "iu" for i, name in columns.items() if name in integer_types):
-                # 第二个 reader 只取有歧义的块。两边使用相同的空行与分块规则。
+                # Read only ambiguous blocks in the second reader. Use identical blank-line and block-boundary rules.
                 if raw_blocks is None:
                     raw_blocks = open_blocks(str)
                 block = next(islice(raw_blocks, index - previous_raw - 1, None))
@@ -415,7 +410,7 @@ def bed_blocks(path, columns, integer_types):
 
 @contextmanager
 def single_cpg_writer(reader, bed, output, host_lengths):
-    """按 BED 原列序写出参考标签，提供只读区间索引，由调用线程顺序提交稀疏行。"""
+    """Write reference labels in BED order and return a read-only interval index. The calling thread writes sparse rows in order."""
     base = int(reader.uns["cpg_coordinate_base"])
     writer = CSRWriter(output, pd.DataFrame(index=reader.obs_names), uns={
         "cpg_coordinate_base": base, "cpg_interval_convention": SINGLE_CPG_INTERVAL_CONVENTION,
@@ -456,14 +451,14 @@ def single_cpg_writer(reader, bed, output, host_lengths):
 
 
 def single_cpg_row(reader, row, index, n_vars):
-    """将单细胞的区间均值编码为可按原序提交的 float32 稀疏行。"""
+    """Encode one cell's interval means as a float32 sparse row ready for ordered writing."""
     columns, fractions, _ = aggregate_row(reader, row, index)
     return sparse.csr_matrix((fractions, columns, np.asarray([0, len(columns)], dtype=np.int64)),
                              shape=(1, n_vars), dtype=np.float32)
 
 
 def update_obs(path, obs, uns=None):
-    """只更新标准obs，不读取或重写X。调用方持锁并先撤完成身份。"""
+    """Update standard obs metadata only. The caller must hold the lock and invalidate the completion identity first."""
     with h5py.File(path, "r+") as handle:
         del handle["obs"]
         write_elem(handle, "obs", obs)

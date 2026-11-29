@@ -1,4 +1,4 @@
-"""原子文件、基础内容身份及原生进程流；仅清理本次拥有的临时项。"""
+"""Atomic file operations, basic content identity, and native process streams. Clean up only temporary files owned by this run."""
 from __future__ import annotations
 
 import sys
@@ -18,7 +18,7 @@ import stat
 import subprocess
 import threading
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -26,10 +26,10 @@ from pathlib import Path
 def iter_tree_files(
     root: Path, *, exclude_names: Collection[str] = (), exclude_paths: Collection[Path] = (),
 ) -> Iterator[Path]:
-    """枚举非目录成员，不沿目录链接递归；扫描失败须阻止清单被当作完整结果。
+    """Enumerate nondirectory entries without traversing directory symlinks. Propagate scan failures so incomplete inventories cannot be published.
 
-    rglob会吞掉目录扫描错误；身份、输入和完整复制不能把不可读分支当作空目录。
-    排除生成物在进入目录前生效，目录句柄在返回成员前关闭。
+    rglob can hide scan errors. Identity checks, input discovery, and complete copies must reject unreadable branches.
+    Exclude generated directories before entering them and close directory handles before yielding entries.
     """
     pending = [Path(root)]
     excluded = frozenset(exclude_names)
@@ -56,13 +56,13 @@ def iter_tree_files(
 
 
 def sha256_bytes(data: bytes) -> str:
-    """返回内存字节串的 SHA-256 摘要。"""
+    """Return the SHA-256 digest of an in-memory byte string."""
 
     return hashlib.sha256(data).hexdigest()
 
 
 def require_distinct_paths(paths: Iterable[Path], *, label: str) -> None:
-    """已存在的文件按 inode 识别别名，待创建的文件按解析后的路径识别。"""
+    """Identify aliases by inode for existing files and by resolved path for files awaiting creation."""
     seen = set()
     for path in paths:
         try:
@@ -78,7 +78,7 @@ def require_distinct_paths(paths: Iterable[Path], *, label: str) -> None:
 
 @contextmanager
 def publication_locks(paths: set[Path]):
-    """按 inode 顺序加锁；持久锁文件使共享目的地的写者只在提交期间串行。"""
+    """Acquire locks in inode order. Persistent lock files serialize writes to shared targets only during commit."""
     with ExitStack() as stack:
         descriptors = {}
         for path in paths:
@@ -94,7 +94,7 @@ def publication_locks(paths: set[Path]):
 
 
 def sha256_file(path: str | Path, *, chunk_size: int = 4 * 1024 * 1024) -> str:
-    """流式计算单个文件的 SHA-256。"""
+    """Stream one file to compute its SHA-256 digest."""
 
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -104,7 +104,7 @@ def sha256_file(path: str | Path, *, chunk_size: int = 4 * 1024 * 1024) -> str:
 
 
 def canonical_json_bytes(value: object) -> bytes:
-    """用于稳定内容身份的 canonical JSON 编码（排序键、紧凑分隔符）。"""
+    """Encode canonical JSON for stable content identity using sorted keys and compact separators."""
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -113,7 +113,7 @@ def canonical_json_bytes(value: object) -> bytes:
 def stable_file_identity(
     path: str | Path, *, hash_content: bool = True
 ) -> dict[str, object]:
-    """记录 path/stat 身份；hash_content 时附带内容 SHA-256，并在录制期间侦测文件变化。"""
+    """Record path and stat identity. With hash_content, also record SHA-256 and detect changes during the read."""
 
     source = Path(path)
     before = source.stat()
@@ -125,7 +125,7 @@ def stable_file_identity(
     if hash_content:
         identity["sha256"] = sha256_file(source)
         after = source.stat()
-        # 等长替换可保留 mtime；inode/ctime 防止把旧哈希绑定到新文件。
+        # An equal-length replacement can keep its mtime. Inode and ctime prevent binding an earlier digest to a new file.
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns,
         ):
@@ -134,7 +134,7 @@ def stable_file_identity(
 
 
 def stat_if_present(path: Path) -> os.stat_result | None:
-    """仅真正缺席返回None；悬空链接（含父目录）及访问失败必须传播。"""
+    """Return None only for a truly absent path. Propagate access failures and dangling symlinks, including those in parent directories."""
     candidate = path
     while True:
         try:
@@ -149,7 +149,7 @@ def stat_if_present(path: Path) -> os.stat_result | None:
 
 
 class ExistingFileLocks:
-    """在独立 kernel 内短暂独占生产者已有的锁文件，文件消失时拒绝读写。"""
+    """Acquire short-lived exclusive access to the producer's existing lock from a separate kernel. Reject access if the lock file disappears."""
 
     def __init__(self):
         self._guard = threading.Lock()
@@ -158,7 +158,7 @@ class ExistingFileLocks:
                             after_in_child=self._close_inherited)
 
     def _close_inherited(self):
-        # 子进程只关闭副本，不能对父进程的 open file description 执行 LOCK_UN。
+        # The child closes its own duplicate descriptor. The parent retains ownership of the lock.
         for descriptor in self._descriptors:
             os.close(descriptor)
         self._descriptors.clear()
@@ -186,7 +186,7 @@ class ExistingFileLocks:
 
 
 def project_temporary_parent(destination: str | Path, *, project_dir: str | Path | None = None) -> Path:
-    """项目运行的工作/提交临时项写入05_tmp；无项目上下文的安装事务保留目标父目录。"""
+    """Put project work and commit staging in 05_tmp. Use the target's parent for installation without a project."""
     destination = Path(destination)
     absolute = Path(os.path.abspath(destination))
     project = Path(project_dir) if project_dir is not None else None
@@ -216,7 +216,7 @@ def project_temporary_parent(destination: str | Path, *, project_dir: str | Path
         if not stat.S_ISDIR(mode):
             raise ValueError(f"Project temporary directory must be a real directory: {temporary}")
     temporary.mkdir(parents=True, exist_ok=True)
-    # 先拒绝跨挂载提交；不得让后续工具退化为复制覆盖已有科学结果。
+    # Reject commits across mount boundaries before any tool can fall back to copying over existing results.
     parent = absolute.parent
     while True:
         try:
@@ -232,8 +232,11 @@ def project_temporary_parent(destination: str | Path, *, project_dir: str | Path
     return temporary
 
 
-def atomic_write_bytes(path: str | Path, data: bytes, *, mode: int | None = None) -> None:
-    """项目05_tmp内独占写入再原子替换；跨文件系统或提交失败保旧，只清本次临时项。"""
+def atomic_write_bytes(
+    path: str | Path, data: bytes, *, mode: int | None = None,
+    before_commit: Callable[[], None] | None = None,
+) -> None:
+    """Write an owned temporary file in project 05_tmp, then atomically replace the target. A cross-filesystem or commit failure preserves the prior file."""
 
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -245,11 +248,13 @@ def atomic_write_bytes(path: str | Path, data: bytes, *, mode: int | None = None
         )) as handle:
             created = True
             if mode is not None:
-                # 在任何内容写入前收紧权限，避免私有清单在临时文件中短暂可读。
+                # Restrict permissions before writing to keep private manifest contents protected in the temporary file.
                 os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if before_commit is not None:
+            before_commit()
         os.replace(temporary, destination)
     finally:
         if created:
@@ -262,7 +267,7 @@ def atomic_write_json(
     *,
     mode: int | None = None,
 ) -> None:
-    """以确定性序列化（排序键、ensure_ascii=False）写出 JSON 并原子发布。"""
+    """Write deterministic JSON with sorted keys and ensure_ascii=False, then publish atomically."""
 
     data = (
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -285,7 +290,7 @@ def _utc_now() -> str:
 
 
 def _close_native_stream(process: subprocess.Popen) -> None:
-    """关闭本次原生 reader；解析失败时限时终止并回收孩子，不覆盖原始解析异常。"""
+    """Close this run's native reader. On parser failure, terminate and reap the child within a time limit and preserve the original exception."""
     process.stdout.close()
     if process.poll() is None:
         process.terminate()
@@ -320,13 +325,8 @@ def _remove_path(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _fsync_directory(path: Path, *, strict: bool = False) -> None:
-    try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
-        if strict:
-            raise
-        return
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
     finally:
@@ -354,7 +354,7 @@ def publish(
     bam_destination: Path | None,
     samtools: str,
 ) -> None:
-    """将文件组写入本次独占 partial 并校验；替换前撤销旧 commit_last，全部完成后最后提交它。"""
+    """Stage and verify a file group in a private partial directory. Invalidate the old commit marker before replacing outputs, then publish the marker last."""
     destinations = [destination for _source, destination in pairs]
     if len(destinations) != len(set(destinations)):
         raise ValueError("duplicate destination in atomic publish bundle")
@@ -369,7 +369,6 @@ def publish(
             if not source.is_file():
                 raise FileNotFoundError(f"publish source is missing: {source}")
             destination.parent.mkdir(parents=True, exist_ok=True)
-
 
             partial = project_temporary_parent(destination) / f"{destination.name}.partial.{os.getpid()}.{uuid.uuid4().hex}"
             with source.open("rb") as reader, partial.open("xb") as writer:
@@ -386,13 +385,32 @@ def publish(
 
         ordered = [destination for destination in destinations if destination != commit_last]
         if commit_last is not None:
-            commit_last.unlink(missing_ok=True)
+            try:
+                commit_last.unlink()
+            except FileNotFoundError:
+                pass
+            else:
+                _fsync_directory(commit_last.parent)
             ordered.append(commit_last)
 
         for destination in ordered:
-            os.replace(partials[destination], destination)
-            _fsync_directory(destination.parent)
+            partial = partials[destination]
+            marker_state = partial.lstat() if destination == commit_last else None
+            os.replace(partial, destination)
             del partials[destination]
+            try:
+                _fsync_directory(destination.parent)
+            except OSError as error:
+                if marker_state is not None:
+                    try:
+                        if os.path.samestat(destination.lstat(), marker_state):
+                            destination.unlink()
+                            _fsync_directory(destination.parent)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as cleanup_error:
+                        error.add_note(f"Could not complete withdrawal of the unsynced commit marker {destination}: {cleanup_error}")
+                raise
     finally:
         for partial in partials.values():
             try:
@@ -404,10 +422,10 @@ def publish(
 def render_tsv(
     rows: Sequence[Mapping[str, object]], fieldnames: Sequence[str]
 ) -> str:
-    """按当前 schema 序列化 TSV；固定 Unix 换行与确定性输出。"""
+    """Serialize TSV under the current schema with deterministic output and Unix line endings."""
 
-    # CSV writer 依据终止符决定哪些字符要引用。让它保护字段内的 CR/LF，
-    # 再仅把每条完整记录末尾的 CRLF 写为 LF，保留字段内的原始换行。
+    # The CSV writer uses its line terminator to decide which fields require quoting. Protect CR and LF inside fields,
+    # then replace only each record's terminating CRLF with LF and retain internal newlines.
     class UnixRecords(io.StringIO):
         def write(self, record: str) -> int:
             super().write(record[:-2] + "\n")
@@ -446,13 +464,13 @@ def write_tsv_atomic(
     *,
     mode: int | None = None,
 ) -> None:
-    """用本次独占的临时文件原子发布 manifest；失败保留旧文件并清理自己的临时文件。"""
+    """Atomically publish the manifest from a private temporary file. A failed write preserves the previous file and removes the temporary file."""
     atomic_write_bytes(path, render_tsv(rows, fieldnames).encode("utf-8"), mode=mode)
 
 
 def _make_tree_read_only(root: Path) -> None:
-    # snapshot 的输入链接指向已封存的共享内容；不得修改链接外的文件或其他账号权限。
-    # 完整枚举失败必须阻止发布，不能留下未封存manifest却批准整个快照。
+    # Snapshot input symlinks point to sealed shared content. Restrict writes and permission changes to this snapshot's own files.
+    # Require complete enumeration so a snapshot can be approved only after its manifest is sealed.
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise ValueError(f"Snapshot stage must be a real directory: {root}")
     pending, directories = [root], []
@@ -472,7 +490,7 @@ def _make_tree_read_only(root: Path) -> None:
 
 
 def _make_writable(path: Path) -> None:
-    # 清理只修改自有真实目录；类型/扫描失败不能让链接目标被当目录chmod。
+    # Clean up only real directories owned by this run. Keep symlink targets out of permission changes, including on stat or scan errors.
     pending = [path]
     while pending:
         directory = pending.pop()
@@ -485,7 +503,3 @@ def _make_writable(path: Path) -> None:
         os.chmod(directory, 0o755)
         with os.scandir(directory) as entries:
             pending.extend(Path(entry.path) for entry in entries)
-
-
-def _remove_stage(stage: Path) -> None:
-    _remove_path(stage)

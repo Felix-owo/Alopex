@@ -9,10 +9,15 @@ fi
 export DNA_PIPELINE_ROOT="$PIPELINE_ROOT"
 
 
-# 共享事务锁与进程收尾
-TXN_LOCK_HELD=0
+# Shared transaction locks and process cleanup
+TXN_LOCK_ID=""
 
-# 从两列 TSV（key\tvalue）读取首个匹配键的值；文件缺失返回非零。
+doctor_directory_identity() {
+    [[ -d "$1" && ! -L "$1" ]] || return 1
+    stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' "$1"
+}
+
+# Read the first matching value from a two-column TSV (key\tvalue). Return nonzero if the file is missing.
 txn_read_tsv_field() {
     local file="$1" field="$2"
     [[ -f "$file" ]] || return 1
@@ -27,7 +32,7 @@ txn_read_owner_field() {
     txn_read_tsv_field "$1/owner.tsv" "$2"
 }
 
-# 用 squeue 判断锁 owner 是否存活；作业终结或号码复用才判死，证据不足保持 unknown。
+# Check lock-owner liveness with squeue. Declare the owner dead only when the job ended or its ID was reused. Otherwise, keep the result unknown if evidence is insufficient.
 txn_slurm_owner_alive() {
     local job_id="$1" lock_started_epoch="$2"
     local squeue_output row state start_epoch
@@ -66,14 +71,17 @@ txn_slurm_owner_alive() {
     return 0
 }
 
-# 固定原锁目录后独占回收；仅按明确死亡证据隔离旧目录，不删除同路径后来建立的新锁。
+# Pin the original lock directory before exclusive recovery. Quarantine only a proven stale lock, leaving any replacement at the same path intact.
 txn_try_remove_stale_lock() (
-    local lock_dir="$1" owner_host owner_pid owner_job="" owner_started_epoch alive signal_error quarantine=""
+    local lock_dir="$1" owner_host owner_pid owner_job="" owner_started_epoch alive signal_error quarantine="" entry
+    local GLOBIGNORE=
     [[ -d "$lock_dir" && ! -L "$lock_dir" ]] || return 1
-    lock_dir="$(cd "$lock_dir" && pwd -P)" || return 1
-    cd "$lock_dir" || return 1
+    cd -P -- "$lock_dir" || return 1
+    lock_dir="$PWD"
     mkdir .reclaim 2>/dev/null || return 1
-    trap 'rmdir .reclaim 2>/dev/null || true; [[ -z "$quarantine" ]] || rm -rf -- "$quarantine"' EXIT
+    trap 'rmdir .reclaim 2>/dev/null || true
+          if [[ -n "$quarantine" ]]; then rmdir -- "$quarantine/lock" "$quarantine" 2>/dev/null || true; fi' EXIT
+    [[ -f owner.tsv && ! -L owner.tsv ]] || return 1
     owner_host="$(txn_read_owner_field . host 2>/dev/null || true)"
     owner_pid="$(txn_read_owner_field . pid 2>/dev/null || true)"
     [[ -n "$owner_host" && "$owner_pid" =~ ^[0-9]+$ ]] || return 1
@@ -87,17 +95,24 @@ txn_try_remove_stale_lock() (
         alive="$(txn_slurm_owner_alive "$owner_job" "$owner_started_epoch")"
         [[ "$alive" == "dead" ]] || return 1
     fi
+    # A stale owner does not authorize deleting other entries in the lock directory.
+    shopt -s dotglob nullglob
+    for entry in *; do
+        [[ "$entry" == owner.tsv || "$entry" == .reclaim ]] || return 1
+    done
     [[ "$lock_dir" -ef . ]] || return 1
     quarantine="$(mktemp -d "${lock_dir}.reclaim.XXXXXX")" || return $?
     mv -- "$lock_dir" "$quarantine/lock" || return $?
-    echo "WARNING: 回收已失效的事务锁： $lock_dir (host=$owner_host pid=$owner_pid${owner_job:+ slurm_job=$owner_job})" >&2
+    [[ "$quarantine/lock" -ef . ]] || return 1
+    rm -- owner.tsv || return $?
+    echo "WARNING: Reclaiming a stale transaction lock: $lock_dir (host=$owner_host pid=$owner_pid${owner_job:+ slurm_job=$owner_job})" >&2
     return 0
 )
 
-# mkdir 原子占位；owner 完整写入后才宣布持锁，失败只清本次目录；忙锁返回 75。
+# Use atomic mkdir to reserve the lock. Claim ownership after writing the complete owner record. On failure, clean up only this attempt's directory. A busy lock returns 75.
 txn_acquire_lock() {
     local lock_dir="$1" label="${2:-transaction}" attempt owner_host owner_pid owner_job job_state_line
-    local owner_record started_utc started_epoch rc
+    local owner_record started_utc started_epoch rc lock_id
     owner_host="$(txn_lock_hostname)" || return $?
     started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return $?
     started_epoch="$(date +%s)" || return $?
@@ -109,17 +124,17 @@ txn_acquire_lock() {
     mkdir -p "$(dirname "$lock_dir")" || return $?
     for attempt in 1 2; do
         if mkdir "$lock_dir" 2>/dev/null; then
-            # 条件调用中 set -e 不生效；固定目录 inode 后写入及清理，不能吞掉 I/O 错误。
-            if (
+            # Shell conditionals suppress errexit. Pin the directory inode for writes and cleanup, and propagate I/O failures explicitly.
+            if lock_id="$(
                 cd "$lock_dir" || exit $?
                 lock_dir="$PWD"
-                if printf '%s\n' "$owner_record" > owner.tsv; then exit 0; else rc=$?; fi
+                if doctor_directory_identity . && printf '%s\n' "$owner_record" > owner.tsv; then exit 0; else rc=$?; fi
                 if ! { rm -f -- owner.tsv && [[ "$lock_dir" -ef . ]] && rmdir -- "$lock_dir"; }; then
-                    echo "WARNING: owner 写入失败，无法清理本次事务锁：$lock_dir" >&2
+                    echo "WARNING: Could not write the lock owner record or clean up this transaction lock: $lock_dir" >&2
                 fi
                 exit "$rc"
-            ); then :; else return $?; fi
-            TXN_LOCK_HELD=1
+            )"; then :; else return $?; fi
+            TXN_LOCK_ID="$lock_id"
             return 0
         fi
         if (( attempt == 1 )) && txn_try_remove_stale_lock "$lock_dir"; then
@@ -128,55 +143,56 @@ txn_acquire_lock() {
         owner_host="$(txn_read_owner_field "$lock_dir" host 2>/dev/null || printf '?')"
         owner_pid="$(txn_read_owner_field "$lock_dir" pid 2>/dev/null || printf '?')"
         owner_job="$(txn_read_owner_field "$lock_dir" slurm_job 2>/dev/null || true)"
-        echo "ERROR: 已有另一项 $label 正在运行。" >&2
+        echo "ERROR: Another $label is already running." >&2
         echo "  lock : $lock_dir" >&2
         echo "  owner: host=$owner_host pid=$owner_pid${owner_job:+ slurm_job=$owner_job}" >&2
         if [[ "$owner_job" =~ ^[0-9]+$ ]] && command -v squeue >/dev/null 2>&1; then
             job_state_line="$(squeue -h -j "$owner_job" -o '%T on %N (%M)' 2>/dev/null | head -n 1)"
             [[ -n "$job_state_line" ]] && echo "  job  : $owner_job -> $job_state_line" >&2
         fi
-        echo "  hint : 若确认没有进行中的构建/修复，可删除该锁目录后重试" >&2
+        echo "  Hint: Verify the owner and inspect the lock contents before clearing a stale lock." >&2
         return 75
     done
     return 75
 }
 
-# 只有「同主机 + PID == $$」的 owner 才允许删除锁目录。
+# Only an owner on this host with PID equal to $$ can remove the lock directory.
 txn_release_lock() {
     local lock_dir="$1" owner_host owner_pid owner_record rc
-    (( TXN_LOCK_HELD == 1 )) || return 0
-    [[ -d "$lock_dir" ]] || { TXN_LOCK_HELD=0; return 0; }
+    [[ -n "$TXN_LOCK_ID" ]] || return 0
     if (
+        [[ ! -L "$lock_dir" ]] || exit 1
         cd "$lock_dir" || exit $?
         lock_dir="$PWD"
+        [[ "$(doctor_directory_identity .)" == "$TXN_LOCK_ID" && -f owner.tsv && ! -L owner.tsv ]] || exit 1
         owner_host="$(txn_read_owner_field . host 2>/dev/null || true)"
         owner_pid="$(txn_read_owner_field . pid 2>/dev/null || true)"
         if [[ "$owner_host" != "$(txn_lock_hostname)" || "$owner_pid" != "$$" ]]; then
-            echo "WARNING: 当前进程不是锁 owner，拒绝删除： $lock_dir" >&2
+            echo "WARNING: The current process does not own the lock. Leaving it in place: $lock_dir" >&2
             exit 1
         fi
         owner_record="$(cat owner.tsv)" || exit $?
-        [[ "$lock_dir" -ef . ]] || exit 1
-        # 不递归删除：rmdir 失败时恢复原 owner，使权限恢复后仍可释放或按死亡证据回收。
+        [[ ! -L "$lock_dir" && "$lock_dir" -ef . ]] || exit 1
+        # If rmdir fails, restore the owner so the lock can be released or reclaimed when permissions are restored. Avoid recursive deletion.
         rm -f -- owner.tsv || exit $?
         if rmdir -- "$lock_dir"; then exit 0; else rc=$?; fi
         if ! printf '%s\n' "$owner_record" > owner.tsv; then
-            echo "WARNING: 无法恢复本次事务锁的 owner：$lock_dir" >&2
+            echo "WARNING: Could not restore the transaction lock owner record: $lock_dir" >&2
         fi
         exit "$rc"
     ); then :; else
         rc=$?
-        echo "WARNING: 无法释放本次事务锁：$lock_dir" >&2
+        echo "WARNING: Could not release the transaction lock: $lock_dir" >&2
         return "$rc"
     fi
-    TXN_LOCK_HELD=0
+    TXN_LOCK_ID=""
 }
 
 txn_pid_is_running() {
     kill -0 "$1" 2>/dev/null
 }
 
-# 轮询等待 PID 退出，超过宽限秒数返回非零；进程为本 shell 子进程时一并 reap。
+# Poll for PID exit until the grace period expires. Reap the process if it is a child of this shell.
 txn_wait_for_pid_exit() {
     local pid="$1" grace_seconds="$2" deadline now
     deadline=$(($(date +%s)+grace_seconds))
@@ -189,7 +205,7 @@ txn_wait_for_pid_exit() {
     return 0
 }
 
-# 对进程树发信号；KILL 时先递归展开子进程再杀父进程。
+# Signal a process tree. For KILL, recursively signal descendants before the parent.
 txn_signal_process_tree() {
     local pid="$1" signal_name="$2" child
     if [[ "$signal_name" == KILL ]] && command -v pgrep >/dev/null 2>&1; then
@@ -201,7 +217,7 @@ txn_signal_process_tree() {
     kill -s "$signal_name" "$pid" 2>/dev/null || true
 }
 
-# TERM -> 宽限等待 -> KILL 的有界终止；日志走 stderr，调用方可整体重定向。
+# Bound termination with TERM, a grace period, and KILL. Log to stderr so callers can redirect all output together.
 txn_terminate_pid_bounded() {
     local pid="$1" label="$2" grace_seconds="${3:-15}" term_already_sent="${4:-0}"
     [[ "$grace_seconds" =~ ^[1-9][0-9]*$ ]] || grace_seconds=15
@@ -211,21 +227,21 @@ txn_terminate_pid_bounded() {
         return 0
     fi
     if (( term_already_sent == 0 )); then
-        printf '向 %s（pid=%s）发送 TERM\n' "$label" "$pid" >&2
+        printf 'Sending TERM to %s (pid=%s)\n' "$label" "$pid" >&2
         txn_signal_process_tree "$pid" TERM
     fi
     if txn_wait_for_pid_exit "$pid" "$grace_seconds"; then
         return 0
     fi
-    printf '%s 未在 %ss 内退出，发送 KILL（pid=%s）\n' \
+    printf '%s did not exit within %ss. Sending KILL (pid=%s)\n' \
         "$label" "$grace_seconds" "$pid" >&2
     txn_signal_process_tree "$pid" KILL
     if ! txn_wait_for_pid_exit "$pid" 2; then
-        printf 'WARNING: %s pid=%s 在 KILL 后仍未退出。\n' "$label" "$pid" >&2
+        printf 'WARNING: %s pid=%s is still running after KILL.\n' "$label" "$pid" >&2
     fi
 }
 
-# 环境角色与必需工具
+# Environment roles and required tools
 CONTROL_RUNTIME_REQUIRED=(
     bin/python
     bin/snakemake
@@ -282,15 +298,15 @@ doctor_usage() {
     cat <<'EOF'
 Alopex Doctor
 
-用法：
-  bash core/doctor.sh                      检查/修复并执行三路线回归
-  bash core/doctor.sh <conda|reference|demux> [--check]   单段构建/检查
-  bash core/doctor.sh download             只预热下载缓存（conda 包 + cargo 依赖，需网络）
+Usage:
+  bash core/doctor.sh                      Check or repair the installation and run the three-route regression.
+  bash core/doctor.sh <conda|reference|demux> [--check]   Build or check one stage.
+  bash core/doctor.sh download             Warm the Conda package and Cargo dependency caches (internet access required).
 EOF
 }
 
 
-# Conda 环境构建与 release 发布
+# Conda environment creation and release publication
 CONDA_ROOT="$PIPELINE_ROOT/conda"
 
 RELEASE_STORE="$CONDA_ROOT/releases"
@@ -346,7 +362,7 @@ CLEAN_ENVIRONMENT=(
 
     CONDA_PKGS_DIRS="$PACKAGE_CACHE"
     CONDA_ENVS_PATH="$SETUP_ENVS"
-    # 导出的 YAML 只携带真实频道；禁止继承宿主默认频道，并复核分片索引的新鲜度。
+    # Use only the channels exported in the YAML and recheck the freshness of sharded repodata.
     CONDA_CHANNELS=
     CONDA_REPODATA_USE_SHARDS=true
     CONDA_LOCAL_REPODATA_TTL=0
@@ -359,34 +375,34 @@ ENVS_BUILD_DIR="$CONDA_ROOT/.build/env-specs"
 
 usage_conda() {
     cat <<'USAGE'
-用法：
+Usage:
   bash core/doctor.sh conda [--check]
 
-作用：
-  自动寻找系统中已经存在、能够工作的 Conda 作为 Seed Conda；
-  Seed Conda 只负责创建 control candidate。
-  control 创建后必须包含 Conda >=26，随后 biscuit（含 Dupsifter）/ bismark / rastair / notebook 均由 control Conda 创建。
-  变化的环境才重新创建；未变化且可用的角色通过 release 内 symlink 复用。全部验证通过后，再原子切换 conda/current。
+Environment setup:
+  Find an existing working Conda installation to use as Seed Conda.
+  Seed Conda creates only the candidate control environment.
+  The resulting control environment must include Conda >=26. Its Conda creates the biscuit (including Dupsifter), bismark, rastair, and notebook environments.
+  Recreate changed environments and link to unchanged, healthy environments from the new release. Switch conda/current atomically after all checks pass.
 
-Seed Conda 自动搜索顺序：
-  1. 当前 Pipeline current/control 中的 conda；
-  2. 当前 shell 的 $CONDA_PREFIX/bin/conda；
-  3. PATH 中的 conda executable。
+Seed Conda search order:
+  1. Conda in the pipeline's current/control environment.
+  2. The current shell's $CONDA_PREFIX/bin/conda.
+  3. The conda executable on PATH.
 
-如果这些位置都找不到可用 Conda：直接报错退出。
-本脚本不会下载、安装或 bootstrap Miniforge/Conda。
-也不接受手工 Conda 路径覆盖参数。
+The command exits with an error if no usable Conda installation is found.
+Install Miniforge or Conda separately before running this command.
+Conda paths are discovered automatically.
 
-参数：
+Options:
   --check
-      只读验证 conda/current、release manifest、5 个 environment identity、
-      YAML spec SHA、已安装包版本、native platform 和必需程序；不构建、不修复，
-      不重复启动各角色或导入科学/Notebook 模块。完整 smoke 在创建/修复阶段执行。
+      Validate conda/current, the release manifest, all five environment identities,
+      the YAML specification SHA, installed package versions, platform, and required executables.
+      This check is read-only. Creation and repair run the full import and CLI smoke tests.
 
   -h, --help
-      显示本帮助。
+      Show this help.
 
-环境状态判断、自动修复和其它系统检查请使用：
+For environment status, automatic repair, and other system checks, run:
   bash core/doctor.sh
 USAGE
 }
@@ -425,7 +441,7 @@ native_conda_subdir() {
             printf 'osx-64\n'
             ;;
         *)
-            echo "ERROR: 当前平台暂不支持：$system/$machine" >&2
+            echo "ERROR: Unsupported platform: $system/$machine" >&2
             return 2
             ;;
     esac
@@ -433,7 +449,7 @@ native_conda_subdir() {
 NATIVE_SUBDIR="$(native_conda_subdir)"
 
 
-# env-spec 使用本次 control、现有 control 或已验证 Seed 的 Python，不依赖宿主 PATH。
+# Run env-spec with Python from the new control environment, the existing control environment, or the verified seed. The host PATH is unnecessary.
 envs_spec_python() {
     if [[ -x "${CONDA_PYTHON_BIN:-}" ]]; then
         printf '%s\n' "$CONDA_PYTHON_BIN"
@@ -444,7 +460,7 @@ envs_spec_python() {
     fi
 }
 
-# 抽取角色 section 为独立 conda spec 文件（conda env create 的输入）。
+# Extract one role to a standalone specification for conda env create.
 extract_env_spec() {
     local role="$1" dst python_bin
     dst="$ENVS_BUILD_DIR/$role.yaml"
@@ -457,7 +473,7 @@ extract_env_spec() {
 
 require_specification() {
     [[ -f "$1" ]] || {
-        echo "ERROR: 缺少 Conda 环境定义文件：$1" >&2
+        echo "ERROR: Missing Conda environment specification: $1" >&2
         return 2
     }
 }
@@ -485,7 +501,7 @@ for module_name in sys.argv[1:]:
 PY
 }
 
-# noarch 包不影响判断；只要发现 linux-64/osx-arm64 等非 noarch 包来自其他平台就失败。
+# Ignore noarch packages. Fail if any platform-specific package comes from another platform, such as linux-64 or osx-arm64.
 prefix_matches_native_platform() {
     local prefix="$1"
     local python="$prefix/bin/python"
@@ -518,7 +534,7 @@ raise SystemExit(0 if seen_native else 1)
 PY
 }
 
-# 为共享文件系统上的 Conda 冷启动保留五分钟，探针失败保留原始退出码。
+# Allow five minutes for Conda cold starts on shared storage. Preserve the probe's exit status.
 run_conda_probe() {
     local executable="$1" executable_dir rc
     shift
@@ -537,7 +553,7 @@ run_conda_probe() {
             rc=$?
         fi
     fi
-    printf 'ERROR: Conda 探针失败（rc=%s）：%s %s\n' "$rc" "$executable" "$*" >&2
+    printf 'ERROR: Conda probe failed (rc=%s): %s %s\n' "$rc" "$executable" "$*" >&2
     return "$rc"
 }
 
@@ -563,7 +579,7 @@ validate_seed_conda_path() {
     version_output="$(run_conda_probe "$candidate" --version 2>&1)" || return 1
     printf '%s\n' "$version_output" | grep -Eq '^conda[[:space:]]+[0-9]+' || return 1
 
-    # info --json 会遍历环境注册表；这里只需创建所用的两个已解析配置值。
+    # Avoid enumerating all registered environments with info --json when only two resolved configuration values are needed for creation.
     configuration="$(run_conda_probe "$candidate" config --show pkgs_dirs subdir --json)" || return 1
     SEED_CONDA_DIR="$(cd "$(dirname "$candidate")" && pwd -P)" || return $?
     SEED_CONDA="$SEED_CONDA_DIR/$(basename "$candidate")"
@@ -577,14 +593,14 @@ resolve_seed_conda() {
 
     candidate="$CURRENT_RELEASE/control/bin/conda"
     if validate_seed_conda_path "$candidate" 2>/dev/null; then
-        echo "使用 Pipeline 当前 control Conda 作为 Seed：$SEED_CONDA" >&2
+        echo "Using the current Pipeline control Conda as the seed: $SEED_CONDA" >&2
         return 0
     fi
 
     if [[ -n "${CONDA_PREFIX:-}" && -e "$CONDA_PREFIX/bin/conda" ]]; then
         candidate="$CONDA_PREFIX/bin/conda"
         if validate_seed_conda_path "$candidate" 2>/dev/null; then
-            echo "使用当前 CONDA_PREFIX 中的 Conda 作为 Seed：$SEED_CONDA" >&2
+            echo "Using Conda from the active CONDA_PREFIX as the seed: $SEED_CONDA" >&2
             return 0
         fi
     fi
@@ -594,18 +610,18 @@ resolve_seed_conda() {
         candidate="$(cd "$(dirname "$candidate")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$candidate")")" || candidate=""
         if [[ -n "$candidate" ]]; then
             if validate_seed_conda_path "$candidate" 2>/dev/null; then
-                echo "使用 PATH 中的 Conda 作为 Seed：$SEED_CONDA" >&2
+                echo "Using Conda from PATH as the seed: $SEED_CONDA" >&2
                 return 0
             fi
         fi
     fi
 
-    echo "ERROR: 找不到任何可工作的 Conda executable。" >&2
-    echo "  core/doctor.sh conda 已自动检查：" >&2
+    echo "ERROR: No working Conda executable found." >&2
+    echo "  core/doctor.sh conda checked:" >&2
     echo "    1. conda/current/control/bin/conda" >&2
-    echo "    2. \$CONDA_PREFIX/bin/conda（若当前 shell 已激活 Conda）" >&2
-    echo "    3. PATH 中的 conda executable" >&2
-    echo "  本脚本不安装 Conda。请先自行安装/配置一个可工作的 Conda，再重新运行。" >&2
+    echo "    2. \$CONDA_PREFIX/bin/conda (when a Conda environment is active)" >&2
+    echo "    3. The Conda executable on PATH" >&2
+    echo "  Install or configure a working Conda before retrying." >&2
     return 127
 }
 
@@ -613,7 +629,7 @@ validate_seed_context() {
     local seed_python
 
     seed_python="$(seed_python_path "$SEED_CONDA_DIR")" || {
-        echo "ERROR: Seed Conda 没有 prefix-local Python。" >&2
+        echo "ERROR: The seed Conda installation has no Python in its prefix." >&2
         return 1
     }
 
@@ -629,14 +645,14 @@ payload = json.load(sys.stdin)
 actual_cache = payload.get("pkgs_dirs")
 if actual_cache != [expected_cache]:
     raise SystemExit(
-        "ERROR: Seed Conda package cache 超出 Pipeline 私有目录："
+        "ERROR: The seed Conda package cache is outside the Pipeline private directory: "
         f"expected={[expected_cache]!r}, actual={actual_cache!r}"
     )
 
 actual_subdir = payload.get("subdir")
 if actual_subdir and actual_subdir != expected_subdir:
     raise SystemExit(
-        "ERROR: Seed Conda 平台不匹配："
+        "ERROR: The seed Conda platform does not match: "
         f"expected={expected_subdir!r}, actual={actual_subdir!r}"
     )
 
@@ -648,7 +664,7 @@ new_release_id() {
     printf '%s-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$$"
 }
 
-# 共用环境创建流程；control 由 Seed 引导，其余角色由新 control 的 libmamba 创建。
+# Share environment creation logic. The seed bootstraps control, whose libmamba creates the other roles.
 create_conda_environment() {
     local target="$1" role="$2" conda_bin conda_dir specification help_text
     local -a create_args=(env create)
@@ -661,7 +677,7 @@ create_conda_environment() {
         conda_dir="$CONTROL_CONDA_DIR"
         create_args+=(--solver libmamba)
     fi
-    echo "使用 Conda 创建 $role candidate：$target"
+    echo "Creating a candidate $role environment with Conda: $target"
     echo "  conda        : $conda_bin"
     echo "  specification: $specification"
     help_text="$(run_conda_probe "$conda_bin" env create --help)" || return $?
@@ -669,7 +685,7 @@ create_conda_environment() {
         create_args+=(--format environment-yaml)
     fi
 
-    # 原生 CPU 预算仅作用于创建子进程；compileall 的逐文件清单路径不受 -j 加速。
+    # Apply the native CPU budget only to the environment creation subprocess. compileall's per-file list is unaffected by -j.
     env \
         "${CLEAN_ENVIRONMENT[@]}" \
         CONDA_ALWAYS_YES=true \
@@ -734,7 +750,7 @@ smoke_bismark() {
     run_in_sanitized_environment "$prefix/bin" "$prefix/bin/bowtie2" --version >/dev/null 2>&1 || return 1
 }
 
-# 验证 TAPS 工具链与固定 Rastair 版本。
+# Verify the TAPS toolchain and the pinned Rastair version.
 smoke_rastair() {
     local prefix="$1"
     prefix_has_tools "$prefix" "${RASTAIR_REQUIRED[@]}" || return 1
@@ -748,7 +764,7 @@ smoke_notebook() {
     local prefix="$1"
     prefix_has_tools "$prefix" "${NOTEBOOK_REQUIRED[@]}" || return 1
     prefix_matches_native_platform "$prefix" || return 1
-    # 同一解释器复用实际导入；仍执行已安装的 Jupyter 入口及其原生退出路径。
+    # Use the same interpreter for the import probe, and run the installed Jupyter entrypoint to check its own exit path.
     run_in_sanitized_environment "$prefix/bin" "$prefix/bin/python" - "$prefix/bin/jupyter" <<'PY' >/dev/null || return 1
 import importlib
 import runpy
@@ -756,7 +772,7 @@ import sys
 
 for module_name in (
     "anndata", "backports.zstd", "IPython", "ipykernel", "jupyterlab", "matplotlib", "numba", "numpy", "packaging",
-    "pandas", "h5py", "sklearn", "seaborn", "yaml",
+    "pandas", "h5py", "sklearn", "scipy.sparse", "seaborn", "yaml",
 ):
     importlib.import_module(module_name)
 entry = sys.argv[1]
@@ -775,7 +791,7 @@ retry_transient_create() {
         if (( attempt >= max_attempts )); then
             return 1
         fi
-        echo "WARNING: $label Conda create 失败；清理未完成 prefix 后重试 ($attempt/$max_attempts)..." >&2
+        echo "WARNING: Conda failed to create $label. Removing the incomplete prefix and retrying ($attempt/$max_attempts)..." >&2
         rm -rf -- "$target" || return $?
         sleep $(( attempt * 3 ))
         attempt=$((attempt + 1))
@@ -792,19 +808,19 @@ create_or_reuse_role() {
             local resolved_current_prefix
             resolved_current_prefix="$(cd "$current_prefix" && pwd -P)" || return $?
             ln -s "$resolved_current_prefix" "$target" || return $?
-            echo "复用未变化的 $role 环境：$resolved_current_prefix"
+            echo "Reusing unchanged $role environment: $resolved_current_prefix"
             return 0
         fi
     fi
 
-    echo "创建/更新 $role 环境：$target"
+    echo "Creating or updating $role environment: $target"
     retry_transient_create "$role" "$target" create_conda_environment "$target" "$role" || return $?
-    # 每个角色在创建或复用边界完成一次检查，失败仍阻止后续封存与发布。
+    # Check each role once when it is created or reused. A failed check prevents sealing and publication.
     "$smoke_fn" "$target"
 }
 
 create_all_other_envs() {
-    echo "按角色增量创建/复用 biscuit / bismark / rastair / notebook 环境。"
+    echo "Creating the remaining Conda environments as needed for BISCUIT, Bismark, Rastair, and notebooks."
     create_or_reuse_role biscuit "$BISCUIT_TARGET" smoke_biscuit || return 1
     create_or_reuse_role bismark "$BISMARK_TARGET" smoke_bismark || return 1
     create_or_reuse_role rastair "$RASTAIR_TARGET" smoke_rastair || return 1
@@ -821,16 +837,16 @@ CONTROL_CONDA=""
 CONTROL_CONDA_DIR=""
 CONDA_PYTHON_BIN=""
 
-# 从已分配的 release 根一次性派生全部 Conda 事务路径。
+# Derive all Conda transaction paths once from the allocated release root.
 set_conda_release_targets() {
     [[ -n "${NEW_RELEASE_PATH:-}" ]] || {
-        echo "ERROR: Conda release 路径尚未分配。" >&2
+        echo "ERROR: No path was assigned to the Conda release." >&2
         return 2
     }
     case "$NEW_RELEASE_PATH" in
         "$RELEASE_STORE/"*) ;;
         *)
-            echo "ERROR: Conda release 路径不在受管目录内：$NEW_RELEASE_PATH" >&2
+            echo "ERROR: Conda release path is outside the managed directory: $NEW_RELEASE_PATH" >&2
             return 2
             ;;
     esac
@@ -858,12 +874,12 @@ cleanup_setup_transaction() {
         case "$NEW_RELEASE_PATH" in
             "$RELEASE_STORE/"*"-$$")
                 if [[ -d "$NEW_RELEASE_PATH" ]]; then
-                    echo "删除未发布 release：$NEW_RELEASE_PATH" >&2
+                    echo "Removing the unpublished release: $NEW_RELEASE_PATH" >&2
                     rm -rf -- "$NEW_RELEASE_PATH" || true
                 fi
                 ;;
             *)
-                echo "WARNING: 拒绝删除非本事务 release：$NEW_RELEASE_PATH" >&2
+                echo "WARNING: Refusing to remove a release owned by another transaction: $NEW_RELEASE_PATH" >&2
                 ;;
         esac
     fi
@@ -872,7 +888,7 @@ cleanup_setup_transaction() {
     exit "$exit_status"
 }
 
-# 经指定 Python 调用 identity 模块的环境身份 / release 状态 CLI（保持净化环境）。
+# Run the environment identity and release status CLI with the selected Python in a sanitized environment.
 run_conda_state_cli() {
     local python_bin="$1"
     shift
@@ -892,24 +908,24 @@ check_current_release() {
     local rastair="$CURRENT_RELEASE/rastair"
     local python_bin="$control/bin/python"
 
-    [[ -L "$CURRENT_RELEASE" ]] || { echo "ERROR: conda/current 缺失或不是 symlink。" >&2; return 1; }
-    [[ -x "$python_bin" ]] || { echo "ERROR: current/control Python 缺失。" >&2; return 1; }
+    [[ -L "$CURRENT_RELEASE" ]] || { echo "ERROR: conda/current is missing or is not a symbolic link." >&2; return 1; }
+    [[ -x "$python_bin" ]] || { echo "ERROR: Python is missing from current/control." >&2; return 1; }
 
     run_conda_state_cli "$python_bin" env-validate \
         "$CURRENT_RELEASE" "$NATIVE_SUBDIR" --envs "$ENVS_SPEC" --installed >/dev/null || return 1
 
-    # 创建/修复时已完整 smoke；只读检查不再重复导入五套依赖、启动 Notebook CLI。
+    # Creation and repair already run full smoke tests. Read-only checks skip repeat imports and Notebook CLI launches.
     prefix_has_tools "$control" "${CONTROL_REQUIRED[@]}" || return 1
     prefix_has_tools "$biscuit" "${BISCUIT_REQUIRED[@]}" || return 1
     prefix_has_tools "$bismark" "${BISMARK_REQUIRED[@]}" || return 1
     prefix_has_tools "$rastair" "${RASTAIR_REQUIRED[@]}" || return 1
     prefix_has_tools "$notebook" "${NOTEBOOK_REQUIRED[@]}" || return 1
-    echo "READY: Conda current release 身份、已安装包、必需程序及 $NATIVE_SUBDIR 平台校验通过。"
+    echo "READY: The current Conda release passed identity, package, executable, and $NATIVE_SUBDIR platform checks."
 }
 
 record_new_environment() {
     local prefix="$1" role="$2"
-    echo "记录 $role thin environment identity。"
+    echo "Recording the $role thin environment identity."
     run_conda_state_cli "$CONDA_PYTHON_BIN" env-record \
         "$prefix" --envs "$ENVS_SPEC" --role "$role" >/dev/null
 }
@@ -926,7 +942,7 @@ publish_release() {
 }
 
 
-# 保留当前、上一代 release 及其复用角色的实际目录，避免清理后产生悬空链接。
+# Keep the current and previous releases and the actual directories for their reused roles, so cleanup leaves no dangling links.
 prune_superseded_releases() {
     local previous="$1" candidate release prefix resolved referenced physical_store scan_index=0 remaining_index
     local GLOBIGNORE=
@@ -935,7 +951,7 @@ prune_superseded_releases() {
     [[ -d "$RELEASE_STORE" ]] || return 0
     physical_store="$(cd -P -- "$RELEASE_STORE" && printf '%s.' "$PWD")" || return $?
     physical_store="${physical_store%.}"
-    # 上一代由持锁发布事务传入，不能按目录名称猜测：中断候选也可能已经封存。
+    # Get the previous release from the locked publication transaction. An interrupted candidate may also have been sealed, so names alone are insufficient.
     if [[ -n "$previous" && -d "$previous" ]]; then
         previous="$(cd -P -- "$previous" && printf '%s.' "$PWD")" || return $?
         previous="${previous%.}"
@@ -946,7 +962,7 @@ prune_superseded_releases() {
                 ;;
         esac
     fi
-    # 路径含换行时不能经逐行find/sort清单，否则可能把兄弟目录当旧release删除。
+    # Avoid line-based find/sort lists. A newline in a path could make cleanup mistake a sibling directory for an old release.
     for candidate in "$RELEASE_STORE"/20*; do
         [[ -d "$candidate" && ! -L "$candidate" && "$candidate" != "$NEW_RELEASE_PATH" ]] || continue
         remaining+=("$candidate")
@@ -960,7 +976,7 @@ prune_superseded_releases() {
             resolved="${resolved%.}"
             case "$resolved" in
                 "$physical_store"/*/*)
-                    # Conda父目录可为链接；以真实store确认归属，再映回候选的同一路径。
+                    # Resolve symlinks in the Conda parent directory to establish ownership, then map back to the corresponding path in the candidate.
                     resolved="$RELEASE_STORE/${resolved#"$physical_store"/}"
                     resolved="${resolved%/*}"
                     referenced=0
@@ -979,13 +995,13 @@ prune_superseded_releases() {
             [[ "$candidate" != "$release" ]] || { referenced=1; break; }
         done
         (( referenced == 0 )) || continue
-        echo "回收过期 Conda release：$candidate"
+        echo "Removing an expired Conda release: $candidate"
         rm -rf -- "$candidate" || true
     done
 }
 
 
-# conda 段入口：分派的唯一调用目标；flow 首行自带 set 严格模式。
+# Conda entrypoint. The dispatcher calls this function, which starts in strict shell mode.
 run_conda_section() {
     set -euo pipefail
     local previous_release_path=""
@@ -1009,8 +1025,8 @@ run_conda_section() {
                 return 0
                 ;;
             *)
-                echo "ERROR: core/doctor.sh conda 不接受参数：$1" >&2
-                echo "Seed Conda 路径由脚本自动寻找；跨组件检查/修复请使用 core/doctor.sh。" >&2
+                echo "ERROR: Unknown argument for core/doctor.sh conda: $1" >&2
+                echo "core/doctor.sh conda finds the seed Conda automatically. Run core/doctor.sh to check and repair all components." >&2
                 usage_conda >&2
                 return 2
                 ;;
@@ -1018,8 +1034,8 @@ run_conda_section() {
         shift
     done
     if [[ "$(uname -s)" == Linux && -n "${SLURM_JOB_ID:-}" && "$CHECK_ONLY" != 1 ]]; then
-        echo "ERROR: core/doctor.sh conda 构建/发布不应在 SLURM 计算作业中运行；只允许 --check。" >&2
-        echo "请退出当前计算节点/SLURM job，在 HPC 登录节点重新执行：" >&2
+        echo "ERROR: Inside a Slurm compute job, core/doctor.sh conda allows only --check." >&2
+        echo "Exit the Slurm job and run the following command on the HPC login node:" >&2
         echo "  bash core/doctor.sh conda" >&2
         return 2
     fi
@@ -1049,7 +1065,7 @@ run_conda_section() {
     txn_acquire_lock "$ENVIRONMENT_LOCK" "setup_conda transaction"
     trap cleanup_setup_transaction EXIT
     if [[ -e "$CURRENT_RELEASE" && ! -L "$CURRENT_RELEASE" ]]; then
-        echo "ERROR: conda/current 存在但不是 symlink，拒绝继续。" >&2
+        echo "ERROR: conda/current exists but is not a symbolic link." >&2
         return 1
     fi
     mkdir -p "$RELEASE_STORE"
@@ -1057,33 +1073,33 @@ run_conda_section() {
     NEW_RELEASE_PATH="$RELEASE_STORE/$RELEASE_ID"
     set_conda_release_targets
     if [[ -e "$NEW_RELEASE_PATH" || -L "$NEW_RELEASE_PATH" ]]; then
-        echo "ERROR: release 路径已经存在：$NEW_RELEASE_PATH" >&2
+        echo "ERROR: Conda release path already exists: $NEW_RELEASE_PATH" >&2
         return 1
     fi
     mkdir "$NEW_RELEASE_PATH"
-    echo "创建增量 release：$NEW_RELEASE_PATH"
+    echo "Creating an incremental Conda release: $NEW_RELEASE_PATH"
     if [[ -L "$CURRENT_RELEASE" && -x "$CURRENT_RELEASE/control/bin/python" ]] \
         && run_conda_state_cli "$CURRENT_RELEASE/control/bin/python" env-reusable \
             "$CURRENT_RELEASE/control" --envs "$ENVS_SPEC" --role control >/dev/null 2>&1 \
         && smoke_control "$CURRENT_RELEASE/control" >/dev/null 2>&1; then
         CURRENT_CONTROL_RESOLVED="$(cd "$CURRENT_RELEASE/control" && pwd -P)"
         ln -s "$CURRENT_CONTROL_RESOLVED" "$CONTROL_TARGET"
-        echo "复用未变化的 control 环境：$CURRENT_CONTROL_RESOLVED"
+        echo "Reusing unchanged control environment: $CURRENT_CONTROL_RESOLVED"
     else
-        echo "创建/更新 control：$CONTROL_TARGET"
+        echo "Creating or updating control: $CONTROL_TARGET"
         retry_transient_create control "$CONTROL_TARGET" create_conda_environment "$CONTROL_TARGET" control
         smoke_control "$CONTROL_TARGET" || {
-            echo "ERROR: 新 control 环境未通过 smoke test：$CONTROL_TARGET" >&2
+            echo "ERROR: The new control environment failed its smoke test: $CONTROL_TARGET" >&2
             return 1
         }
     fi
-    echo "control smoke test：PASS"
-    echo "正式环境管理器已切换为：$CONTROL_CONDA"
+    echo "Control smoke test: PASS"
+    echo "The managed environments now use this Conda executable: $CONTROL_CONDA"
     create_all_other_envs || {
-        echo "ERROR: 其它 Conda 环境未全部创建成功。" >&2
+        echo "ERROR: Failed to create all required Conda environments." >&2
         return 1
     }
-    echo "其它 Conda 环境创建及检查：PASS"
+    echo "Remaining Conda environments passed creation and validation checks."
     [[ -L "$CONTROL_TARGET" ]] || record_new_environment "$CONTROL_TARGET" control
     [[ -L "$BISCUIT_TARGET" ]] || record_new_environment "$BISCUIT_TARGET" biscuit
     [[ -L "$BISMARK_TARGET" ]] || record_new_environment "$BISMARK_TARGET" bismark
@@ -1095,12 +1111,12 @@ run_conda_section() {
         previous_release_path="${previous_release_path%.}"
     fi
     publish_release
-    echo "已原子发布 Conda release：$NEW_RELEASE_PATH"
+    echo "Atomically published the Conda release: $NEW_RELEASE_PATH"
     prune_superseded_releases "$previous_release_path"
     txn_release_lock "$ENVIRONMENT_LOCK" || return $?
     trap - EXIT
     echo
-    echo "Alopex Conda release 构建并激活成功："
+    echo "The Alopex Conda release is built and active:"
     echo "  platform     : $NATIVE_SUBDIR"
     echo "  seed         : $SEED_CONDA"
     echo "  control conda: $CONTROL_CONDA"
@@ -1112,12 +1128,12 @@ run_conda_section() {
     echo "  rastair      : $RASTAIR_TARGET"
     echo "  notebook     : $NOTEBOOK_TARGET"
     echo
-    echo "后续状态检查 / 自动修复请统一执行："
+    echo "Run the following command for future checks and repairs:"
     echo "  bash $PIPELINE_ROOT/core/doctor.sh"
 }
 
 
-# Reference 构建、验证与事务恢复
+# Reference builds, validation, and transaction recovery
 CONTROL_ENV="$CURRENT_RELEASE/control"
 BISCUIT_ENV="$CURRENT_RELEASE/biscuit"
 BISMARK_ENV="$CURRENT_RELEASE/bismark"
@@ -1164,7 +1180,7 @@ register_reference_temp() {
     local path="$1"
     case "$path" in
         "$REFERENCE_BUILD_ROOT"/*) ;;
-        *) echo "ERROR: 拒绝登记 $REFERENCE_BUILD_ROOT 之外的临时路径： $path" >&2; return 2 ;;
+        *) echo "ERROR: Refusing to register a temporary path outside $REFERENCE_BUILD_ROOT: $path" >&2; return 2 ;;
     esac
     REFERENCE_TEMP_PATHS+=("$path")
 }
@@ -1192,13 +1208,13 @@ stop_reference_children() {
     REFERENCE_CHILD_PIDS=""
 }
 
-# 持锁且无活动构建子进程时回收候选目录，保留提交 journal 与恢复备份。
+# Reclaim candidate directories only while holding the lock and after the build process exits. Keep the commit journal and recovery backups.
 cleanup_stale_reference_builds() {
     mkdir -p "$REFERENCE_BUILD_ROOT"
     find "$REFERENCE_BUILD_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'reference.*' -exec rm -rf {} + 2>/dev/null || true
 }
 
-# 只在安装/恢复全部完成后调用。先解除回滚状态，避免递归清理部分成功后丢失完成标记却再次回滚。
+# Call after installation or recovery is complete. Disarm rollback before recursive cleanup can remove the completion marker.
 retire_reference_journal() {
     local journal="$1" rollback_marker="$2"
     if [[ -f "$journal/$rollback_marker" ]]; then
@@ -1266,63 +1282,63 @@ MM10_BISMARK_COMBINED_READY=0
 MM10_DOWNSTREAM_READY=0
 MM10_BUNDLE_READY=0
 
-# BISCUIT index 后缀通过 dna_pipeline index-suffixes CLI 惰性读取，避免 Shell 双写清单。
+# Look up BISCUIT index suffixes on demand through the index-suffixes CLI so the shell shares the canonical list.
 _biscuit_index_suffixes() {
     local suffixes
     suffixes="$(env PYTHONPATH="$PIPELINE_ROOT/core" "$PYTHON_BIN" -m alopex index-suffixes)" || return $?
     [[ -n "$suffixes" ]] || return 1
     printf '.fai\n%s\n' "$suffixes"
 }
-# index 中断时 BISCUIT 可能留下的工作文件；不属于 READY identity，只用于清理。
+# BISCUIT work files left by interrupted indexing. Clean them up separately from files that define the READY identity.
 _biscuit_transient_suffixes() {
     env PYTHONPATH="$PIPELINE_ROOT/core" "$PYTHON_BIN" -m alopex index-suffixes --transient
 }
 
 usage_reference() {
     cat <<'USAGE'
-用法：
+Usage:
   bash core/doctor.sh reference [--check]
 
-作用：
-  构建、验证并记录 Alopex 标准 hg38 / mm10 reference。
+Reference setup:
+  Build, verify, and record the standard Alopex hg38 and mm10 references.
 
-参数：
+Options:
   --check
-      只运行轻量 preflight 并验证两套标准 bundle 是否 READY；不构建、不提交 SLURM。
+      Run read-only preflight checks and confirm that both standard bundles are READY.
 
-仅在需要重建对应组件时要求 source：
-  assembled FASTA rebuild: 对应 hg38/mm10 genome + lambda + pUC19
-  downstream rebuild: 对应 species 的固定 GENCODE GTF
-  现成完整 FASTA/index 可直接导入并复用，无需 source 文件。
+Source files are required only for components that need rebuilding:
+  Assembled FASTA: the corresponding hg38 or mm10 genome plus lambda and pUC19.
+  Downstream references: the pinned GENCODE GTF for the species.
+  Complete existing FASTA and index files can be imported and reused without source files.
 
-标准输出：
-  hg38: GIAB v3 的 218 条序列加 lambda 和 pUC19，共 220 条。
-  mm10: GRCm38 的 66 条序列加 lambda 和 pUC19，共 68 条。
-  下游: protein-coding TSS ±2000 bp / 20 bp bins + primary-contig single-CpG BED.gz
+Standard outputs:
+  hg38: 218 GIAB v3 sequences plus lambda and pUC19 (220 total).
+  mm10: 66 GRCm38 sequences plus lambda and pUC19 (68 total).
+  Downstream: protein-coding TSS windows spanning ±2000 bp in 20 bp bins, and a single-CpG BED.gz for primary contigs.
 
-本脚本不会联网下载 reference。
-其它物种由用户准备最终 FASTA、FAI、所选后端的索引和下游参考。
+Provide any needed reference downloads before running the command.
+For other species, supply the final FASTA and FAI, the selected backend's indexes, and the downstream references.
 
-运行前检查：
-  只读核对已有 reference bundle。需要重建时，按组件检查对应的源 FASTA 或 GTF。
-  源 FAI 须通过必需 contig、长度及 FASTA 实际布局核对。索引重建通过验证后原子替换。
-  preflight 不生成详细 build plan；若 hg38/mm10 已全部 READY，脚本直接成功结束，不申请 SLURM。
+Preflight:
+  Validate the existing reference bundles without writing. For components that need rebuilding, check their source FASTA or GTF.
+  Validate the source FAI against required contigs, lengths, and the FASTA layout. Replace rebuilt indexes atomically after validation.
+  If both bundles are already READY, preflight exits successfully without submitting a Slurm job.
 
-Linux/HPC 行为：
-  当前有效 SLURM allocation 只要 >= 16 CPU / 128 GiB 就直接构建；
-  因此 32 CPU / 128 GiB、16 CPU / 256 GiB 等更大 allocation 都直接复用。
-  若不在 SLURM、资源不足或无法安全确认资源，则申请 16 CPU / 128 GiB，
-  新 job 重新执行本脚本并再次经过同一 preflight/resource gate。
-  若已有小资源 allocation 禁止 nested sbatch，请回登录节点重跑。
+Linux HPC:
+  Build directly inside an active Slurm allocation with at least 16 CPUs and 128 GiB of memory.
+  For example, allocations with 32 CPUs and 128 GiB or 16 CPUs and 256 GiB both qualify.
+  If an allocation is absent, insufficient, or cannot be verified, request 16 CPUs and 128 GiB.
+  The new job reruns this command with the same preflight and resource checks.
+  If nested submission is unavailable in an undersized allocation, rerun from a login node.
 
-并发约束：
-  同一 Alopex/reference 目录不支持并发执行多个 core/doctor.sh reference。
-  请保证一次只运行一个 reference setup；违反该约束属于不支持的用法。
-  单次受锁事务会按 CPU/RAM 自适应并行两个物种的独立阶段。
+Concurrency:
+  Use one core/doctor.sh reference process per Alopex/reference directory.
+  Wait for an existing reference setup to finish before starting another.
+  In one locked transaction, independent stages for both species run in parallel when the CPU and memory budget allows.
 
-失败清理：
-  所有 rebuild 都在 resources/.build/reference.* 临时目录完成并验证后提交。
-  FAIL、Ctrl-C、TERM 或 HUP 只清理未提交临时目录；运行前已存在的正式 reference/index 不作为 rollback workspace。
+Failure cleanup:
+  Rebuilds run in resources/.build/reference.* and are published after validation.
+  Failure, Ctrl+C, TERM, or HUP cleans only uncommitted temporary directories and keeps existing reference and index files out of the rollback workspace.
 USAGE
 }
 
@@ -1330,19 +1346,19 @@ USAGE
 check_prerequisites_reference() {
     local mode="${1:-readonly}"
     [[ -x "$PYTHON_BIN" ]] || {
-        echo "ERROR: control Python 缺失：$PYTHON_BIN" >&2
-        echo "请先运行：bash core/doctor.sh" >&2
+        echo "ERROR: The control Python executable is missing: $PYTHON_BIN" >&2
+        echo "Run bash core/doctor.sh first." >&2
         return 127
     }
     [[ "$mode" == readonly ]] && return 0
-    [[ "$mode" == build ]] || { echo "ERROR: 无效的前置检查模式： $mode" >&2; return 2; }
-    [[ -x "$BWA_BIN" ]] || { echo "ERROR: reference 构建需要 rastair 环境的 bwa： $BWA_BIN" >&2; return 127; }
+    [[ "$mode" == build ]] || { echo "ERROR: Invalid preflight mode: $mode" >&2; return 2; }
+    [[ -x "$BWA_BIN" ]] || { echo "ERROR: Building references requires bwa from the Rastair environment: $BWA_BIN" >&2; return 127; }
     [[ -x "$SAMTOOLS_BIN" && -x "$BISCUIT_BIN" ]] || {
-        echo "ERROR: reference 构建需要 biscuit 环境的 samtools/biscuit： $BISCUIT_ENV" >&2
+        echo "ERROR: Building references requires samtools and biscuit from the BISCUIT environment: $BISCUIT_ENV" >&2
         return 127
     }
     [[ -x "$BISMARK_BIN" && -x "$BISMARK_GENOME_PREP_BIN" && -x "$BOWTIE2_BUILD_BIN" ]] || {
-        echo "ERROR: reference 构建需要 bismark/bismark_genome_preparation/bowtie2-build： $BISMARK_ENV" >&2
+        echo "ERROR: Building references requires bismark, bismark_genome_preparation, and bowtie2-build: $BISMARK_ENV" >&2
         return 127
     }
     mkdir -p "$SOURCE_DIR" \
@@ -1362,11 +1378,11 @@ ensure_source_fai() {
     local label="$1" fasta="$2" fai="${2}.fai" rc
     if [[ ( -e "$fai" || -L "$fai" ) && ! "$fasta" -nt "$fai" ]]; then
         if fai_contract_check source "$label" "$fai" "$fasta"; then return 0; else rc=$?; fi
-        # 只有内容不合格（1）才重建，访问或读取故障保留原索引。
+        # Rebuild only when validation reports invalid content (status 1). Preserve the existing index on access or read errors.
         (( rc == 1 )) || return "$rc"
     fi
 
-    echo "正在校验并重建 source FASTA 索引： $fasta"
+    echo "Validating and rebuilding the source FASTA index: $fasta"
     env PYTHONPATH="$PIPELINE_ROOT/core" "$PYTHON_BIN" -m alopex rebuild-source-fai \
         --label "$label" --fasta "$fasta" --samtools "$SAMTOOLS_BIN"
 }
@@ -1376,7 +1392,7 @@ check_sources_for_build_plan() {
 
     if (( HG38_ASSEMBLED_READY == 0 )); then
         for path in "$HG38_SOURCE" "$LAMBDA_SOURCE" "$PUC19_SOURCE"; do
-            [[ -s "$path" ]] || { echo "缺少或为空：$path" >&2; missing=1; }
+            [[ -s "$path" ]] || { echo "Missing or empty: $path" >&2; missing=1; }
         done
         (( missing == 0 )) || return 2
         ensure_source_fai hg38 "$HG38_SOURCE" || return $?
@@ -1385,7 +1401,7 @@ check_sources_for_build_plan() {
     fi
     if (( MM10_ASSEMBLED_READY == 0 )); then
         for path in "$MM10_SOURCE" "$LAMBDA_SOURCE" "$PUC19_SOURCE"; do
-            [[ -s "$path" ]] || { echo "缺少或为空：$path" >&2; missing=1; }
+            [[ -s "$path" ]] || { echo "Missing or empty: $path" >&2; missing=1; }
         done
         (( missing == 0 )) || return 2
         ensure_source_fai mm10 "$MM10_SOURCE" || return $?
@@ -1393,10 +1409,10 @@ check_sources_for_build_plan() {
         ensure_source_fai pUC19 "$PUC19_SOURCE" || return $?
     fi
     if (( HG38_DOWNSTREAM_READY == 0 )); then
-        [[ -s "$HG38_GTF_SOURCE" ]] || { echo "缺少或为空：$HG38_GTF_SOURCE" >&2; return 2; }
+        [[ -s "$HG38_GTF_SOURCE" ]] || { echo "Missing or empty: $HG38_GTF_SOURCE" >&2; return 2; }
     fi
     if (( MM10_DOWNSTREAM_READY == 0 )); then
-        [[ -s "$MM10_GTF_SOURCE" ]] || { echo "缺少或为空：$MM10_GTF_SOURCE" >&2; return 2; }
+        [[ -s "$MM10_GTF_SOURCE" ]] || { echo "Missing or empty: $MM10_GTF_SOURCE" >&2; return 2; }
     fi
     return 0
 }
@@ -1437,13 +1453,13 @@ clear_reference_derivatives() {
     rm -rf -- "$fasta.bismark" "$fasta.bwa"
 }
 
-# 每个物种独占组装事务，未完成时拒绝 assembled readiness。
+# Hold an exclusive assembly transaction per species. Report assembly readiness only after the transaction finishes.
 assembled_commit_journal() {
     case "$1" in hg38|mm10) ;; *) return 2 ;; esac
     printf '%s/%s.fasta.COMMITTING\n' "$REFERENCE_BUILD_ROOT" "$1"
 }
 
-# 新 FASTA/FAI 安装前回滚旧文件，安装后继续清理旧派生产物；重复恢复保留未搬回的备份。
+# Recover the old files before the new FASTA and FAI are installed. After installation, resume cleanup of the old derivatives. Repeated recovery preserves backups yet to be restored.
 recover_assembled_commit() {
     local species journal fasta target name existed backup old_fasta old_fai
     (( $# > 0 )) || set -- hg38 mm10
@@ -1456,7 +1472,7 @@ recover_assembled_commit() {
             continue
         fi
         [[ "$(cat "$journal/TARGET")" == "$fasta" ]] || {
-            echo "ERROR: 组装 journal TARGET 与受管 reference 不符：$journal" >&2
+            echo "ERROR: The assembly journal TARGET does not match the managed reference: $journal" >&2
             return 1
         }
         if [[ -f "$journal/INSTALLED" ]]; then
@@ -1490,7 +1506,7 @@ recover_assembled_commit() {
     done
 }
 
-# 先完整安装经校验的 FASTA/FAI，再使旧 index/TSS/CpG 失效；失败保留独立于候选目录的 journal。
+# Install the complete verified FASTA and FAI before invalidating the old index, TSS, and CpG files. Keep the journal separate from the candidate directory so it survives failure.
 commit_assembled_reference() {
     local species="$1" candidate="$2" fasta="$3" journal name target existed rc expected
     case "$species" in hg38) expected="$HG38_REFERENCE" ;; mm10) expected="$MM10_REFERENCE" ;; *) return 2 ;; esac
@@ -1536,21 +1552,21 @@ assemble_reference() {
     build_dir="$(mktemp -d "$REFERENCE_BUILD_ROOT/reference.${species}.fasta.XXXXXX")" || return $?
     register_reference_temp "$build_dir" || return $?
     tmp_fasta="$build_dir/${output##*/}"
-    echo "在临时目录组装 $species FASTA： $build_dir"
+    echo "Assembling in a temporary directory for the $species FASTA: $build_dir"
 
     "$SAMTOOLS_BIN" faidx "$genome_source" "${wanted[@]}" > "$tmp_fasta" || return $?
     env PYTHONPATH="$PIPELINE_ROOT/core" "$PYTHON_BIN" -m alopex append-spikein \
         --lambda-fasta "$LAMBDA_SOURCE" --puc19-fasta "$PUC19_SOURCE" --target-fasta "$tmp_fasta" || return $?
     "$SAMTOOLS_BIN" faidx "$tmp_fasta" || return $?
-    echo "等长 hard-mask $species 官方 analysis-set 区间；保留原始坐标。"
+    echo "Hard-masking the official $species analysis-set intervals while preserving sequence length and coordinates."
     env PYTHONPATH="$PIPELINE_ROOT/core" "$PYTHON_BIN" -m alopex mask-analysis-reference \
         --species "$species" --fasta "$tmp_fasta" || return $?
     fai_contract_check assembled "$species" "$tmp_fasta.fai" "$tmp_fasta" || {
-        echo "ERROR: 临时组装的 $species FASTA 未通过 contig、顺序、长度、对照序列或 analysis-set hard-mask 校验。" >&2
+        echo "ERROR: The staged $species FASTA failed contig, contig order, length, control sequence, or analysis-set masking checks." >&2
         return 1
     }
 
-    echo "临时组装的 $species FASTA 已通过校验，开始提交。"
+    echo "The staged $species FASTA passed validation. Publishing the assembly."
     commit_assembled_reference "$species" "$tmp_fasta" "$output" || return $?
     rm -rf -- "$build_dir"
 }
@@ -1569,18 +1585,18 @@ biscuit_index_ready() {
     reference_binding check --reference "$fasta" --kind biscuit
 }
 
-# 每个物种独占 sidecar journal，允许 hg38/mm10 并行提交与独立恢复。
+# Use an exclusive sidecar journal per species so hg38 and mm10 can commit in parallel and recover independently.
 biscuit_commit_journal() {
     local species
     case "$1" in
         "$HG38_REFERENCE") species=hg38 ;;
         "$MM10_REFERENCE") species=mm10 ;;
-        *) echo "ERROR: BISCUIT reference 不属于受管物种：$1" >&2; return 2 ;;
+        *) echo "ERROR: BISCUIT reference is not a managed species: $1" >&2; return 2 ;;
     esac
     printf '%s/%s.biscuit-sidecar.COMMITTING\n' "$REFERENCE_BUILD_ROOT" "$species"
 }
 
-# BACKUPS_READY 前未触碰 public；FINISHED 后仅继续清 journal，不回滚已完整安装的文件族。
+# Before BACKUPS_READY, published files are untouched. After FINISHED, complete journal cleanup and leave the new file set installed.
 recover_biscuit_commit() {
     local journal fasta target backup suffix suffixes
     (( $# > 0 )) || set -- "$HG38_REFERENCE" "$MM10_REFERENCE"
@@ -1595,12 +1611,12 @@ recover_biscuit_commit() {
         [[ -n "$suffixes" ]] || return 1
         target="$(cat "$journal/TARGET" 2>/dev/null || true)"
         if [[ "$target" != "$fasta" ]]; then
-            echo "ERROR: BISCUIT sidecar journal TARGET 与物种不符，拒绝恢复：$journal" >&2
+            echo "ERROR: The BISCUIT sidecar journal TARGET does not match the species. Refusing to recover it: $journal" >&2
             return 1
         fi
-        echo "恢复中断的 BISCUIT sidecar 提交： $fasta"
+        echo "Recovering an interrupted BISCUIT sidecar publication: $fasta"
         backup="$journal/backup"
-        # 绑定回执也是旧文件族的一员；恢复前撤候选回执，全部成员恢复后再放回。
+        # The binding receipt belongs to the old file set. Remove the candidate receipt before recovery, then restore the old receipt after the rest of the files.
         rm -f -- "$fasta.biscuit.reference.json" || return $?
         while IFS= read -r suffix; do
             [[ -n "$suffix" ]] || return 1
@@ -1616,7 +1632,7 @@ recover_biscuit_commit() {
 
 commit_biscuit_sidecars() {
     local fasta="$1" tmp_fasta="$2" suffix suffixes transient_suffixes
-    # 进程替换不会传播枚举器的退出码；先完整取得清单，再触碰旧索引。
+    # Process substitution hides the enumerator's exit status. Read the complete list successfully before touching the existing index.
     suffixes="$(_biscuit_index_suffixes)" || return $?
     transient_suffixes="$(_biscuit_transient_suffixes)" || return $?
     [[ -n "$suffixes" ]] || return 1
@@ -1633,7 +1649,7 @@ commit_biscuit_sidecars() {
     done <<< "$suffixes"
 }
 
-# 检查普通 BWA 索引的完整五文件家族。
+# Check the complete five-file standard BWA index.
 bwa_index_ready() {
     local fasta="$1" root="${2:-$1.bwa}" path paths
     [[ "$root" != "$fasta.bwa" || ! -e "$REFERENCE_BUILD_ROOT/bwa-index.COMMITTING" ]] || return 1
@@ -1645,7 +1661,7 @@ bwa_index_ready() {
     [[ "$root" != "$fasta.bwa" ]] || reference_binding check --reference "$fasta" --kind rastair
 }
 
-# 恢复未完成的普通 BWA 目录替换；完整候选提交后才删除旧索引。
+# Recover an unfinished standard BWA directory replacement. Remove the old index only after committing the complete candidate.
 recover_bwa_commit() {
     local journal="$REFERENCE_BUILD_ROOT/bwa-index.COMMITTING" target
     [[ -d "$journal" ]] || return 0
@@ -1664,7 +1680,7 @@ recover_bwa_commit() {
     retire_reference_journal "$journal" PREPARED
 }
 
-# 在独立目录构建普通 BWA 索引，并通过可恢复事务替换完整家族。
+# Build a standard BWA index in a separate directory, then replace the full file set using a recoverable transaction.
 build_bwa_index() {
     local fasta="$1" build_dir journal="$REFERENCE_BUILD_ROOT/bwa-index.COMMITTING"
     mkdir -p "$REFERENCE_BUILD_ROOT" || return $?
@@ -1698,21 +1714,21 @@ build_biscuit_index() {
     build_dir="$(mktemp -d "$REFERENCE_BUILD_ROOT/reference.${species}.biscuit.XXXXXX")" || return $?
     register_reference_temp "$build_dir" || return $?
     tmp_fasta="$build_dir/${fasta##*/}"
-    echo "在临时目录构建 BISCUIT index： $build_dir"
+    echo "Building in a temporary directory for the BISCUIT index: $build_dir"
     reference_binding begin --reference "$fasta" --build-input "$build_dir/input.json" || return $?
     cp "$fasta" "$tmp_fasta" || return $?
     "$SAMTOOLS_BIN" faidx "$tmp_fasta" || return $?
     "$BISCUIT_BIN" index "$tmp_fasta" || return $?
     while IFS= read -r suffix; do
         [[ -n "$suffix" && -s "${tmp_fasta}${suffix}" ]] || {
-            echo "ERROR: 临时 BISCUIT index 不完整，保留已有公开 index。" >&2
+            echo "ERROR: The staged BISCUIT index is incomplete. Keeping the published index." >&2
             return 1
         }
     done <<< "$suffixes"
 
-    echo "临时 BISCUIT index 已通过校验，开始提交 sidecars。"
+    echo "The staged BISCUIT index passed validation. Publishing its sidecar files."
     [[ ! -e "$journal" ]] || {
-        echo "ERROR: BISCUIT sidecar 提交 journal 尚未恢复： $journal" >&2
+        echo "ERROR: The BISCUIT sidecar publication journal still needs recovery: $journal" >&2
         return 1
     }
     mv -- "$build_dir" "$journal" || return $?
@@ -1728,7 +1744,7 @@ build_biscuit_index() {
     rm -f -- "$fasta.biscuit.reference.json" || return $?
 
     if ! commit_biscuit_sidecars "$fasta" "$tmp_fasta"; then
-        echo "ERROR: BISCUIT sidecar 提交失败，正在恢复上一完整文件族。" >&2
+        echo "ERROR: BISCUIT sidecar publication failed. Restoring the previous complete file set." >&2
         recover_biscuit_commit "$fasta" || return $?
         return 1
     fi
@@ -1738,7 +1754,7 @@ build_biscuit_index() {
 }
 
 
-# 复用统一枚举检查当前模式的完整 Bowtie2 家族；构建期校验候选目录。
+# Use the shared enumerator to check the complete Bowtie 2 file set for the current mode. Validate the candidate directory during builds.
 bismark_component_ready() {
     local fasta="$1" root="$2" mode="$3" fasta_size genome_size paths path
     local -a args=(--reference "$fasta" --backend bismark --bismark-root "$root")
@@ -1771,12 +1787,12 @@ bismark_index_ready() {
     bismark_standard_index_ready "$fasta" && bismark_combined_index_ready "$fasta"
 }
 
-# Bismark 组件只移动当前模式的文件，保留另一模式；journal 不参与临时目录回收。
+# Move only files belonging to the selected Bismark mode. Keep the other mode's files and exclude the journal from temporary directory cleanup.
 bismark_commit_journal() {
     printf '%s/bismark-index.COMMITTING\n' "$REFERENCE_BUILD_ROOT"
 }
 
-# 已搬回的备份以原位文件为恢复边界；恢复再次中断时不会删除已经复原的组件。
+# Treat backups already moved back into place as recovered. A second interruption must leave restored components intact.
 recover_bismark_commit() {
     local journal root relative existed backup target
     journal="$(bismark_commit_journal)"
@@ -1787,7 +1803,7 @@ recover_bismark_commit() {
     fi
     root="$(cat "$journal/TARGET")" || return $?
     case "$root" in "$HG38_REFERENCE.bismark"|"$MM10_REFERENCE.bismark") ;;
-        *) echo "ERROR: Bismark journal TARGET 不属于受管 reference：$journal" >&2; return 1 ;;
+        *) echo "ERROR: The Bismark journal TARGET does not match a managed reference: $journal" >&2; return 1 ;;
     esac
     [[ -n "$root" && -s "$journal/ENTRIES" ]] || return 1
     while IFS=$'\t' read -r relative existed; do
@@ -1818,7 +1834,7 @@ commit_bismark_component() {
     local -a components=()
     [[ "$mode" != local ]] || kind=bismark-local
     binding="$kind.reference.json"
-    # 同内容genome.fa保持原inode，避免重建另一模式使其有效内容绑定失效。
+    # Keep the same inode when genome.fa has identical content, preserving the other mode's valid content binding during a rebuild.
     if [[ ! -s "$root/genome.fa" ]] || ! cmp -s "$candidate/genome.fa" "$root/genome.fa"; then components+=(genome.fa); fi
     case "$mode" in
         local) components+=(Bisulfite_Genome/CT_conversion Bisulfite_Genome/GA_conversion) ;;
@@ -1867,19 +1883,19 @@ build_bismark_standard_index() {
     mkdir -p "$tmp_root" || return $?
     reference_binding begin --reference "$fasta" --build-input "$tmp_root/input.json" || return $?
     cp "$fasta" "$tmp_root/genome.fa" || return $?
-    echo "在临时目录构建标准 Bismark CT/GA Bowtie2 indexes： $tmp_root"
-    echo "Bismark index 线程：CT/GA 各最多 $BISMARK_INDEX_THREADS_PER_STRAND 个 bowtie2-build 线程，总计最多 $((BISMARK_INDEX_THREADS_PER_STRAND * 2)) 个。"
+    echo "Building in a temporary directory for the standard Bismark CT/GA Bowtie2 indexes: $tmp_root"
+    echo "Bismark indexing allows at most $BISMARK_INDEX_THREADS_PER_STRAND bowtie2-build threads per CT/GA strand and $((BISMARK_INDEX_THREADS_PER_STRAND * 2)) in total."
     if (( BISMARK_INDEX_THREADS_PER_STRAND >= 2 )); then
         "$BISMARK_GENOME_PREP_BIN" --bowtie2 --parallel "$BISMARK_INDEX_THREADS_PER_STRAND" --path_to_aligner "$(dirname "$BOWTIE2_BUILD_BIN")" "$tmp_root" || return $?
     else
         "$BISMARK_GENOME_PREP_BIN" --bowtie2 --path_to_aligner "$(dirname "$BOWTIE2_BUILD_BIN")" "$tmp_root" || return $?
     fi
     bismark_standard_index_ready "$fasta" "$tmp_root" || {
-        echo "ERROR: 临时 Bismark CT/GA indexes 不完整，保留已有公开 index。" >&2
+        echo "ERROR: The staged Bismark CT/GA indexes are incomplete. Keeping the published indexes." >&2
         return 1
     }
 
-    echo "临时标准 Bismark indexes 已通过校验，开始提交 CT/GA 组件。"
+    echo "The staged standard Bismark indexes passed validation. Publishing the CT/GA components."
     commit_bismark_component "$fasta" "$tmp_root" local || return $?
     rm -rf -- "$build_dir"
 }
@@ -1894,25 +1910,25 @@ build_bismark_combined_index() {
     mkdir -p "$tmp_root" || return $?
     reference_binding begin --reference "$fasta" --build-input "$tmp_root/input.json" || return $?
     cp "$fasta" "$tmp_root/genome.fa" || return $?
-    echo "为 Combined 发布构建临时 Bismark index bundle： $tmp_root"
-    echo "Bismark Combined index 最多使用 $BISMARK_COMBINED_INDEX_THREADS 个 bowtie2-build 线程。"
+    echo "Building in a temporary directory for the Bismark Combined index bundle: $tmp_root"
+    echo "The Bismark Combined index uses up to $BISMARK_COMBINED_INDEX_THREADS bowtie2-build threads."
     if (( BISMARK_COMBINED_INDEX_THREADS >= 2 )); then
         "$BISMARK_BIN" prepare --combined_genome --parallel "$BISMARK_COMBINED_INDEX_THREADS" --path_to_aligner "$(dirname "$BOWTIE2_BUILD_BIN")" "$tmp_root" || return $?
     else
         "$BISMARK_BIN" prepare --combined_genome --path_to_aligner "$(dirname "$BOWTIE2_BUILD_BIN")" "$tmp_root" || return $?
     fi
     bismark_combined_index_ready "$fasta" "$tmp_root" || {
-        echo "ERROR: 临时 Bismark Combined index 不完整，保留已有公开 CT/GA indexes。" >&2
+        echo "ERROR: The staged Bismark Combined index is incomplete. Keeping the published CT/GA indexes." >&2
         return 1
     }
 
     commit_bismark_component "$fasta" "$tmp_root" combined || return $?
     rm -rf -- "$build_dir"
     bismark_combined_index_ready "$fasta" || {
-        echo "ERROR: 已提交的 Bismark Combined index 未通过校验。" >&2
+        echo "ERROR: The published Bismark Combined index failed validation." >&2
         return 1
     }
-    echo "Bismark Combined index 已校验并提交；已有 CT/GA indexes 已复用。"
+    echo "The Bismark Combined index passed validation and is published. The existing CT/GA indexes were reused."
 }
 
 
@@ -1930,7 +1946,7 @@ downstream_reference_paths() {
             DOWNSTREAM_SINGLE_CPG="$MM10_SINGLE_CPG"
             ;;
         *)
-            echo "ERROR: 不支持的受管 reference 物种： $species" >&2
+            echo "ERROR: Unsupported managed reference species: $species" >&2
             return 2
             ;;
     esac
@@ -1969,7 +1985,7 @@ recover_downstream_commit() {
         return 0
     fi
 
-    echo "恢复中断的 $species downstream reference 提交。"
+    echo "Recovering an interrupted $species downstream reference publication."
     rm -f -- "$DOWNSTREAM_TSS" "$DOWNSTREAM_SINGLE_CPG" "$DOWNSTREAM_TSS.reference.json" "$DOWNSTREAM_SINGLE_CPG.reference.json" || return $?
     mkdir -p "$(dirname "$DOWNSTREAM_TSS")" "$(dirname "$DOWNSTREAM_SINGLE_CPG")" || return $?
     backup="$journal/backup"
@@ -1995,7 +2011,7 @@ build_downstream_references() {
     new="$build_dir/new"
     mkdir -p "$new" || return $?
 
-    echo "在临时目录构建 $species downstream TSS + single-CpG references： $build_dir"
+    echo "Building in a temporary directory for the $species downstream TSS and single-CpG references: $build_dir"
     env PYTHONPATH="$PIPELINE_ROOT/core" "$PYTHON_BIN" -m alopex build-downstream \
         --species "$species" \
         --fasta "$fasta" \
@@ -2003,13 +2019,13 @@ build_downstream_references() {
         --tss-bed "$new/tss.bed" \
         --single-cpg-bed "$new/single_cpg.bed.gz" || return $?
     downstream_files_ready "$new/tss.bed" "$new/single_cpg.bed.gz" || {
-        echo "ERROR: 临时 $species downstream references 不完整，保留已有公开文件。" >&2
+        echo "ERROR: The staged $species downstream references are incomplete. Keeping the published files." >&2
         return 1
     }
 
     journal="$(downstream_commit_journal "$species")"
     [[ ! -e "$journal" ]] || {
-        echo "ERROR: downstream 提交 journal 尚未恢复： $journal" >&2
+        echo "ERROR: The downstream publication journal still needs recovery: $journal" >&2
         return 1
     }
     mv -- "$build_dir" "$journal" || return $?
@@ -2030,14 +2046,14 @@ build_downstream_references() {
        ! mv -f -- "$new/single_cpg.bed.gz.reference.json" "$DOWNSTREAM_SINGLE_CPG.reference.json" ||
        ! reference_binding relocate --reference "$fasta" --kind downstream --tss-bed "$DOWNSTREAM_TSS" --single-cpg-bed "$DOWNSTREAM_SINGLE_CPG" ||
        ! reference_binding check --reference "$fasta" --kind downstream --tss-bed "$DOWNSTREAM_TSS" --single-cpg-bed "$DOWNSTREAM_SINGLE_CPG" --annotation-gtf "$DOWNSTREAM_GTF" --species "$species"; then
-        echo "ERROR: $species downstream 提交失败，正在恢复上一完整代。" >&2
+        echo "ERROR: Publication of the $species downstream files failed. Restoring the previous complete set." >&2
         recover_downstream_commit "$species" || return $?
         return 1
     fi
 
     : > "$journal/FINISHED" || return $?
     retire_reference_journal "$journal" BACKUPS_READY || return $?
-    echo "$species downstream TSS + single-CpG 已校验并提交。"
+    echo "The $species downstream TSS and single-CpG references passed validation and are published."
 }
 
 
@@ -2045,20 +2061,20 @@ validate_reference() {
     local species="$1" fasta="$2"
 
     primary_contigs_ready "$species" "$fasta" || {
-        echo "ERROR: $species assembled FASTA 的主染色体/spike-in 结构不正确：$fasta" >&2
+        echo "ERROR: The $species assembled FASTA has unexpected primary chromosomes or spike-in sequences: $fasta" >&2
         return 1
     }
     biscuit_index_ready "$fasta" || {
-        echo "ERROR: $species FASTA/FAI/BISCUIT index 不完整：$fasta" >&2
+        echo "ERROR: An $species FASTA, FAI, or BISCUIT index file is incomplete: $fasta" >&2
         return 1
     }
-    bwa_index_ready "$fasta" || { echo "ERROR: BWA index 不完整： $fasta.bwa" >&2; return 1; }
+    bwa_index_ready "$fasta" || { echo "ERROR: The BWA index is incomplete: $fasta.bwa" >&2; return 1; }
     bismark_index_ready "$fasta" || {
-        echo "ERROR: $species Bismark index 不完整或 genome.fa 与 reference 不一致：$fasta.bismark" >&2
+        echo "ERROR: The $species Bismark index is incomplete or genome.fa differs from the reference: $fasta.bismark" >&2
         return 1
     }
     downstream_references_ready "$species" "$fasta" || {
-        echo "ERROR: $species 下游 TSS/single-CpG reference 不完整：$(dirname "$fasta")" >&2
+        echo "ERROR: The $species downstream TSS or single-CpG reference is incomplete: $(dirname "$fasta")" >&2
         return 1
     }
 }
@@ -2081,7 +2097,7 @@ evaluate_reference_state() {
         hg38) prefix="HG38" ;;
         mm10) prefix="MM10" ;;
         *)
-            echo "ERROR: 不支持的受管 reference 物种： $species" >&2
+            echo "ERROR: Unsupported managed reference species: $species" >&2
             return 2
             ;;
     esac
@@ -2111,9 +2127,9 @@ prepare_reference_build_plan() {
     evaluate_reference_state mm10 "$MM10_REFERENCE"
 
     if (( HG38_BUNDLE_READY == 1 && MM10_BUNDLE_READY == 1 )); then
-        echo "构建计划：hg38 / mm10 reference bundles 已 READY。"
+        echo "Build plan: The hg38 and mm10 reference bundles are READY."
     else
-        echo "构建计划：仅修复未通过校验的实际组件。"
+        echo "Build plan: Repair only the components that failed validation."
     fi
 }
 detect_reference_build_resources() {
@@ -2162,7 +2178,7 @@ detect_reference_build_resources() {
         REFERENCE_PARALLEL_DOWNSTREAM=0
     fi
 
-    echo "自适应 reference 资源：CPU=${REFERENCE_BUILD_CPUS}，内存=${REFERENCE_BUILD_MEM_MIB} MiB，Bismark CT/GA 每链线程=${BISMARK_INDEX_THREADS_PER_STRAND}，Combined 线程=${BISMARK_COMBINED_INDEX_THREADS}，双物种 BISCUIT 并行=${REFERENCE_PARALLEL_BISCUIT}，双物种 downstream 并行=$REFERENCE_PARALLEL_DOWNSTREAM"
+    echo "Reference build resources: CPUs=${REFERENCE_BUILD_CPUS}, memory=${REFERENCE_BUILD_MEM_MIB} MiB, Bismark CT/GA threads per strand=${BISMARK_INDEX_THREADS_PER_STRAND}, Combined threads=${BISMARK_COMBINED_INDEX_THREADS}, parallel BISCUIT builds=${REFERENCE_PARALLEL_BISCUIT}, parallel downstream builds=$REFERENCE_PARALLEL_DOWNSTREAM"
 }
 
 
@@ -2171,7 +2187,7 @@ setup_reference() {
     local prefix assembled_ready bundle_ready
 
     echo
-    echo "=== 标准 reference：$species ==="
+    echo "=== Standard reference: $species ==="
 
     case "$species" in
         hg38)
@@ -2185,20 +2201,20 @@ setup_reference() {
             bundle_ready="$MM10_BUNDLE_READY"
             ;;
         *)
-            echo "ERROR: 不支持的受管 reference 物种： $species" >&2
+            echo "ERROR: Unsupported managed reference species: $species" >&2
             return 2
             ;;
     esac
 
     if (( bundle_ready == 1 )); then
-        echo "$species reference bundle 已 READY，无需重建或刷新 manifest。"
+        echo "The $species reference bundle is READY. The current indexes and manifest are up to date."
         return 0
     fi
 
     if (( assembled_ready == 1 )); then
-        echo "复用结构有效的 $species 组装 reference： $fasta"
+        echo "Reusing the $species assembly after validating its structure: $fasta"
     else
-        echo "构建计划：组装后的 $species FASTA/FAI 未通过结构检查，重建 FASTA 与依赖 indexes。"
+        echo "Build plan: The assembled $species FASTA or FAI failed structural validation. Rebuild the FASTA and its dependent indexes."
         assemble_reference "$species" "$genome_source" "$fasta" || return $?
         printf -v "${prefix}_BWA_READY" '%d' 0
         printf -v "${prefix}_BISCUIT_READY" '%d' 0
@@ -2214,7 +2230,7 @@ build_species_biscuit() {
     case "$species" in hg38) fasta="$HG38_REFERENCE"; prefix=HG38 ;; mm10) fasta="$MM10_REFERENCE"; prefix=MM10 ;; *) return 2 ;; esac
     eval "ready=\${${prefix}_BISCUIT_READY}"
     if (( ready == 1 )); then
-        echo "复用完整 BISCUIT indexes： $fasta"
+        echo "Reusing the complete BISCUIT indexes: $fasta"
     else
         build_biscuit_index "$fasta"
     fi
@@ -2223,7 +2239,7 @@ build_species_biscuit() {
 run_biscuit_phase() {
     local hg_pid mm_pid hg_rc=0 mm_rc=0
     if (( REFERENCE_PARALLEL_BISCUIT == 1 && HG38_BISCUIT_READY == 0 && MM10_BISCUIT_READY == 0 )); then
-        echo "并行构建 hg38 与 mm10 BISCUIT indexes。"
+        echo "Building the hg38 and mm10 BISCUIT indexes in parallel."
         build_species_biscuit hg38 & hg_pid=$!
         build_species_biscuit mm10 & mm_pid=$!
         REFERENCE_CHILD_PIDS="$hg_pid $mm_pid"
@@ -2244,14 +2260,14 @@ build_species_bismark() {
     eval "combined_ready=\${${prefix}_BISMARK_COMBINED_READY}"
 
     if (( standard_ready == 1 )); then
-        echo "复用标准 Bismark CT/GA indexes： $fasta.bismark"
+        echo "Reusing the standard Bismark CT/GA indexes: $fasta.bismark"
     else
         build_bismark_standard_index "$fasta" || return $?
         printf -v "${prefix}_BISMARK_STANDARD_READY" '%d' 1
     fi
 
     if (( combined_ready == 1 )); then
-        echo "复用 Bismark Combined index： $fasta.bismark/Bisulfite_Genome/Combined"
+        echo "Reusing the Bismark Combined index: $fasta.bismark/Bisulfite_Genome/Combined"
     else
         build_bismark_combined_index "$fasta" || return $?
         printf -v "${prefix}_BISMARK_COMBINED_READY" '%d' 1
@@ -2268,7 +2284,7 @@ build_species_downstream() {
     case "$species" in hg38) fasta="$HG38_REFERENCE"; prefix=HG38 ;; mm10) fasta="$MM10_REFERENCE"; prefix=MM10 ;; *) return 2 ;; esac
     eval "ready=\${${prefix}_DOWNSTREAM_READY}"
     if (( ready == 1 )); then
-        echo "复用 downstream TSS + single-CpG references： $(dirname "$fasta")"
+        echo "Reusing the downstream TSS and single-CpG references: $(dirname "$fasta")"
     else
         build_downstream_references "$species" "$fasta"
     fi
@@ -2277,7 +2293,7 @@ build_species_downstream() {
 run_downstream_phase() {
     local hg_pid mm_pid hg_rc=0 mm_rc=0
     if (( REFERENCE_PARALLEL_DOWNSTREAM == 1 && HG38_DOWNSTREAM_READY == 0 && MM10_DOWNSTREAM_READY == 0 )); then
-        echo "并行构建 hg38 与 mm10 downstream references。"
+        echo "Building the hg38 and mm10 downstream references in parallel."
         build_species_downstream hg38 & hg_pid=$!
         build_species_downstream mm10 & mm_pid=$!
         REFERENCE_CHILD_PIDS="$hg_pid $mm_pid"
@@ -2308,12 +2324,12 @@ finalize_reference_species() {
 }
 
 
-# Reference 的 Slurm 调度与阶段入口
+# Reference scheduling under Slurm and stage entrypoints
 slurm_resources_sufficient() {
     local cpus mem_mib
 
     [[ -n "${SLURM_JOB_ID:-}" ]] || {
-        echo "未检测到活动的 Slurm allocation。"
+        echo "No active Slurm allocation found."
         return 1
     }
 
@@ -2322,7 +2338,7 @@ slurm_resources_sufficient() {
         cpus="${SLURM_CPUS_PER_TASK:-}"
     fi
     if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
-        echo "Slurm job ${SLURM_JOB_ID}：无法确认已分配 CPU，将提交独立 reference 作业。"
+        echo "Slurm job ${SLURM_JOB_ID}: Could not determine the allocated CPUs. Submitting a separate reference build job."
         return 1
     fi
 
@@ -2331,23 +2347,23 @@ slurm_resources_sufficient() {
     elif [[ "${SLURM_MEM_PER_CPU:-}" =~ ^[1-9][0-9]*$ ]]; then
         mem_mib=$(( SLURM_MEM_PER_CPU * cpus ))
     else
-        echo "Slurm job ${SLURM_JOB_ID}：无法确认已分配内存，将提交独立 reference 作业。"
+        echo "Slurm job ${SLURM_JOB_ID}: Could not determine the allocated memory. Submitting a separate reference build job."
         return 1
     fi
 
-    echo "当前 Slurm allocation：job=${SLURM_JOB_ID}，CPU=${cpus}，内存=${mem_mib} MiB"
-    echo "Reference 资源下限：CPU>=${REFERENCE_MIN_CPUS}，内存>=${REFERENCE_MIN_MEM_MIB} MiB"
+    echo "Active Slurm allocation: job=${SLURM_JOB_ID}, CPUs=${cpus}, memory=${mem_mib} MiB"
+    echo "Minimum reference build resources: CPUs>=${REFERENCE_MIN_CPUS}, memory>=${REFERENCE_MIN_MEM_MIB} MiB"
 
     if (( cpus >= REFERENCE_MIN_CPUS && mem_mib >= REFERENCE_MIN_MEM_MIB )); then
-        echo "当前 Slurm allocation 资源充足，直接复用。"
+        echo "The current Slurm allocation meets the reference build requirements. Reusing it."
         return 0
     fi
 
-    echo "当前 Slurm allocation 低于 reference 资源下限，另行提交构建作业。"
+    echo "The current Slurm allocation falls below the reference build requirements. Submitting a separate build job."
     return 1
 }
 
-# 进度文本同时进 stdout（run_logged 路线收进 detail log）与控制 tty（stdout 被重定向时）。
+# Write progress to stdout, captured by run_logged, and to the controlling terminal if stdout was redirected.
 progress_tee() {
     local data
     data="$(cat)"
@@ -2359,12 +2375,12 @@ progress_tee() {
     return 0
 }
 
-# 以当前用户的 sacct 记账终判；空记录重试，记账不可用时由调用方复验产物。
+# Get final status from the current user's sacct records. Retry empty records and defer to caller-side output validation if accounting is unavailable.
 slurm_job_final_status() {
     local job_id="$1" retry_sleep="${2:-5}"
     local attempt row state exit_code
     command -v sacct >/dev/null 2>&1 || {
-        echo "WARNING: sacct 不可用，无法读取作业 $job_id 的退出状态；由构建段终验确认结果。"
+        echo "WARNING: sacct is unavailable. The final build checks will verify job $job_id."
         return 0
     }
     state=""
@@ -2378,25 +2394,25 @@ slurm_job_final_status() {
         sleep "$retry_sleep"
     done
     if [[ -z "$state" ]]; then
-        echo "WARNING: 作业 $job_id 尚无 accounting 记录；由构建段终验确认结果。"
+        echo "WARNING: Accounting data is pending for job $job_id. The final build checks will verify its output."
         return 0
     fi
-    echo "Slurm job $job_id 最终状态：state=$state exit=$exit_code"
+    echo "Slurm job $job_id final status: state=$state exit=$exit_code"
     [[ "$state" == COMPLETED && "$exit_code" == 0:0 ]] && return 0
     return 1
 }
 
-# 轮询队列和日志后以 sacct 终判；Ctrl+C 只脱离等待，不取消作业。
+# Poll the queue and logs, then get the final status from sacct. Ctrl+C ends the wait while leaving the job running.
 wait_slurm_job_with_progress() {
     local job_id="$1" log_file="$2" label="$3" poll_seconds="${4:-30}"
     local waited=0 polls=0 last_state_key="" state_key queue_output
     local state runtime node reason last_log_lines=-1 log_lines saved_int_trap
     saved_int_trap="$(trap -p INT)"
-    trap 'printf "job %s 仍在运行，已脱离等待；可 tail -f %s 观察或 scancel %s\n" "$job_id" "$log_file" "$job_id" >&2; exit 130' INT
+    trap 'printf "Stopped waiting for job %s. Use tail -f %s to view its log or scancel %s to cancel it.\n" "$job_id" "$log_file" "$job_id" >&2; exit 130' INT
     while :; do
         if ! queue_output="$(squeue -h -j "$job_id" -o '%T|%M|%N|%r' 2>&1)"; then
             [[ "$queue_output" == *"Invalid job id"* ]] && break
-            printf '[%s] squeue 不可用，重试：%s\n' "$label" "$queue_output" | progress_tee
+            printf '[%s] squeue unavailable, retrying: %s\n' "$label" "$queue_output" | progress_tee
             sleep "$poll_seconds"
             waited=$((waited + poll_seconds))
             continue
@@ -2430,17 +2446,17 @@ wait_slurm_job_with_progress() {
     slurm_job_final_status "$job_id"
 }
 
-# 提交 reference 构建 SLURM 作业并轮询等待；失败时回读其日志尾部。
+# Submit a Slurm reference build and poll until it finishes. On failure, show the end of its log.
 submit_slurm_reference_setup() {
     local sbatch_bin job_output job_id ref_log log_pattern
 
     sbatch_bin="$(command -v sbatch || true)"
     [[ -n "$sbatch_bin" && -x "$sbatch_bin" ]] || {
-        echo "ERROR: 当前 Linux/HPC 环境找不到可执行的 sbatch。" >&2
+        echo "ERROR: sbatch is unavailable on this Linux HPC host." >&2
         if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-            echo "当前位于 SLURM job/allocation（job=${SLURM_JOB_ID}），但该节点不能提交新的作业。" >&2
+            echo "The current Slurm allocation (job=${SLURM_JOB_ID}) cannot submit new jobs." >&2
         fi
-        echo "请回到可执行 sbatch 的 HPC 登录节点重新运行：" >&2
+        echo "Run the following command on a login node with sbatch:" >&2
         echo "  bash core/doctor.sh reference" >&2
         return 127
     }
@@ -2449,12 +2465,12 @@ submit_slurm_reference_setup() {
     log_pattern="$REFERENCE_LOG_ROOT/reference_setup_%j.log"
 
     if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-        echo "当前 Slurm allocation 不满足或无法确认满足 reference 资源要求：job=${SLURM_JOB_ID}"
-        echo "提交独立 reference 作业，当前作业等待其结束。"
+        echo "The current Slurm allocation falls short of the reference build requirements, or its resources could not be verified: job=${SLURM_JOB_ID}"
+        echo "Submitting a separate reference build job and waiting for it to finish."
     else
-        echo "Linux/HPC 入口没有足够的 allocation，提交独立 reference 作业。"
+        echo "The Linux HPC session has insufficient allocated resources. Submitting a separate reference build job."
     fi
-    echo "Slurm 资源：${REFERENCE_SUBMIT_CPUS} CPU，${REFERENCE_SUBMIT_MEM} 内存"
+    echo "Slurm resources: ${REFERENCE_SUBMIT_CPUS} CPUs, ${REFERENCE_SUBMIT_MEM} memory"
 
     job_output="$($sbatch_bin \
         --parsable \
@@ -2468,13 +2484,13 @@ submit_slurm_reference_setup() {
         --error="$log_pattern" \
         --export=ALL \
         "$DOCTOR_SELF_PATH" reference)" || {
-        echo "ERROR: reference 构建的 sbatch 提交失败。" >&2
+        echo "ERROR: sbatch failed to submit the reference build." >&2
         return 1
     }
     job_id="${job_output%%;*}"
     job_id="${job_id%%.*}"
     if ! [[ "$job_id" =~ ^[0-9]+$ ]]; then
-        echo "ERROR: 无法从以下输出解析 Slurm job ID： $job_output" >&2
+        echo "ERROR: Could not parse a Slurm job ID from this output: $job_output" >&2
         return 1
     fi
     ref_log="$REFERENCE_LOG_ROOT/reference_setup_${job_id}.log"
@@ -2482,21 +2498,21 @@ submit_slurm_reference_setup() {
     echo "SLURM log    : $ref_log"
 
     if ! wait_slurm_job_with_progress "$job_id" "$ref_log" "reference build"; then
-        echo "ERROR: Slurm reference 构建失败（job ${job_id}）。" >&2
+        echo "ERROR: Slurm reference build failed (job ${job_id})." >&2
         if [[ -f "$ref_log" ]]; then
-            echo "--- Slurm 作业日志末尾： $ref_log ---" >&2
+            echo "--- Slurm job log tail: $ref_log ---" >&2
             tail -n 40 -- "$ref_log" >&2 || true
-            echo "--- Slurm 作业日志结束 ---" >&2
+            echo "--- End of Slurm job log ---" >&2
         else
-            echo "找不到 Slurm 作业日志；可列出候选： ls -t $REFERENCE_LOG_ROOT/reference_setup_*.log" >&2
+            echo "Slurm job log not found. List candidate logs with: ls -t $REFERENCE_LOG_ROOT/reference_setup_*.log" >&2
         fi
         if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-            echo "如果集群禁止计算节点 nested sbatch，请回登录节点重新运行：" >&2
+            echo "If this cluster disallows nested sbatch, retry from a login node:" >&2
             echo "  bash core/doctor.sh reference" >&2
         fi
         return 1
     fi
-    echo "Slurm reference 构建完成：job $job_id"
+    echo "Slurm reference build finished: job $job_id"
 }
 
 run_reference_build() {
@@ -2507,7 +2523,7 @@ run_reference_build() {
     if (( HG38_ASSEMBLED_READY == 0 || MM10_ASSEMBLED_READY == 0 || HG38_DOWNSTREAM_READY == 0 || MM10_DOWNSTREAM_READY == 0 )); then
         check_sources_for_build_plan || return $?
     else
-        echo "跳过 source FASTA/GTF 校验：本次仅需已有组装 reference/index。"
+        echo "Checking the existing reference assembly and indexes without validating the source FASTA and GTF files."
     fi
 
     detect_reference_build_resources || return $?
@@ -2523,7 +2539,7 @@ run_reference_build() {
     finalize_reference_species mm10 || return $?
 
     echo
-    echo "SUCCESS: hg38 / mm10 FASTA、BISCUIT/Bismark/BWA index、TSS 与 single-CpG reference 均已物理验证。"
+    echo "SUCCESS: Verified both reference bundles on disk, including FASTA, BISCUIT/Bismark/BWA indexes, and TSS and single-CpG references."
 }
 
 
@@ -2533,10 +2549,10 @@ run_preflight_checks() {
     if reference_bundle_ready hg38 "$HG38_REFERENCE" &&
        reference_bundle_ready mm10 "$MM10_REFERENCE"; then
         REFERENCES_READY=1
-        echo "预检：hg38 / mm10 reference bundles 已 READY，复用已有 indexes。"
+        echo "Preflight: Both reference bundles are READY. Reusing the existing indexes."
     else
         REFERENCES_READY=0
-        echo "预检：至少一个 reference/index/downstream 组件需要修复。"
+        echo "Preflight: At least one reference, index, or downstream component needs repair."
     fi
 }
 
@@ -2548,12 +2564,12 @@ main_reference() {
 
     if (( REFERENCES_READY == 1 )); then
         echo
-        echo "SUCCESS: hg38 / mm10 reference bundles 已完整，无需构建。"
+        echo "SUCCESS: The hg38 and mm10 reference bundles are complete."
         return 0
     fi
 
     if (( CHECK_ONLY == 1 )); then
-        echo "NOT READY: 至少一个标准 reference bundle 需要构建或修复。" >&2
+        echo "NOT READY: At least one standard reference bundle requires a build or repair." >&2
         return 1
     fi
 
@@ -2564,35 +2580,35 @@ main_reference() {
             with_transaction_lock_reference run_reference_build
             ;;
         Linux)
-            echo "平台：Linux HPC"
+            echo "Platform: Linux HPC"
             if slurm_resources_sufficient; then
                 with_transaction_lock_reference run_reference_build
             else
                 submit_slurm_reference_setup || return $?
                 run_preflight_checks
                 if (( REFERENCES_READY == 1 )); then
-                    echo "SUCCESS: Slurm 构建后 reference bundles 已通过 READY 终验。"
+                    echo "SUCCESS: The reference bundles passed final validation after the Slurm build."
                 else
-                    echo "ERROR: Slurm 构建后 reference bundles 仍未 READY。" >&2
+                    echo "ERROR: The reference bundles failed final validation after the Slurm build." >&2
                     return 1
                 fi
             fi
             ;;
         *)
-            echo "ERROR: 不支持的操作系统： $platform" >&2
-            echo "支持的构建平台为 macOS（Darwin）和 Linux HPC。" >&2
+            echo "ERROR: Unsupported operating system: $platform" >&2
+            echo "Supported build platforms are macOS (Darwin) and Linux HPC." >&2
             exit 2
             ;;
     esac
 }
 
 
-# reference 段入口：分派的唯一调用目标；flow 首行自带 set 严格模式。
+# Reference entrypoint. The dispatcher calls this function, which starts in strict shell mode.
 run_reference_section() {
     set -euo pipefail
     CHECK_ONLY=0
     if (( $# > 1 )); then
-        echo "ERROR: core/doctor.sh reference 只接受 --check 或 --help。" >&2
+        echo "ERROR: core/doctor.sh reference accepts only --check or --help." >&2
         usage_reference >&2
         return 2
     fi
@@ -2606,8 +2622,8 @@ run_reference_section() {
                 return 0
                 ;;
             *)
-                echo "ERROR: core/doctor.sh reference 不接受参数：$1" >&2
-                echo "hg38/mm10 由脚本统一管理；其它物种由用户自行构建。" >&2
+                echo "ERROR: Unknown argument for core/doctor.sh reference: $1" >&2
+                echo "Doctor manages hg38 and mm10. Build references for other species separately." >&2
                 usage_reference >&2
                 return 2
                 ;;
@@ -2617,7 +2633,7 @@ run_reference_section() {
 }
 
 
-# Rust 解复用器构建与原子发布
+# Rust demultiplexer build and atomic publication
 DEMUX_ROOT="$PIPELINE_ROOT/core/demux_rs"
 RUST_STATE_ROOT="$PIPELINE_ROOT/conda/rust"
 RUST_LOG_ROOT="$RUST_STATE_ROOT/logs"
@@ -2674,22 +2690,22 @@ SLURM_MEM="16G"
 
 usage_demux() {
     cat <<'USAGE'
-用法:
+Usage:
   bash core/doctor.sh demux [--check]
 
-选项:
+Options:
   --check
-    只读校验已记录的 Rust 源码/二进制 identity 是否一致。
+    Check that the recorded Rust source identity matches the published binary without writing.
 
-行为:
+Build behavior:
   macOS:
-    本机拉取 Rust crates，然后在本机测试并构建 demux_rs。
+    Fetch Rust crates, then test and build demux_rs locally.
 
   Linux HPC:
-    先检查 Cargo.lock 依赖在 Pipeline 私有共享 Cargo 缓存中是否齐全。
-    齐全时：已在 SLURM 作业内则立即离线构建，否则提交一个 8 CPU / 16 GiB 的 SLURM 构建作业。
-    不齐全时：只允许在登录节点补齐缺失 crates；SLURM 计算节点内会失败，
-    并提示用户回到登录节点重跑。
+    Check whether all Cargo.lock dependencies are in the pipeline's private shared Cargo cache.
+    With a complete cache, build offline inside an active Slurm job or submit a build with 8 CPUs and 16 GiB of memory.
+    Fetch missing crates from a login node. If the cache is incomplete on a Slurm compute node,
+    the command exits and asks you to rerun from a login node.
 USAGE
 }
 
@@ -2697,7 +2713,7 @@ USAGE
 CARGO_BIN="$CONTROL_ENV/bin/cargo"
 RUSTC_BIN="$CONTROL_ENV/bin/rustc"
 
-# 调用单模块 CLI 计算或校验 demux_rs 编译期源码身份。
+# Use the dedicated CLI to compute or check the source identity compiled into demux_rs.
 run_demux_identity_cli() {
     env \
         -u PYTHONHOME -u PYTHONPATH -u PYTHONSTARTUP -u PYTHONUSERBASE -u VIRTUAL_ENV \
@@ -2706,28 +2722,28 @@ run_demux_identity_cli() {
         "$PYTHON_BIN" -m alopex demux-identity "$@"
 }
 
-# 校验 control 环境与 Rust 工具链齐备、demux_rs 源码身份文件存在；build 模式下准备缓存目录。
+# Check the control environment, Rust toolchain, and demux_rs source identity file. Prepare caches in build mode.
 check_prerequisites_demux() {
     [[ -x "$PYTHON_BIN" ]] || {
-        echo "ERROR: 缺少 control 环境： $PYTHON_BIN" >&2
-        echo "请先运行 core/doctor.sh；手动重建 Conda 可运行 core/doctor.sh conda。" >&2
+        echo "ERROR: The control environment is missing: $PYTHON_BIN" >&2
+        echo "Run core/doctor.sh first. Use core/doctor.sh conda to rebuild the Conda environments." >&2
         return 127
     }
 
     [[ -x "$CARGO_BIN" ]] || {
-        echo "ERROR: 缺少 control Cargo： $CARGO_BIN" >&2
-        echo "请先运行 core/doctor.sh；手动重建 Conda 可运行 core/doctor.sh conda。" >&2
+        echo "ERROR: Cargo is missing from the control environment: $CARGO_BIN" >&2
+        echo "Run core/doctor.sh first. Use core/doctor.sh conda to rebuild the Conda environments." >&2
         return 127
     }
 
     [[ -x "$RUSTC_BIN" ]] || {
-        echo "ERROR: 缺少 control rustc： $RUSTC_BIN" >&2
-        echo "请先运行 core/doctor.sh；手动重建 Conda 可运行 core/doctor.sh conda。" >&2
+        echo "ERROR: rustc is missing from the control environment: $RUSTC_BIN" >&2
+        echo "Run core/doctor.sh first. Use core/doctor.sh conda to rebuild the Conda environments." >&2
         return 127
     }
 
     [[ -f "$DEMUX_ROOT/Cargo.toml" && -f "$DEMUX_ROOT/Cargo.lock" ]] || {
-        echo "ERROR: 以下目录缺少 Cargo.toml/Cargo.lock： $DEMUX_ROOT" >&2
+        echo "ERROR: Cargo.toml or Cargo.lock is missing from: $DEMUX_ROOT" >&2
         return 2
     }
     if [[ "${1:-build}" == "build" ]]; then
@@ -2736,19 +2752,19 @@ check_prerequisites_demux() {
 }
 
 fetch_dependencies() {
-    echo "下载 Rust 依赖到 Pipeline 私有 Cargo 缓存： $CARGO_HOME"
+    echo "Downloading Rust dependencies to the Pipeline private Cargo cache: $CARGO_HOME"
     "$CARGO_BIN" fetch --manifest-path "$DEMUX_ROOT/Cargo.toml" --locked
 }
 
 check_offline_dependencies() {
-    echo "检查共享 Cargo 缓存中的 Rust 依赖是否完整： $CARGO_HOME"
-    echo "提示：网络文件系统上的校验可能数分钟没有输出。"
+    echo "Checking Rust dependencies in the shared Cargo cache: $CARGO_HOME"
+    echo "On a network filesystem, this check can take several minutes to produce output."
     local started="$SECONDS"
     "$CARGO_BIN" fetch \
         --manifest-path "$DEMUX_ROOT/Cargo.toml" \
         --locked \
         --offline || return $?
-    echo "Rust 依赖缓存检查完成，用时 $((SECONDS - started))s。"
+    echo "Checked the Rust dependency cache in $((SECONDS - started))s."
 }
 
 demux_source_revision() {
@@ -2758,20 +2774,20 @@ demux_source_revision() {
 verify_built_binary() {
     local expected_revision="$1" binary="${2:-$DEMUX_BIN}"
     [[ -x "$binary" ]] || {
-        echo "ERROR: 构建后仍缺少 demux 二进制： $binary" >&2
+        echo "ERROR: The demux binary is missing after the build: $binary" >&2
         return 1
     }
     run_demux_identity_cli verify-binary "$binary" "$expected_revision" >/dev/null
 }
 
-# 在 demux 事务锁内复用构建缓存，路径按当前 RUST_STATE_ROOT 解析以保持沙箱隔离。
+# Reuse the build cache under the demux transaction lock, resolving paths from the active RUST_STATE_ROOT to isolate the sandbox.
 prepare_demux_build_candidate() {
     mkdir -p "$RUST_STATE_ROOT/candidates" || return $?
     DEMUX_BUILD_CANDIDATE="$RUST_STATE_ROOT/candidates/demux.target"
     export CARGO_TARGET_DIR="$DEMUX_BUILD_CANDIDATE"
 }
 
-# 显式传播发布失败，避免事务条件调用屏蔽 errexit 后覆盖旧二进制。
+# Propagate publication failures explicitly because a conditional transaction call can suppress errexit and let execution overwrite the old binary.
 publish_demux_binary() {
     local source_binary="$1" expected_revision="$2"
     local destination="$DEMUX_BIN" temporary
@@ -2785,14 +2801,14 @@ publish_demux_binary() {
     DEMUX_PUBLISH_TEMP=""
 }
 
-# 在候选目录中离线/在线 cargo test + build demux_rs，校验 identity 后原子发布二进制。
+# Run cargo test and cargo build in the candidate directory, online or offline as configured. Check the identity before publishing the binary atomically.
 build_demux() {
     local offline="$1"
     local jobs="${2:-}"
     local source_revision
     local -a cargo_args=(--release --locked)
 
-    # 使用锁定 libz-sys 自带的 zlib，避免宿主探测成功却被 Conda 链接器漏找 -lz。
+    # Use the pinned libz-sys bundled zlib to avoid successful host detection followed by a missing -lz with the Conda linker.
     export LIBZ_SYS_STATIC=1
 
     if [[ "$offline" == "1" ]]; then
@@ -2807,29 +2823,29 @@ build_demux() {
     source_revision="$(demux_source_revision)" || return $?
     export DNA_PIPELINE_SOURCE_REVISION="$source_revision"
 
-    echo "demux 源码身份： $DNA_PIPELINE_SOURCE_REVISION"
-    echo "Rust 构建节点： $(hostname)"
+    echo "demux source identity: $DNA_PIPELINE_SOURCE_REVISION"
+    echo "Rust build host: $(hostname)"
     if [[ -n "${SLURM_JOB_ID:-}" ]]; then
         echo "SLURM job: $SLURM_JOB_ID"
     fi
 
     if [[ "$offline" == "1" ]]; then
-        echo "正在离线测试 demux_rs……"
+        echo "Testing demux_rs offline..."
     else
-        echo "正在本地测试 demux_rs……"
+        echo "Testing demux_rs locally..."
     fi
     if ! "$CARGO_BIN" test "${cargo_args[@]}"; then
-        echo "ERROR: demux_rs 的 cargo test 失败，候选二进制不发布。" >&2
+        echo "ERROR: cargo test failed for demux_rs. The candidate binary was not published." >&2
         return 1
     fi
 
     if [[ "$offline" == "1" ]]; then
-        echo "正在离线构建 demux_rs……"
+        echo "Compiling demux_rs offline..."
     else
-        echo "正在本地构建 demux_rs……"
+        echo "Compiling demux_rs locally..."
     fi
     if ! "$CARGO_BIN" build "${cargo_args[@]}"; then
-        echo "ERROR: demux_rs 的 cargo build 失败，候选二进制不发布。" >&2
+        echo "ERROR: cargo build failed for demux_rs. The candidate binary was not published." >&2
         return 1
     fi
 
@@ -2840,18 +2856,18 @@ build_demux() {
     printf 'Built: %s\n' "$DEMUX_BIN"
 }
 
-# 提交 8 CPU/16 GiB 的 SLURM 离线构建作业并轮询等待；成功后终验二进制 identity，失败时回读日志尾部。
+# Submit an offline Slurm build with 8 CPUs and 16 GiB of memory, then poll until it finishes. Verify the binary identity on success or show the log tail on failure.
 submit_slurm_build() {
     local sbatch_bin job_output job_id job_log log_pattern
     sbatch_bin="$(command -v sbatch || true)"
     [[ -n "$sbatch_bin" && -x "$sbatch_bin" ]] || {
-        echo "ERROR: 当前 Linux 主机找不到 sbatch。" >&2
-        echo "请在具备 Slurm 客户端的 HPC login 节点运行 core/doctor.sh demux。" >&2
+        echo "ERROR: sbatch is unavailable on this Linux host." >&2
+        echo "Run core/doctor.sh demux on an HPC login node with Slurm client commands." >&2
         return 127
     }
 
     log_pattern="$RUST_LOG_ROOT/demux_build_%j.log"
-    echo "提交 Slurm 离线 demux 构建：8 CPU、16 GiB 内存"
+    echo "Submitting an offline Slurm build for demux_rs with 8 CPUs and 16 GiB of memory."
 
     job_output="$($sbatch_bin \
         --parsable \
@@ -2865,13 +2881,13 @@ submit_slurm_build() {
         --error="$log_pattern" \
         --export=ALL \
         "$DOCTOR_SELF_PATH" demux)" || {
-        echo "ERROR: demux 构建的 sbatch 提交失败。" >&2
+        echo "ERROR: sbatch failed to submit the demux build." >&2
         return 1
     }
     job_id="${job_output%%;*}"
     job_id="${job_id%%.*}"
     if ! [[ "$job_id" =~ ^[0-9]+$ ]]; then
-        echo "ERROR: 无法从以下输出解析 Slurm job ID： $job_output" >&2
+        echo "ERROR: Could not parse a Slurm job ID from this output: $job_output" >&2
         return 1
     fi
     job_log="$RUST_LOG_ROOT/demux_build_${job_id}.log"
@@ -2879,22 +2895,22 @@ submit_slurm_build() {
     echo "SLURM log: $job_log"
 
     if ! wait_slurm_job_with_progress "$job_id" "$job_log" "demux build"; then
-        echo "ERROR: Slurm demux 构建失败（job ${job_id}）。" >&2
+        echo "ERROR: Slurm demux build failed (job ${job_id})." >&2
         if [[ -f "$job_log" ]]; then
-            echo "--- Slurm 作业日志末尾： $job_log ---" >&2
+            echo "--- Slurm job log tail: $job_log ---" >&2
             tail -n 40 -- "$job_log" >&2 || true
-            echo "--- Slurm 作业日志结束 ---" >&2
+            echo "--- End of Slurm job log ---" >&2
         else
-            echo "找不到 Slurm 作业日志；可列出候选： ls -t $RUST_LOG_ROOT/demux_build_*.log" >&2
+            echo "Slurm job log not found. List candidate logs with: ls -t $RUST_LOG_ROOT/demux_build_*.log" >&2
         fi
         return 1
     fi
 
     verify_built_binary "$(demux_source_revision)" || {
-        echo "ERROR: Slurm 构建后 demux 二进制身份校验失败（job ${job_id}）。" >&2
+        echo "ERROR: The demux binary failed identity verification after the Slurm build (job ${job_id})." >&2
         return 1
     }
-    echo "Slurm demux 构建完成：job $job_id"
+    echo "Slurm demux build finished: job $job_id"
 }
 
 demux_fetch_and_build() {
@@ -2908,7 +2924,7 @@ demux_fetch_only() {
     fetch_dependencies
 }
 
-# 主流程：--check 只读校验；否则按 macOS / Linux HPC 分路完成 fetch 与离线构建。
+# With --check, validate without writing. Otherwise, fetch and build offline through the macOS or Linux HPC workflow.
 main_demux() {
     local platform revision
     platform="$(uname -s)"
@@ -2917,7 +2933,7 @@ main_demux() {
         check_prerequisites_demux check
         revision="$(demux_source_revision)"
         verify_built_binary "$revision"
-        echo "READY: demux_rs 源码与二进制身份一致。"
+        echo "READY: The demux_rs binary matches its source identity."
         return 0
     fi
 
@@ -2929,52 +2945,52 @@ main_demux() {
             ;;
 
         Linux)
-            echo "平台：Linux HPC"
+            echo "Platform: Linux HPC"
             check_prerequisites_demux
 
             if check_offline_dependencies; then
-                echo "共享 Cargo 缓存中的 Rust 依赖完整。"
+                echo "The shared Cargo cache contains all required Rust dependencies."
 
                 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-                    echo "检测到当前 Slurm 作业，在现有 allocation 内离线构建 demux_rs。"
+                    echo "Detected an active Slurm job. Building demux_rs offline within the existing allocation."
                     with_transaction_lock_demux demux_offline_build
                 else
-                    echo "Rust 依赖已就绪，提交 Slurm 离线构建。"
+                    echo "Rust dependencies are ready. Submitting an offline build through Slurm."
                     submit_slurm_build
                 fi
             else
-                echo "共享 Cargo 缓存中的 Rust 依赖不完整： $CARGO_HOME" >&2
+                echo "The shared Cargo cache lacks required Rust dependencies: $CARGO_HOME" >&2
 
                 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-                    echo "ERROR: Slurm compute 作业内禁止下载缺失的 Rust 依赖。" >&2
-                    echo "请在 HPC login 节点执行：" >&2
+                    echo "ERROR: A Slurm compute job cannot download missing Rust dependencies." >&2
+                    echo "Run the following command on an HPC login node:" >&2
                     echo "  bash core/doctor.sh demux" >&2
                     exit 2
                 fi
 
-                echo "当前位于 HPC login 节点，下载缺失的 Rust 依赖。"
+                echo "On the HPC login node, download missing Rust dependencies."
                 with_transaction_lock_demux demux_fetch_only
                 submit_slurm_build
             fi
             ;;
 
         *)
-            echo "ERROR: 不支持的操作系统： $platform" >&2
-            echo "支持的平台为 macOS（Darwin）和 Linux HPC。" >&2
+            echo "ERROR: Unsupported operating system: $platform" >&2
+            echo "Supported platforms are macOS (Darwin) and Linux HPC." >&2
             exit 2
             ;;
     esac
 }
 
 
-# 依赖缓存维护
-# 下载段入口：只预热 conda package_cache 与 cargo 依赖缓存；不创建/发布环境、不编译、不提交作业。
+# Dependency cache maintenance
+# Download entrypoint. Warm the Conda package cache and Cargo dependency cache without creating or publishing environments, compiling, or submitting jobs.
 run_download_section() {
     set -euo pipefail
     CHECK_ONLY=0
     export CARGO_HOME
     if (( $# > 0 )); then
-        echo "ERROR: core/doctor.sh download 不接受参数。" >&2
+        echo "ERROR: core/doctor.sh download accepts no arguments." >&2
         doctor_usage >&2
         return 2
     fi
@@ -2993,7 +3009,7 @@ run_download_section() {
     conda_dir="$(cd "$(dirname "$conda_bin")" && pwd -P)"
     help_text="$(run_conda_probe "$conda_bin" create --help)" || return $?
     [[ "$help_text" == *"--download-only"* ]] || {
-        echo "ERROR: $conda_bin 不支持 conda create --download-only，无法预热包缓存。" >&2
+        echo "ERROR: $conda_bin does not support conda create --download-only and cannot populate the package cache." >&2
         return 127
     }
     if [[ "$help_text" == *"--environment-specifier"* ]]; then
@@ -3005,7 +3021,7 @@ run_download_section() {
     trap cleanup_setup_transaction EXIT
     for role in control biscuit bismark rastair notebook; do
         specification="$(extract_env_spec "$role")" || return $?
-        echo "预热 Conda 包缓存： $role"
+        echo "Populating the Conda package cache for $role"
         env \
             "${CLEAN_ENVIRONMENT[@]}" \
             CONDA_ALWAYS_YES=true \
@@ -3024,19 +3040,19 @@ run_download_section() {
     done
     txn_release_lock "$ENVIRONMENT_LOCK" || return $?
     trap - EXIT
-    echo "预热 Rust 依赖缓存： cargo fetch"
+    echo "Populating the Rust dependency cache with cargo fetch."
     with_transaction_lock_demux demux_fetch_only
-    echo "缓存预热完成： $PACKAGE_CACHE 与 ${CARGO_HOME}；后续 conda/demux 段可直接离线复用。"
+    echo "Cached dependencies in $PACKAGE_CACHE and ${CARGO_HOME}. The Conda and demux stages can now run offline."
 }
 
 
-# demux 段入口：分派的唯一调用目标；flow 首行自带 set 严格模式。
+# Demux entrypoint. The dispatcher calls this function, which starts in strict shell mode.
 run_demux_section() {
     set -euo pipefail
     CHECK_ONLY=0
     export CARGO_HOME
     if (( $# > 1 )); then
-        echo "ERROR: core/doctor.sh demux 只接受 --check 或 --help。" >&2
+        echo "ERROR: core/doctor.sh demux accepts only --check or --help." >&2
         usage_demux >&2
         return 2
     fi
@@ -3050,7 +3066,7 @@ run_demux_section() {
                 return 0
                 ;;
             *)
-                echo "ERROR: 未知参数： $1" >&2
+                echo "ERROR: Unknown argument: $1" >&2
                 usage_demux >&2
                 return 2
                 ;;
@@ -3061,7 +3077,7 @@ run_demux_section() {
 }
 
 
-# Doctor fixture、日志与路线回归
+# Doctor fixtures, logs, and route regression tests
 RUN_PIPELINE="$PIPELINE_ROOT/core/run_pipeline.sh"
 
 BENCHMARK_ROOT="$PIPELINE_ROOT/resources/doctor_benchmark"
@@ -3069,7 +3085,7 @@ BENCHMARK_JSON="$BENCHMARK_ROOT/benchmark.json"
 
 DOCTOR_TMP_PARENT="$PIPELINE_ROOT/logs"
 
-# 清理 Doctor 初始化期间被中断的本轮沙箱。
+# Clean up the current Doctor sandbox if initialization is interrupted.
 doctor_early_cleanup() {
     local status=$?
     trap - EXIT INT TERM HUP
@@ -3088,7 +3104,7 @@ DOCTOR_ACTIVE_ROUTE_PIDS=""
 DOCTOR_ACTIVE_ROUTE_JOB_IDS=""
 
 
-# 有界终止的进度与告警统一进 detail 日志。
+# Send termination progress and warnings to the detail log.
 doctor_terminate_pid_bounded() {
     txn_terminate_pid_bounded "$1" "$2" "${DOCTOR_TERMINATION_GRACE_SECONDS:-15}" "${3:-0}" \
         >> "$DETAIL_LOG" 2>&1
@@ -3110,7 +3126,7 @@ stop_active_routes() {
     for active_pid in ${DOCTOR_ACTIVE_ROUTE_PIDS:-}; do
         [[ "$active_pid" =~ ^[0-9]+$ ]] || continue
         if txn_pid_is_running "$active_pid"; then
-            printf '向活动 Doctor route（pid=%s）发送 TERM\n' "$active_pid" >> "$DETAIL_LOG"
+            printf 'Sending TERM to the active Doctor route (pid=%s)\n' "$active_pid" >> "$DETAIL_LOG"
             txn_signal_process_tree "$active_pid" TERM
         fi
     done
@@ -3131,14 +3147,14 @@ doctor_fail_fast_routes() {
     local now
     now="$(date +%s)"
     if [[ -n "${ROUTE_A_RC:-}" ]] && (( ROUTE_A_RC != 0 )) && [[ -z "${ROUTE_B_RC:-}" ]]; then
-        printf 'Route A 失败，rc=%s；请求取消 Route B。\n' "$ROUTE_A_RC" >> "$DETAIL_LOG"
+        printf 'Route A failed (rc=%s). Requesting cancellation of Route B.\n' "$ROUTE_A_RC" >> "$DETAIL_LOG"
         [[ "${ROUTE_B_JOB_ID:-}" =~ ^[0-9]+$ ]] && scancel "$ROUTE_B_JOB_ID" >> "$DETAIL_LOG" 2>&1 || true
         doctor_terminate_pid_bounded "$ROUTE_B_PID" "Route B after Route A failure"
         ROUTE_B_RC=143
         ROUTE_B_FINISHED="$now"
         ROUTE_B_CANCELLED=1
     elif [[ -n "${ROUTE_B_RC:-}" ]] && (( ROUTE_B_RC != 0 )) && [[ -z "${ROUTE_A_RC:-}" ]]; then
-        printf 'Route B 失败，rc=%s；请求取消 Route A。\n' "$ROUTE_B_RC" >> "$DETAIL_LOG"
+        printf 'Route B failed (rc=%s). Requesting cancellation of Route A.\n' "$ROUTE_B_RC" >> "$DETAIL_LOG"
         [[ "${ROUTE_A_JOB_ID:-}" =~ ^[0-9]+$ ]] && scancel "$ROUTE_A_JOB_ID" >> "$DETAIL_LOG" 2>&1 || true
         doctor_terminate_pid_bounded "$ROUTE_A_PID" "Route A after Route B failure"
         ROUTE_A_RC=143
@@ -3148,7 +3164,7 @@ doctor_fail_fast_routes() {
     doctor_refresh_active_route_pids
 }
 
-# Doctor 小型路线在 allocation 内本地运行；login 节点按路线提交独立的小型整路线作业。
+# Run the small Doctor workflows locally inside an allocation. From a login node, submit one small end-to-end job per workflow.
 start_doctor_route() {
     local route="$1" project="$2" route_log="$3" job_var="$4" pid_var="$5"
     local worker job_output job_id worker_mem
@@ -3182,22 +3198,18 @@ EOF
         [[ -z "${job_id:-}" ]] || summary "[Alopex job] $job_id $route"
     fi
 }
-doctor_sandbox_identity() {
-    [[ -d "$1" && ! -L "$1" ]] || return 1
-    stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' "$1"
-}
 remove_doctor_sandbox() {
     local expected_prefix="$DOCTOR_TMP_PARENT/doctor." current
     [[ -n "${TMP_ROOT:-}" && "$TMP_ROOT" == "$expected_prefix"* && "$TMP_ROOT" != "$DOCTOR_TMP_PARENT" ]] || {
-        printf '拒绝清理不安全的 Doctor 沙箱路径： %s\n' "${TMP_ROOT:-<empty>}" >> "$DETAIL_LOG"
+        printf 'Refusing to remove an unsafe Doctor sandbox path: %s\n' "${TMP_ROOT:-<empty>}" >> "$DETAIL_LOG"
         return 2
     }
     [[ -e "$TMP_ROOT" || -L "$TMP_ROOT" ]] || return 0
-    current="$(doctor_sandbox_identity "$TMP_ROOT")" && [[ "$current" == "${DOCTOR_SANDBOX_ID:-}" ]] || {
-        printf 'Doctor 沙箱身份改变，保留当前目录： %s\n' "$TMP_ROOT" >> "$DETAIL_LOG"
+    current="$(doctor_directory_identity "$TMP_ROOT")" && [[ "$current" == "${DOCTOR_SANDBOX_ID:-}" ]] || {
+        printf 'The Doctor sandbox identity changed. Keeping the directory: %s\n' "$TMP_ROOT" >> "$DETAIL_LOG"
         return 2
     }
-    # 删除目录项只需目录可写。文件可能硬链接到其他结果，不能更改它的权限。
+    # Removing a directory entry only requires the directory to be writable. Leave file permissions intact because other results may share the same inode.
     find "$TMP_ROOT" -type d -exec chmod u+rwx {} + 2>> "$DETAIL_LOG" || true
     rm -rf -- "$TMP_ROOT" >> "$DETAIL_LOG" 2>&1
     [[ ! -e "$TMP_ROOT" ]]
@@ -3208,7 +3220,7 @@ summary() {
 }
 detail_section() { printf '\n===== %s =====\n' "$1" >> "$DETAIL_LOG"; }
 
-# 只为完整阶段编号；构建修复与 manifest 刷新作为阶段内部命令记录。
+# Number only complete stages. Record build repairs and manifest refreshes as commands within their stage.
 doctor_step_start() {
     DOCTOR_STEP=$((DOCTOR_STEP + 1))
     CURRENT_STEP="$1"
@@ -3221,21 +3233,21 @@ doctor_step_ok() {
     summary "Step $DOCTOR_STEP/$DOCTOR_TOTAL_STEPS OK: $CURRENT_STEP ($(( $(date +%s) - DOCTOR_STEP_STARTED ))s$note)"
 }
 
-# 汇集失败路线的 controller 日志末尾，未生成日志时明确记录。
+# Collect the ends of failed workflows' controller logs, and report missing logs explicitly.
 append_controller_failure_tail() {
     local project="$1" route_label="$2" controller_log found=0
     for controller_log in "$project"/04_logs/controller/*.log; do
         [[ -f "$controller_log" ]] || continue
         found=1
         {
-            printf '\n--- %s controller 失败日志末尾：%s ---\n' "$route_label" "$controller_log"
+            printf '\n--- %s controller failure log tail: %s ---\n' "$route_label" "$controller_log"
             tail -n 160 "$controller_log" 2>/dev/null || true
         } >> "$DETAIL_LOG"
     done
-    (( found == 1 )) || printf '\n--- %s controller 未生成失败日志 ---\n' "$route_label" >> "$DETAIL_LOG"
+    (( found == 1 )) || printf '\n--- %s controller produced no failure log ---\n' "$route_label" >> "$DETAIL_LOG"
 }
 
-# 内部命令的原生输出与退出码仅进 detail；保留活动 PID 以便中断时收尾。
+# Record the internal command's native output and exit status in the detail log. Track its PID for interrupt cleanup.
 run_logged() {
     local label="$1" rc started; shift
     started="$(date +%s)"; detail_section "$label"
@@ -3243,31 +3255,31 @@ run_logged() {
     "$@" >> "$DETAIL_LOG" 2>&1 & DOCTOR_ACTIVE_COMMAND_PID=$!
     wait "$DOCTOR_ACTIVE_COMMAND_PID"; rc=$?
     DOCTOR_ACTIVE_COMMAND_PID=""
-    printf '命令结束：%s（rc=%s；%ss）\n' "$label" "$rc" "$(( $(date +%s) - started ))" >> "$DETAIL_LOG"
+    printf 'Command finished: %s (rc=%s, %ss)\n' "$label" "$rc" "$(( $(date +%s) - started ))" >> "$DETAIL_LOG"
     return "$rc"
 }
-# Doctor 全局收尾器：停活动子进程、按成败保留/清理沙箱并输出最终状态。
+# Stop active children, keep or remove the sandbox based on the result, and report final status.
 finish_doctor() {
-    local status=$? cleanup_status="已删除"
+    local status=$? cleanup_status="removed"
     trap - EXIT INT TERM HUP
     stop_active_command
     stop_active_routes
     if (( status != 0 )); then
-        summary "Step $DOCTOR_STEP/$DOCTOR_TOTAL_STEPS FAIL: $CURRENT_STEP （rc=${status}；详见 detail 日志）"
+        summary "Step $DOCTOR_STEP/$DOCTOR_TOTAL_STEPS FAIL: $CURRENT_STEP (rc=${status}. See the detail log.)"
     fi
     if (( status == 0 )); then
         if ! remove_doctor_sandbox; then
-            cleanup_status="删除失败（保留：${TMP_ROOT}）"
-            summary "[FAIL] Doctor 无法删除已完成的沙箱： $TMP_ROOT"
+            cleanup_status="removal failed (kept at ${TMP_ROOT})"
+            summary "[FAIL] Doctor could not remove the completed sandbox: $TMP_ROOT"
             status=1
         fi
     else
-        cleanup_status="为失败诊断保留：$TMP_ROOT"
+        cleanup_status="kept for troubleshooting: $TMP_ROOT"
     fi
     if (( status == 0 )); then FINAL_STATUS=READY; else FINAL_STATUS="NOT READY"; fi
     summary ""
     summary "FINAL STATUS: $FINAL_STATUS"
-    summary "临时沙箱： $cleanup_status"
+    summary "Temporary sandbox: $cleanup_status"
     exit "$status"
 }
 ensure_builder_ready() {
@@ -3281,26 +3293,26 @@ ensure_builder_ready() {
     fi
 
     if [[ "$section" == conda && "$(uname -s)" == Linux && -n "${SLURM_JOB_ID:-}" ]]; then
-        summary "[FAIL] Conda 只读检查未通过；请在登录节点运行 bash core/doctor.sh conda，计算节点不尝试安装或重建。"
+        summary "[FAIL] The read-only Conda check failed. Run bash core/doctor.sh conda on a login node. Installation and rebuild are disabled on compute nodes."
         return 1
     fi
-    summary "[REPAIR] $label 尚未 READY，执行 $section 构建"
+    summary "[REPAIR] $label needs repair. Building with the $section stage."
     run_logged "$label repair" bash "$DOCTOR_SELF_PATH" "$section" || {
-        summary "[FAIL] $label 修复失败"
+        summary "[FAIL] $label repair failed"
         return 1
     }
     run_logged "$label re-check" bash "$DOCTOR_SELF_PATH" "$section" --check || {
-        summary "[FAIL] $label 修复完成，但 READY 复验失败"
+        summary "[FAIL] $label repair completed, but verification failed"
         return 1
     }
-    doctor_step_ok "已修复并通过复验"
+    doctor_step_ok "Repaired and verified"
 }
 
 CONTROL_PYTHON="$CONTROL_ENV/bin/python"
 BISMARK_SAMTOOLS="$BISMARK_ENV/bin/samtools"
 BISCUIT_SAMTOOLS="$BISCUIT_ENV/bin/samtools"
 
-# 在临时沙箱内摆放一条 smoke 项目的目录骨架、FASTQ、Barcode Map 与路线 config。
+# Stage a smoke-test project, FASTQs, barcode map, and workflow config in a temporary sandbox.
 stage_smoke_project() {
     local project="$1" route="$2" reference="$3"
     PYTHONPATH="$PIPELINE_ROOT/core" "$CONTROL_PYTHON" -m alopex benchmark-stage \
@@ -3317,7 +3329,7 @@ run_manifest_refresh() {
     )
 }
 
-# 对照 benchmark 基准逐项校验路线的 sealed 输出与 demux 不变量。
+# Check sealed workflow outputs and demux invariants against the benchmark.
 verify_route_outputs() {
     local project="$1" route="$2"
     PYTHONPATH="$PIPELINE_ROOT/core" "$CONTROL_PYTHON" -m alopex benchmark-verify \
@@ -3326,14 +3338,14 @@ verify_route_outputs() {
     if [[ -n "${FINAL_LOG:-}" ]]; then summary "[Alopex route] $route verified"; fi
 }
 
-# doctor 段入口：分派的唯一调用目标；flow 首行自带 set 严格模式。
+# Doctor entrypoint. The dispatcher calls this function, which starts in strict shell mode.
 run_doctor_section() {
     set -uo pipefail
     DOCTOR_RUN_ID="$(date '+%Y%m%dT%H%M%S').$$"
     DOCTOR_LOG_ROOT="${DNA_PIPELINE_DOCTOR_LOG_DIR:-$PIPELINE_ROOT/logs/doctor}"
     mkdir -p "$DOCTOR_LOG_ROOT" "$DOCTOR_TMP_PARENT"
     TMP_ROOT="$(mktemp -d "$DOCTOR_TMP_PARENT/doctor.${DOCTOR_RUN_ID}.XXXXXX")" || exit 1
-    DOCTOR_SANDBOX_ID="$(doctor_sandbox_identity "$TMP_ROOT")" || exit 1
+    DOCTOR_SANDBOX_ID="$(doctor_directory_identity "$TMP_ROOT")" || exit 1
     DETAIL_LOG="$DOCTOR_LOG_ROOT/doctor.${DOCTOR_RUN_ID}.detail.log"
     FINAL_LOG="$DOCTOR_LOG_ROOT/doctor.${DOCTOR_RUN_ID}.summary.log"
     LATEST_DETAIL_LOG="$DOCTOR_LOG_ROOT/latest.detail.log"
@@ -3356,69 +3368,69 @@ run_doctor_section() {
     [[ "$DOCTOR_TERMINATION_GRACE_SECONDS" =~ ^[1-9][0-9]*$ ]] || DOCTOR_TERMINATION_GRACE_SECONDS=15
     trap finish_doctor EXIT
     printf 'Host: %s\nPlatform: %s/%s\n' "$HOST_NAME" "$SYSTEM_NAME" "$MACHINE_NAME" >> "$DETAIL_LOG"
-    summary "Route A  : hg38 / Cabernet / Bismark / 真实 hg38_cabernet raw + 合成对照"
-    summary "Route B  : mm10 / Cabernet / BISCUIT / 真实 Cabernet DNA + 合成对照"
-    summary "Route C  : hg38 / Cabernet-TAPS+ / Rastair / 独立合成真值"
+    summary "Route A  : hg38 / Cabernet / Bismark / real hg38_cabernet reads and synthetic controls"
+    summary "Route B  : mm10 / Cabernet / BISCUIT / real Cabernet DNA and synthetic controls"
+    summary "Route C  : hg38 / Cabernet-TAPS+ / Rastair / independent synthetic ground truth"
     summary ""
-    doctor_step_start "平台 / executor 检测"
+    doctor_step_start "Detect platform and executor"
     case "$SYSTEM_NAME" in
         Darwin)
             EXECUTOR="local"
             ;;
         Linux)
             if ! command -v sbatch >/dev/null 2>&1 || ! command -v squeue >/dev/null 2>&1 || ! command -v scancel >/dev/null 2>&1; then
-                summary "[FAIL] Linux Doctor 需要 HPC Slurm 命令（sbatch + squeue + scancel）。"
+                summary "[FAIL] Doctor on Linux requires the Slurm commands sbatch, squeue, and scancel."
                 return 1
             fi
             EXECUTOR="slurm"
             ;;
         *)
-            summary "[FAIL] 不支持的操作系统： $SYSTEM_NAME"
+            summary "[FAIL] Unsupported operating system: $SYSTEM_NAME"
             return 1
             ;;
     esac
-    doctor_step_ok "$SYSTEM_NAME/${MACHINE_NAME}；生产 executor=$EXECUTOR"
+    doctor_step_ok "$SYSTEM_NAME/${MACHINE_NAME}, production executor=$EXECUTOR"
     ensure_builder_ready "Conda release" conda || exit 1
     ensure_builder_ready "Rust demux_rs" demux || exit 1
     ensure_builder_ready "hg38/mm10 reference bundle" reference || exit 1
-    doctor_step_start "benchmark 输入 / raw FASTQ 完整性"
+    doctor_step_start "Validate benchmark inputs and raw FASTQ integrity"
     for required in "$CONTROL_PYTHON" "$BISMARK_SAMTOOLS" "$BISCUIT_SAMTOOLS" "$RUN_PIPELINE"; do
         [[ -e "$required" ]] || {
-            summary "[FAIL] 修复后仍缺少必需运行组件： $required"
+            summary "[FAIL] Required runtime component is missing after repair: $required"
             return 1
         }
     done
     for reference in "$HG38_REFERENCE" "$MM10_REFERENCE"; do
         [[ -s "$reference" && -s "$reference.fai" ]] || {
-            summary "[FAIL] Doctor smoke reference 尚未 READY： $reference"
+            summary "[FAIL] Doctor smoke test reference is not READY: $reference"
             return 1
         }
     done
     [[ -d "$BENCHMARK_ROOT" && -s "$BENCHMARK_JSON" ]] || {
-        summary "[FAIL] 缺少固定 Doctor benchmark： $BENCHMARK_ROOT"
+        summary "[FAIL] Missing required Doctor benchmark: $BENCHMARK_ROOT"
         return 1
     }
     PYTHONPATH="$PIPELINE_ROOT/core" "$CONTROL_PYTHON" -m alopex benchmark-validate \
         --root "$BENCHMARK_ROOT" --manifest "$BENCHMARK_JSON" >> "$DETAIL_LOG" 2>&1 || {
-        summary "[FAIL] 固定 Doctor benchmark 完整性校验失败"
+        summary "[FAIL] Doctor benchmark integrity check failed"
         return 1
     }
-    doctor_step_ok "2100 对真实 reads / 4 个 barcode；SHA256 与配对校验通过"
-    doctor_step_start "Route A/B 项目准备与 manifest 刷新"
+    doctor_step_ok "Verified SHA256 and pairing for 2,100 read pairs across 4 barcodes"
+    doctor_step_start "Prepare Route A/B projects and refresh manifests"
     stage_smoke_project "$SMOKE_HG38" hg38-cabernet-bismark "$HG38_REFERENCE" >> "$DETAIL_LOG" 2>&1 || {
-        summary "[FAIL] 无法准备 hg38/Cabernet/Bismark smoke 项目"
+        summary "[FAIL] Could not prepare the hg38/Cabernet/Bismark smoke test project"
         return 1
     }
     stage_smoke_project "$SMOKE_MM10" mm10-cabernet-biscuit "$MM10_REFERENCE" >> "$DETAIL_LOG" 2>&1 || {
-        summary "[FAIL] 无法准备 mm10/Cabernet/BISCUIT smoke 项目"
+        summary "[FAIL] Could not prepare the mm10/Cabernet/BISCUIT smoke test project"
         return 1
     }
     run_logged "Route A manifest refresh" run_manifest_refresh "$SMOKE_HG38" || {
-        summary "[FAIL] hg38/Cabernet/Bismark manifest 刷新失败"
+        summary "[FAIL] hg38/Cabernet/Bismark manifest refresh failed"
         return 1
     }
     run_logged "Route B manifest refresh" run_manifest_refresh "$SMOKE_MM10" || {
-        summary "[FAIL] mm10/Cabernet/BISCUIT manifest 刷新失败"
+        summary "[FAIL] mm10/Cabernet/BISCUIT manifest refresh failed"
         return 1
     }
     doctor_step_ok
@@ -3430,7 +3442,7 @@ run_doctor_section() {
     printf '+ route A: hg38/Cabernet/Bismark\n' >> "$DETAIL_LOG"
     ROUTE_A_JOB_ID=""
     start_doctor_route hg38-cabernet-bismark "$SMOKE_HG38" "$ROUTE_A_LOG" ROUTE_A_JOB_ID ROUTE_A_PID || {
-        summary "[FAIL] 无法启动 Route A"
+        summary "[FAIL] Could not start Route A"
         return 1
     }
     ROUTE_B_JOB_ID=""; ROUTE_B_PID=""
@@ -3457,7 +3469,7 @@ run_doctor_section() {
                     [[ "$ROUTE_A_JOB_ID" =~ ^[0-9]+$ ]] && scancel "$ROUTE_A_JOB_ID" >> "$DETAIL_LOG" 2>&1 || true
                     doctor_terminate_pid_bounded "$ROUTE_A_PID" "Route A after Route B launch failure"
                 fi
-                summary "[FAIL] 无法启动 Route B"
+                summary "[FAIL] Could not start Route B"
                 return 1
             fi
             DOCTOR_ACTIVE_ROUTE_JOB_IDS="${ROUTE_A_JOB_ID:+$ROUTE_A_JOB_ID }${ROUTE_B_JOB_ID:-}"
@@ -3466,12 +3478,12 @@ run_doctor_section() {
         ROUTE_NOW="$(date +%s)"
         if [[ -z "$ROUTE_A_RC" ]] && ! kill -0 "$ROUTE_A_PID" 2>/dev/null; then
             wait "$ROUTE_A_PID"; ROUTE_A_RC=$?; ROUTE_A_FINISHED="$ROUTE_NOW"
-            printf 'Route A（hg38/Cabernet/Bismark）结束，rc=%s\n' "$ROUTE_A_RC" >> "$DETAIL_LOG"
+            printf 'Route A (hg38/Cabernet/Bismark) finished (rc=%s)\n' "$ROUTE_A_RC" >> "$DETAIL_LOG"
             if (( ROUTE_A_RC == 0 )); then summary "[Alopex route] hg38-cabernet-bismark passed"; else summary "[Alopex route] hg38-cabernet-bismark failed"; fi
         fi
         if [[ -z "$ROUTE_B_RC" && -n "$ROUTE_B_PID" ]] && ! kill -0 "$ROUTE_B_PID" 2>/dev/null; then
             wait "$ROUTE_B_PID"; ROUTE_B_RC=$?; ROUTE_B_FINISHED="$ROUTE_NOW"
-            printf 'Route B（mm10/Cabernet/BISCUIT）结束，rc=%s\n' "$ROUTE_B_RC" >> "$DETAIL_LOG"
+            printf 'Route B (mm10/Cabernet/BISCUIT) finished (rc=%s)\n' "$ROUTE_B_RC" >> "$DETAIL_LOG"
             if (( ROUTE_B_RC == 0 )); then summary "[Alopex route] mm10-cabernet-biscuit passed"; else summary "[Alopex route] mm10-cabernet-biscuit failed"; fi
         fi
         doctor_fail_fast_routes
@@ -3490,53 +3502,53 @@ run_doctor_section() {
         (( ROUTE_A_RC == 0 )) || append_controller_failure_tail "$SMOKE_HG38" "Route A"
         (( ROUTE_B_RC == 0 )) || append_controller_failure_tail "$SMOKE_MM10" "Route B"
         if (( ROUTE_A_CANCELLED == 1 )); then
-            summary "[CANCELLED] Route B 失败后已请求取消 Route A"
+            summary "[CANCELLED] Requested cancellation of Route A after Route B failed"
         elif (( ROUTE_A_RC != 0 )); then
-            summary "[FAIL] Route A hg38/Cabernet/Bismark workflow 失败（rc=${ROUTE_A_RC}）"
+            summary "[FAIL] Route A hg38/Cabernet/Bismark workflow failed (rc=${ROUTE_A_RC})"
         fi
         if (( ROUTE_B_CANCELLED == 1 )); then
-            summary "[CANCELLED] Route A 失败后已请求取消 Route B"
+            summary "[CANCELLED] Requested cancellation of Route B after Route A failed"
         elif (( ROUTE_B_RC != 0 )); then
-            summary "[FAIL] Route B mm10/Cabernet/BISCUIT workflow 失败（rc=${ROUTE_B_RC}）"
+            summary "[FAIL] Route B mm10/Cabernet/BISCUIT workflow failed (rc=${ROUTE_B_RC})"
         fi
         return 1
     fi
     doctor_step_ok "A=${HG38_WALL_SECONDS}s; B=${MM10_WALL_SECONDS}s; $DOCTOR_ROUTE_EXECUTION_LABEL"
-    doctor_step_start "Route A/B 输出 / mapping 校验"
+    doctor_step_start "Validate Route A/B outputs and mapping"
     verify_route_outputs "$SMOKE_HG38" hg38-cabernet-bismark >> "$DETAIL_LOG" 2>&1 || {
-        summary "[FAIL] Route A 输出/demux 校验失败"
+        summary "[FAIL] Route A output or demux validation failed"
         return 1
     }
     verify_route_outputs "$SMOKE_MM10" mm10-cabernet-biscuit >> "$DETAIL_LOG" 2>&1 || {
-        summary "[FAIL] Route B 输出/demux 校验失败"
+        summary "[FAIL] Route B output or demux validation failed"
         return 1
     }
     doctor_step_ok
-    doctor_step_start "Route C TAPS / Rastair 项目准备、workflow 与合成真值校验"
+    doctor_step_start "Prepare and run Route C TAPS/Rastair and validate it against synthetic ground truth"
     SMOKE_TAPS="$TMP_ROOT/taps"
     ROUTE_TAPS_LOG="$TMP_ROOT/route_c.hg38-taps-rastair.log"
-    stage_smoke_project "$SMOKE_TAPS" hg38-taps-rastair "$HG38_REFERENCE" >> "$DETAIL_LOG" 2>&1 || { summary "[FAIL] 无法准备 Route C"; return 1; }
-    run_logged "Route C manifest refresh" run_manifest_refresh "$SMOKE_TAPS" || { summary "[FAIL] Route C manifest 刷新失败"; return 1; }
-    start_doctor_route hg38-taps-rastair "$SMOKE_TAPS" "$ROUTE_TAPS_LOG" ROUTE_TAPS_JOB_ID ROUTE_TAPS_PID || { summary "[FAIL] 无法启动 Route C"; return 1; }
+    stage_smoke_project "$SMOKE_TAPS" hg38-taps-rastair "$HG38_REFERENCE" >> "$DETAIL_LOG" 2>&1 || { summary "[FAIL] Could not prepare Route C"; return 1; }
+    run_logged "Route C manifest refresh" run_manifest_refresh "$SMOKE_TAPS" || { summary "[FAIL] Route C manifest refresh failed"; return 1; }
+    start_doctor_route hg38-taps-rastair "$SMOKE_TAPS" "$ROUTE_TAPS_LOG" ROUTE_TAPS_JOB_ID ROUTE_TAPS_PID || { summary "[FAIL] Could not start Route C"; return 1; }
     DOCTOR_ACTIVE_ROUTE_PIDS="$ROUTE_TAPS_PID"
     DOCTOR_ACTIVE_ROUTE_JOB_IDS="${ROUTE_TAPS_JOB_ID:-}"
     wait "$ROUTE_TAPS_PID"; ROUTE_TAPS_RC=$?
     DOCTOR_ACTIVE_ROUTE_PIDS=""
     DOCTOR_ACTIVE_ROUTE_JOB_IDS=""
     cat "$ROUTE_TAPS_LOG" >> "$DETAIL_LOG"
-    (( ROUTE_TAPS_RC == 0 )) || { summary "[FAIL] TAPS workflow 失败： $ROUTE_TAPS_LOG"; return 1; }
-    verify_route_outputs "$SMOKE_TAPS" hg38-taps-rastair >> "$DETAIL_LOG" 2>&1 || { summary "[FAIL] TAPS 真值校验失败"; return 1; }
+    (( ROUTE_TAPS_RC == 0 )) || { summary "[FAIL] TAPS workflow failed. See $ROUTE_TAPS_LOG"; return 1; }
+    verify_route_outputs "$SMOKE_TAPS" hg38-taps-rastair >> "$DETAIL_LOG" 2>&1 || { summary "[FAIL] TAPS results did not match the expected ground truth"; return 1; }
     doctor_step_ok
     CURRENT_STEP="complete"
     return 0
 }
 
-# 库模式与唯一分派入口
+# Library mode and command dispatch
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi
 
-# 工具链尚不可用时保留原生阶段输出；source 和 --check/help 不创建日志或展示进程。
+# Keep native stage output when the toolchain is unavailable. Sourcing the script, --check, and help create no logs or display processes.
 if (( $# <= 1 )) && [[ -z "${DNA_PIPELINE_PRESENTATION_CHILD:-}" && -x "$CONTROL_PYTHON" && \
       -f "$PIPELINE_ROOT/core/alopex/presentation.py" && "${1:-}" != --help && "${1:-}" != -h && "$*" != *--check* ]]; then
     case "${1:-doctor}" in
@@ -3564,7 +3576,7 @@ case "$SECTION" in
         exit 0
         ;;
     *)
-        echo "ERROR: core/doctor.sh 只接受 conda|reference|demux|download 段或无参数（完整 doctor）。" >&2
+        echo "ERROR: core/doctor.sh accepts conda|reference|demux|download or no arguments to run the full check." >&2
         doctor_usage >&2
         exit 2
         ;;

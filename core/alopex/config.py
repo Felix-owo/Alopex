@@ -1,4 +1,4 @@
-"""配置、协议、数据类型及只读参考契约；不调用交付或构建。"""
+"""Configuration, protocols, data types, and read-only reference contracts."""
 from __future__ import annotations
 
 import sys
@@ -34,7 +34,7 @@ from .paths import CORE_ROOT
 logger = logging.getLogger("dna_pipeline")
 
 
-# 配置与契约
+# Configuration and contracts
 
 @dataclass(frozen=True)
 class TagConsensus:
@@ -75,7 +75,7 @@ IDENTITY_NAME = ".dna_pipeline_identity.json"
 
 
 def read_environment_identity(prefix: str | Path) -> Mapping[str, object]:
-    """读取并校验一笔已记录的受管环境身份。"""
+    """Read and verify a recorded managed environment identity."""
 
     prefix_path = Path(prefix).expanduser().resolve()
     identity_path = prefix_path / IDENTITY_NAME
@@ -117,16 +117,16 @@ required:
 - DD-MET5
 properties:
   schema_version:
-    description: 配置 schema 版本号，当前固定为 3。
+    description: "Configuration schema version. Must be 3."
     type: integer
     const: 3
   species:
-    description: 当前项目的物种标识，决定默认 reference 选择与结果目录命名。
+    description: "Project species, used to choose the default reference and name result directories."
     type: string
     minLength: 1
     pattern: ^[A-Za-z0-9_.-]+$
   references:
-    description: 物种 -> 标准 reference FASTA 路径映射；由 core/doctor.sh reference 构建与校验。
+    description: "Maps species to standard reference FASTA paths. Build and validate these files with core/doctor.sh reference."
     type: object
     minProperties: 1
     propertyNames:
@@ -135,7 +135,7 @@ properties:
       type: string
       minLength: 1
   analysis:
-    description: 公共协议选择与 CpG 输出坐标。
+    description: "Shared protocol choice and CpG output coordinates."
     type: object
     additionalProperties: false
     required:
@@ -143,7 +143,7 @@ properties:
     - cpg_coordinate_base
     properties:
       protocol:
-        description: 建库协议（cabernet / taps / DD-MET3 / DD-MET5）；manifest 的 rna_sample 为可选外部 RNA raw 关联。
+        description: "Library protocol (cabernet, taps, DD-MET3, or DD-MET5). The manifest's rna_sample can link an external raw RNA library."
         type: string
         enum:
         - cabernet
@@ -151,13 +151,13 @@ properties:
         - DD-MET3
         - DD-MET5
       cpg_coordinate_base:
-        description: 四列 CpG 和下游 SingleCpG 位点的坐标起点；默认 1，设为 0 输出 0-based；不改变 BED、VCF 或 BAM 的原生坐标。
+        description: "Coordinate base for four-column CpG files and downstream SingleCpG features. Defaults to 1. Set 0 for zero-based output. Native BED, VCF, and BAM coordinates retain their own conventions."
         type: integer
         enum:
         - 0
         - 1
   runtime:
-    description: 与生物学结果无关的执行器运行时容错参数。
+    description: "Executor settings for runtime fault tolerance that preserve biological results."
     type: object
     additionalProperties: false
     required:
@@ -165,15 +165,15 @@ properties:
     - latency_wait_seconds
     properties:
       local_executor_cores:
-        description: local executor 的总 CPU 数（snakemake --cores），只影响吞吐不改变结果。
+        description: "Total local executor CPU budget (snakemake --cores). This affects throughput."
         type: integer
         minimum: 1
       latency_wait_seconds:
-        description: snakemake --latency-wait 值，等待输出文件在文件系统可见的秒数。
+        description: "Number of seconds Snakemake waits for outputs to appear on the filesystem (--latency-wait)."
         type: integer
         minimum: 0
   slurm:
-    description: Slurm executor 调度参数；仅 Linux/HPC 使用。
+    description: "Slurm scheduling settings for Linux HPC systems."
     type: object
     additionalProperties: false
     required:
@@ -184,41 +184,41 @@ properties:
     - qos
     properties:
       jobs:
-        description: 同时占用的最大 SLURM 作业数，含 Droplet 全库 calling、demux 块和后续 cell 作业。
+        description: "Maximum concurrent Slurm jobs, including whole-library Droplet calling, demux blocks, and per-cell jobs."
         type: integer
         minimum: 1
       controller_cores:
-        description: Snakemake controller 本地进程核数（--local-cores）。
+        description: "CPU cores for the local Snakemake controller (--local-cores)."
         type: integer
         minimum: 1
       account:
-        description: SLURM 记账账户；null 表示不指定账户。
+        description: "Slurm accounting account. Use null to leave the account unspecified."
         oneOf:
         - type: string
           minLength: 1
         - type: 'null'
       partition:
-        description: 提交作业的默认分区；null 沿用集群默认分区。
+        description: "Default partition for submitted jobs. Use null for the cluster default."
         oneOf:
         - type: string
           minLength: 1
         - type: 'null'
       qos:
-        description: 提交作业的 QoS；字符串随作业提交，null 沿用集群默认 QoS。
+        description: "QoS to request for submitted jobs. Use null for the cluster default."
         oneOf:
         - type: string
           minLength: 1
         - type: 'null'
 
   retention:
-    description: 恢复边界策略；控制昂贵中间文件的保留面。
+    description: "Recovery settings governing retention of expensive intermediate files."
     type: object
     additionalProperties: false
     required:
     - keep_final_bam
     properties:
       keep_final_bam:
-        description: true 保留 02_work/ 最终 BAM；false 在持锁成功发布后回收最终 BAM/索引；null/省略按协议默认，TAPS 为 true，其余为 false。
+        description: "Use true to retain final BAMs under 02_work/. Use false to remove final BAMs and indexes after publication succeeds under the lock. Null or omission uses the protocol default, true for TAPS and false for the others."
         type:
         - boolean
         - 'null'
@@ -293,7 +293,7 @@ $defs:
     - methylation_backend
     properties:
       methylation_backend:
-        description: 本协议使用的甲基化后端。
+        description: "Methylation backend for this protocol."
         type: string
         enum:
         - biscuit
@@ -307,27 +307,27 @@ $defs:
       biscuit:
         $ref: '#/$defs/biscuit'
   demux:
-    description: Rust 解复用器（demux_rs）参数；省略时使用内置默认。
+    description: "Rust demultiplexer settings (demux_rs). Omitted settings use built-in defaults."
     type: object
     additionalProperties: false
     properties:
       min_matched_read_pairs:
-        description: 单 cell barcode 匹配 read pairs 的最低门槛，低于该值的 cell 不产出结果。
+        description: "Minimum matched read pairs per cell barcode. Cells below the threshold are excluded from the results."
         type: integer
         minimum: 0
         maximum: 18446744073709551615
       dna_w_spacer_len:
-        description: DNA 读段布局中 barcode 与 ME motif 间 W spacer 碱基数，须与实际建库一致。
+        description: "Number of W spacer bases between the DNA barcode and ME motif. Match the library preparation."
         type: integer
         minimum: 0
         maximum: 20
   high_cph:
-    description: Cabernet/Droplet 的 high-CpH / non-conversion 处理参数，固定统计并剔除；TAPS 不适用，无用户开关；省略时使用内置默认。
+    description: "High-CpH and nonconversion settings for Cabernet and Droplet, where reporting and filtering are always enabled. TAPS has no such filter. Omitted settings use built-in defaults."
     type: object
     additionalProperties: false
     properties:
       excluded_contigs:
-        description: 不参与 conversion 判断的 control/线粒体 contig 名称列表。
+        description: "Names of control and mitochondrial contigs excluded from conversion assessment."
         type: array
         minItems: 0
         uniqueItems: true
@@ -335,46 +335,46 @@ $defs:
           type: string
           pattern: ^[^,\s]+$
   biscuit:
-    description: BISCUIT 后端专属参数；仅 methylation_backend=biscuit 时生效。
+    description: "Settings for the BISCUIT methylation backend."
     type: object
     additionalProperties: false
     properties:
       library_type:
-        description: BISCUIT 建库方向模式，决定允许的 strand model。
+        description: "BISCUIT library directionality, which determines permitted strand models."
         type: string
         enum:
         - directional
         - non_directional
       high_cph_retention_threshold:
-        description: 任一可评估比对行的 CpH 保留比例严格大于该值时，按 QNAME 剔除整对。
+        description: "Remove the whole pair by QNAME if an eligible alignment has CpH retention strictly above this threshold."
         type: number
         minimum: 0
         maximum: 1
       generate_snp:
-        description: 选定 BISCUIT 后端时发布 SNP；同一协议选择 Bismark 时必须为 false。
+        description: "Publish SNPs with BISCUIT. The same protocol must set this to false when using Bismark."
         type: boolean
   bismark:
-    description: Bismark 后端专属参数；仅 methylation_backend=bismark 时生效。
+    description: "Settings for the Bismark methylation backend."
     type: object
     additionalProperties: false
     properties:
       library_type:
-        description: Bismark 建库方向模式，决定搜索的 bisulfite strand space。
+        description: "Bismark library directionality, which determines the bisulfite strands searched."
         type: string
         enum:
         - directional
         - non_directional
         - pbat
       local_alignment:
-        description: false 用 combined-index end-to-end（默认）、true 用 faithful CT/GA + --local；两模式互斥。
+        description: "False selects combined-index end-to-end alignment by default. True selects native CT/GA indexes with --local. The two modes are mutually exclusive."
         type: boolean
       non_conversion_percentage_cutoff:
-        description: 任一 mate 的 non-CG retention 达到该百分比且满足 minimum_count 时移除整对；越低越严格。
+        description: "Remove the whole pair if either mate reaches this non-CG retention percentage and meets minimum_count. Lower values are stricter."
         type: integer
         minimum: 0
         maximum: 100
       non_conversion_minimum_count:
-        description: 启用百分比判断所需的最低 informative non-CG C 数量。
+        description: "Minimum informative non-CG cytosines required to apply the percentage threshold."
         type: integer
         minimum: 1
         maximum: 18446744073709551615
@@ -383,48 +383,48 @@ $defs:
 
 CONFIG_TEMPLATE_YAML = """schema_version: 3
 
-species: hg38                    # 标准 hg38/mm10 reference 由 Doctor 构建
+species: hg38                    # Doctor builds the standard hg38 and mm10 references.
 
 references:
-  hg38: resources/hg38_reference/hg38.primary.lambda.puc19.fa  # primary genome + lambda + pUC19；相对 Pipeline 根目录
-  mm10: resources/mm10_reference/mm10.primary.lambda.puc19.fa  # primary genome + lambda + pUC19；也接受绝对路径
+  hg38: resources/hg38_reference/hg38.primary.lambda.puc19.fa  # Primary genome plus lambda and pUC19, relative to the pipeline root.
+  mm10: resources/mm10_reference/mm10.primary.lambda.puc19.fa  # Primary genome plus lambda and pUC19. Absolute paths also work.
 
 analysis:
-  protocol: cabernet              # cabernet / taps / DD-MET3 / DD-MET5；manifest 的 rna_sample 为可选外部 RNA raw 关联
-  cpg_coordinate_base: 1         # CpG pos 与 SingleCpG 位点默认 1-based；设为 0 输出 0-based，原生 BED/VCF/BAM 不变
+  protocol: cabernet              # cabernet, taps, DD-MET3, or DD-MET5. The manifest can link a raw RNA library with rna_sample.
+  cpg_coordinate_base: 1         # CpG positions and SingleCpG features default to 1-based. Set 0 for 0-based output. Native BED, VCF, and BAM coordinates retain their own conventions.
 
 runtime:
-  local_executor_cores: 32        # local executor 的总 CPU 数（snakemake --cores）；影响吞吐不改变结果
-  latency_wait_seconds: 120       # snakemake --latency-wait：等待输出文件在文件系统可见的秒数
+  local_executor_cores: 32        # CPU budget for local execution (snakemake --cores), which affects throughput.
+  latency_wait_seconds: 120       # Seconds to wait for outputs to appear on the filesystem (snakemake --latency-wait).
 
 retention:
-  keep_final_bam: null           # null 按协议默认：TAPS=true，其余=false；显式 true/false 覆盖
+  keep_final_bam: null           # Null uses the protocol default of true for TAPS and false for the others. True or false overrides it.
 
 slurm:
-  jobs: 60                        # SLURM 全局并发上限，含 Droplet 全库 calling、demux 块和后续 cell 作业
-  controller_cores: 2             # Snakemake controller 本地进程的 CPU 数（--local-cores）
-  account: null                  # 仅在集群要求时填写账户
-  partition: null                 # 提交作业的默认分区；null 沿用集群默认分区
-  qos: huge                       # 提交作业的默认 QoS；设为 null 时沿用集群默认 QoS
+  jobs: 60                        # Global Slurm job cap including Droplet calling, demux blocks, and per-cell jobs.
+  controller_cores: 2             # CPU cores for the local Snakemake controller (--local-cores).
+  account: null                  # Specify an accounting account only when the cluster requires it.
+  partition: null                 # Default job partition. Null uses the cluster default.
+  qos: huge                       # Default job QoS. Null uses the cluster default.
 
 common:
   demux:
-    min_matched_read_pairs: 10   # 单 cell barcode 匹配 read pairs 低于该值时不产出结果；0 关闭门槛
-    dna_w_spacer_len: 0          # DNA 建库布局中 barcode 与 ME motif 间 W spacer 碱基数，须与实际建库一致
+    min_matched_read_pairs: 10   # Minimum matched read pairs per cell barcode. Use 0 to disable the cutoff.
+    dna_w_spacer_len: 0          # Number of W spacer bases between the DNA barcode and ME motif. Match the library preparation.
   high_cph:
-    excluded_contigs: [pUC19, lambda, chrM]  # 这些对照不参与 high-CpH 筛除；名称须匹配参考 contig，TAPS 不适用
+    excluded_contigs: [pUC19, lambda, chrM]  # Contigs excluded from the high-CpH filter. Match reference names. This filter applies to Cabernet and Droplet.
   bismark:
     library_type: non_directional   # directional / non_directional / pbat
-    local_alignment: false          # false: combined-index end-to-end（默认）；true: faithful CT/GA + --local
-    non_conversion_percentage_cutoff: 70    # 任一 mate 的 non-CG retention 达标且满足 minimum_count 时移除整对；越低越严格
-    non_conversion_minimum_count: 5         # 至少这么多个 informative non-CG C 才启用百分比判断，防短 CpH 误杀
+    local_alignment: false          # False uses the default combined-index end-to-end mode. True uses native CT/GA indexes with --local.
+    non_conversion_percentage_cutoff: 70    # Remove a pair if either mate reaches the non-CG retention threshold and meets minimum_count. Lower values are stricter.
+    non_conversion_minimum_count: 5         # Require this many informative non-CG cytosines before applying the percentage threshold to avoid spurious filtering of short CpH spans.
   biscuit:
     library_type: non_directional   # directional / non_directional
-    high_cph_retention_threshold: 0.7   # 任一可评估比对行的 CpH 保留比例严格超过阈值即剔除整对
-    generate_snp: false             # BISCUIT-only SNP 输出开关；true 时发布 snps.bed.gz；TAPS 默认发布 VCF，不使用此开关
+    high_cph_retention_threshold: 0.7   # Remove the pair if any eligible alignment has CpH retention strictly above the threshold.
+    generate_snp: false             # With BISCUIT, true publishes snps.bed.gz. TAPS publishes VCF by default independently of this option.
 
 cabernet:
-  methylation_backend: bismark  # biscuit / bismark；需要差异参数时在本模块覆盖 common 的同名叶子
+  methylation_backend: bismark  # Choose biscuit or bismark. Override leaves from common here for protocol-specific settings.
 
 taps: {}
 
@@ -498,7 +498,7 @@ _PROTOCOL_FIXED_CONFIG = {
 
 
 def apply_config_defaults(config: dict[str, object]) -> dict[str, object]:
-    """递归补齐公共与协议模块的省略项；保留显式值并隔离各模块的可变默认。"""
+    """Fill missing shared and protocol settings recursively, retaining explicit values and isolating mutable defaults for each section."""
     def merge(current, defaults, path):
         if not isinstance(current, dict):
             raise ValueError(f"config section {path!r} must be a mapping")
@@ -506,12 +506,12 @@ def apply_config_defaults(config: dict[str, object]) -> dict[str, object]:
             if key not in current:
                 current[key] = copy.deepcopy(value)
             elif isinstance(value, dict):
-                # YAML anchor 可跨 section 共享映射；补默认值只属于当前路径，
-                # 不能向另一协议注入未显式填写（甚至禁止填写）的叶子。
+                # YAML anchors can share mappings across sections. Fill defaults exclusively at the current path
+                # so another protocol receives only its own permitted settings.
                 current[key] = copy.deepcopy(current[key])
                 merge(current[key], value, f"{path}.{key}" if path else key)
     merge(config, CONFIG_SECTION_DEFAULTS, "")
-    # 模板用 null 保留协议默认选择；密封/执行配置仍只消费已求解的布尔值。
+    # The template uses null to select a protocol default. Execution and delivery use the resolved Boolean.
     if config["retention"]["keep_final_bam"] is None:
         config["retention"]["keep_final_bam"] = config["analysis"].get("protocol") == "taps"
     for protocol in ("cabernet", "taps", *DD_PROTOCOLS):
@@ -522,7 +522,7 @@ def apply_config_defaults(config: dict[str, object]) -> dict[str, object]:
 
 
 def get_protocol_config(config: Mapping[str, Any]) -> dict[str, Any]:
-    """合并 common 与协议差异并注入固定协议值；结果与配置独立深拷贝。"""
+    """Merge shared settings and protocol overrides, add fixed protocol values, and return a separate deep copy."""
     analysis = config.get("analysis")
     if not isinstance(analysis, Mapping):
         raise ValueError("analysis must be a mapping")
@@ -546,7 +546,7 @@ def get_protocol_config(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def finalize_project_config(config: Mapping[str, object]) -> dict[str, object]:
-    """合并内置默认并完成 schema 与跨字段语义校验（项目 config 的唯一加载链）。"""
+    """Load project configuration through one path that applies defaults and validates schema and cross-field rules."""
     import yaml
     from jsonschema import validate as validate_jsonschema
 
@@ -560,12 +560,12 @@ def finalize_project_config(config: Mapping[str, object]) -> dict[str, object]:
 
 
 def load_project_config(path: Path | str) -> dict[str, object]:
-    """读取项目 config YAML 并走唯一 finalize 加载链。"""
+    """Read the project YAML and finalize it through the shared configuration loader."""
     return _parse_project_config(Path(path).read_text(encoding="utf-8"), path=path)
 
 
 def _parse_project_config(text: str, *, path: Path | str) -> dict[str, object]:
-    """从一次已观测的配置内容解析，供普通加载与 snapshot 共用。"""
+    """Parse one observed configuration payload for normal loading and snapshot creation."""
     import yaml
 
     class UniqueKeyLoader(yaml.SafeLoader):
@@ -574,8 +574,8 @@ def _parse_project_config(text: str, *, path: Path | str) -> dict[str, object]:
             self.checked_mappings = set()
 
         def flatten_mapping(self, node):
-            # merge 来源可能只被 flatten 而不经过 construct_mapping，必须在展开前验证。
-            # 锚点会复用节点；展开后出现的继承/显式覆盖不属于原映射的重复键。
+            # Validate merge sources before flattening, which may otherwise bypass construct_mapping.
+            # YAML anchors reuse nodes. Inherited or explicitly overridden fields after flattening can be valid even with strict duplicate-key checks.
             if node in self.checked_mappings:
                 return super().flatten_mapping(node)
             self.checked_mappings.add(node)
@@ -601,7 +601,7 @@ def _parse_project_config(text: str, *, path: Path | str) -> dict[str, object]:
 
 
 def get_backend(config: dict[str, Any]) -> str:
-    """返回选定的 backend，并拒绝该 backend 不支持的功能组合。"""
+    """Return the selected backend and reject unsupported feature combinations."""
     analysis = config.get("analysis")
     if not isinstance(analysis, dict):
         raise ValueError("analysis must be a mapping")
@@ -623,7 +623,7 @@ def get_backend(config: dict[str, Any]) -> str:
 
 @dataclass(frozen=True)
 class BismarkAlignment:
-    """描述所选比对模式的命令参数与并发实例；规则只投影实际消费的叶子值。"""
+    """Describe alignment arguments and parallel instances for the selected mode. Rules use only the settings they need."""
 
     local_alignment: bool
     library_flag: str
@@ -643,7 +643,7 @@ class BismarkAlignment:
 
 
 def resolve_bismark_alignment(config: Mapping[str, object]) -> BismarkAlignment:
-    """统一推导 library flag、模式与 Bowtie2 实例数，不查询 workflow 或文件系统。"""
+    """Derive library flags, the alignment mode, and Bowtie2 instance counts from configuration alone."""
     bismark = get_protocol_config(config).get("bismark")
     if not isinstance(bismark, Mapping):
         raise ValueError("bismark must be a mapping")
@@ -661,14 +661,14 @@ def resolve_bismark_alignment(config: Mapping[str, object]) -> BismarkAlignment:
 
 
 def cutadapt_adapter_specs(protocol: str) -> tuple[str, str]:
-    """按协议返回含最短 overlap 的双端接头，不查询运行状态。"""
+    """Return both adapter sequences and the minimum overlap for the configured protocol."""
     if get_protocol(protocol).name in DD_PROTOCOLS:
         return "N{9}CTGTCTCTTATACACATCT;min_overlap=12", "N{9}CTRTCTCTTATACACATCT;min_overlap=12"
     return "CTGTCTCTTATACACATCT;min_overlap=3", "N{9}CTGTCTCTTATACACATCT;min_overlap=12"
 
 
 def biscuit_alignment_args(config: Mapping[str, object]) -> tuple[str, ...]:
-    """保留分段比对的完整读段，以供原生胞嘧啶计数，并指定文库方向。"""
+    """Keep full reads in segment alignments for native cytosine counting and specify library directionality."""
     biscuit = get_protocol_config(config).get("biscuit")
     if not isinstance(biscuit, Mapping):
         raise ValueError("biscuit must be a mapping")
@@ -679,9 +679,9 @@ def biscuit_alignment_args(config: Mapping[str, object]) -> tuple[str, ...]:
 
 
 def validate_config_semantics(config: Mapping[str, object]) -> None:
-    """校验 JSON Schema 无法表达的跨字段约束。"""
+    """Validate semantic relationships that JSON Schema cannot express."""
     cpg_representation(config["analysis"]["cpg_coordinate_base"])
-    # JSON Schema 的 $ 可在末尾换行前匹配；科学身份不能随后被其他 consumer strip 成另一值。
+    # JSON Schema can match $ before a trailing newline. Validate identities so downstream stripping cannot change their value.
     identifiers = [("species", config["species"])]
     identifiers.extend(("references key", name) for name in config["references"])
     for field, name in identifiers:
@@ -696,7 +696,7 @@ def validate_config_semantics(config: Mapping[str, object]) -> None:
                 raise ValueError(f"{section}.high_cph.excluded_contigs must contain literal names without whitespace, comma or NUL: {name!r}")
     backend = get_backend(dict(config))
     slurm = config["slurm"]
-    # Bash 变量不能保存 NUL；阻止导出时被截去字符而提交到不同 account/QoS。
+    # Reject NUL bytes before exporting to Bash, where truncation could select another account or QoS.
     for field in ("account", "partition", "qos"):
         value = slurm[field]
         if value is not None and (not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value)):
@@ -725,7 +725,7 @@ class ProtocolPolicy:
 
     @property
     def raw_input_columns(self) -> tuple[str, ...]:
-        """返回本项目需要 FASTQ 的 manifest 列；外部 RNA 关联不参与拆分。"""
+        """Return the manifest fields that identify FASTQ inputs for this project. External RNA links serve downstream associations."""
         return ("dna_raw_sample",)
 
 
@@ -796,7 +796,7 @@ def get_protocol(name: str) -> ProtocolPolicy:
 
 
 def default_dna_route(protocol: str) -> str:
-    """返回协议唯一的下游 DNA 原始样本路线。"""
+    """Return the single downstream DNA raw-sample route for the protocol."""
     return next(r.route_id for r in _RAW_ROUTES.values() if r.protocol == _canonical_protocol_name(protocol) and r.downstream_dna)
 
 
@@ -831,7 +831,7 @@ _EXPORTED_SCALARS = {
 
 
 def export_config_scalars(config: Mapping[str, object]) -> dict[str, str]:
-    """提取平台路由所需的 config 叶子标量（None 渲染为空串，bool 渲染为 true/false）。"""
+    """Export configuration scalars for platform selection. Render None as an empty string and Booleans as true or false."""
     rendered: dict[str, str] = {"CFG_METHYLATION_BACKEND": get_backend(dict(config))}
     for var, dotted in _EXPORTED_SCALARS.items():
         value: object = config
@@ -844,8 +844,8 @@ def export_config_scalars(config: Mapping[str, object]) -> dict[str, str]:
         elif isinstance(value, bool):
             rendered[var] = "true" if value else "false"
         elif isinstance(value, float):
-            # 当前导出的数字叶子均为整数；保持 schema 对 2.0 等整数值的语义，
-            # 只规范 CLI 字面量，不把 2.5 截断成2，也不改配置或 sealed 输入副本。
+            # All numeric leaves exported here are integers. Keep the schema semantics of integral values such as 2.0,
+            # and normalize valid CLI literals without truncating 2.5 or altering configuration and sealed inputs.
             if not math.isfinite(value) or not value.is_integer():
                 raise ValueError(f"config field must be an integer: {dotted}")
             rendered[var] = str(int(value))
@@ -853,7 +853,7 @@ def export_config_scalars(config: Mapping[str, object]) -> dict[str, str]:
             rendered[var] = str(value)
         else:
             raise ValueError(f"config field must be a scalar: {dotted}")
-    # default-resources 会求值表达式并展开环境变量；站点名称必须保持字面字符串。
+    # The default-resources option evaluates expressions and expands environment variables. Preserve literal site names.
     for field in ("ACCOUNT", "PARTITION"):
         value = rendered[f"CFG_SLURM_{field}"]
         rendered[f"CFG_SLURM_{field}_LITERAL"] = json.dumps(value, ensure_ascii=True).replace("$", r"\u0024")
@@ -867,7 +867,7 @@ CPG_REPRESENTATIONS = {
 
 
 def cpg_representation(coordinate_base: int) -> str:
-    """返回四列 CpG 的坐标身份；只接受整数 0 或 1。"""
+    """Return the four-column CpG representation for an integer coordinate base of 0 or 1."""
     if type(coordinate_base) is not int or coordinate_base not in CPG_REPRESENTATIONS:
         raise ValueError("cpg_coordinate_base must be integer 0 or 1")
     return CPG_REPRESENTATIONS[coordinate_base]
@@ -878,7 +878,7 @@ PUBLIC_RESULT_DIR_NAMES: tuple[str, ...] = ("CpG", "QC_Results", "SNP")
 
 @dataclass(frozen=True)
 class CellOutputPaths:
-    """解析一个 cell 的中间文件路径与所选结果根目录下的公开输出路径。"""
+    """Resolve one cell's intermediate files and public paths under the selected results root."""
 
     intermediate_dir: Path
     result_root: Path
@@ -891,7 +891,7 @@ class CellOutputPaths:
 
     @property
     def cpg(self) -> Path:
-        """公开四列 CpG 输入；pos 按 analysis.cpg_coordinate_base 写出。"""
+        """Published four-column CpG input. Positions follow analysis.cpg_coordinate_base."""
         return self.result_root / "CpG" / f"{self.sample_id}.cpg.tsv.zst"
 
     @property
@@ -905,12 +905,12 @@ class CellOutputPaths:
 
     @property
     def public_result_files(self) -> dict[str, tuple[Path, ...]]:
-        """按 final manifest 路径字段列出主文件与必需伴随文件；只定义路径，不判断是否启用。"""
+        """List main and companion paths by final-manifest field. Route settings determine which files are enabled."""
         return {"cpg_path": (self.cpg,), "snp_path": (self.snp, self.snp_index)}
 
     @property
     def marked_bam(self) -> Path:
-        """TAPS 保留全部记录的坐标排序 BAM；重复仅标记，不删除。"""
+        """TAPS retains every record in the coordinate-sorted BAM and marks duplicates."""
         return self.backend_dir / f"{self.sample_id}.marked.bam"
 
     @property
@@ -923,7 +923,7 @@ class CellOutputPaths:
 
     @property
     def dna_bam(self) -> Path:
-        """Biscuit high-CpH 过滤后的 DNA BAM（temp 中间件，pileup 消费）。"""
+        """Temporary BISCUIT DNA BAM after high-CpH filtering, used for pileup."""
         return self.backend_dir / f"{self.sample_id}.dna.bam"
 
     @property
@@ -932,7 +932,7 @@ class CellOutputPaths:
 
     @property
     def retained_bam_files(self) -> tuple[Path, ...]:
-        """返回 keep_final_bam 要求保留且由当前 backend 实际生成的 BAM/索引。"""
+        """Return the BAM files and indexes produced by the current backend that keep_final_bam retains."""
         if self.backend == "rastair":
             return self.marked_bam, self.marked_bam_index
         if self.backend == "biscuit":
@@ -1026,7 +1026,7 @@ class CellOutputPaths:
 
 @dataclass(frozen=True)
 class ProjectLayout:
-    """在不查询实时 workflow 状态的前提下解析输出路径。"""
+    """Resolve output paths independently of live workflow state."""
 
     intermediate_dir: Path
     result_root: Path
@@ -1067,7 +1067,7 @@ MULTIQC_BISCUIT_SOURCE_SUFFIXES = (
 
 @dataclass(frozen=True)
 class CellArtifacts:
-    """按消费用途列出所选路线的产物；路径来自 CellOutputPaths，展示文件允许从持久摘要重建。"""
+    """List artifacts by their role. CellOutputPaths supplies paths, and durable summaries allow regeneration of display files."""
 
     metrics: Mapping[str, Path]
     deliverables: tuple[Path, ...]
@@ -1078,11 +1078,11 @@ class CellArtifacts:
 
     @property
     def final_inputs(self) -> tuple[Path, ...]:
-        """列出汇总实际消费的科学结果、持久 QC 和保留 BAM，不包含临时展示文件。"""
+        """List scientific outputs, durable QC files, and retained BAMs needed for summarization. Temporary display files serve other consumers."""
         return tuple(dict.fromkeys((*self.deliverables, *self.final_qc)))
 
     def multiqc_sources(self) -> tuple[Path, ...]:
-        """展示 JSON 已回收时只依赖保留的 summary，不回溯 BAM 规则。"""
+        """Rebuild discarded display JSON from retained summaries without rerunning BAM rules."""
         display = self.high_cph_display
         if display is not None and not display.is_file():
             return tuple(self.metrics["high_cph_summary"] if source == display else source
@@ -1093,7 +1093,7 @@ class CellArtifacts:
 def cell_artifacts(
     paths: CellOutputPaths, protocol: str, *, generate_snp: bool, keep_final_bam: bool,
 ) -> CellArtifacts:
-    """统一提供 DAG、final manifest 与 MultiQC 的逐细胞文件清单，不改变阶段完成边界。"""
+    """Return one per-cell artifact list for the DAG, final manifest, and MultiQC while preserving stage completion boundaries."""
     policy = get_protocol(protocol)
     metrics = {"cutadapt_json": paths.cutadapt_json}
     public_files = paths.public_result_files
@@ -1212,7 +1212,7 @@ class DemuxCompletion(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class DemuxIndex:
-    """同一次 completion 校验产生的 run/cell 索引与有序通过名单；缓存由 checkpoint 调用方管理。"""
+    """Run and cell indexes and an ordered pass list from one completion check. Checkpoint callers manage caching."""
 
     state_dir: Path
     run_ids: tuple[str, ...]
@@ -1271,7 +1271,7 @@ FILTER_SUMMARY_FIELDS = frozenset(
 )
 
 
-# 配置与契约：参考输入
+# Configuration and contracts for reference inputs
 
 MANAGED_SPECIES = frozenset({"hg38", "mm10"})
 
@@ -1303,7 +1303,7 @@ _PRIMARY_CONTIGS: Mapping[str, tuple[tuple[str, int], ...]] = {
 
 SPIKE_CONTIGS: Mapping[str, int] = {"lambda": 48502, "pUC19": 2686}
 
-# INSDC J02459.1 与 L09137.2 大写碱基的 SHA-256。
+# SHA-256 values for the uppercase bases of INSDC J02459.1 and L09137.2.
 _SPIKE_SEQUENCE_SHA256 = {
     "lambda": "36432a40f602258d19ae7c8152ddbc30390b559f2859c01d7047c77b048c71b3",
     "pUC19": "8a205af08518dae1b0045c7b098986dca18824ef654e75233603602ab89cad04",
@@ -1311,7 +1311,7 @@ _SPIKE_SEQUENCE_SHA256 = {
 
 
 def validated_spike_bases(name: str, fasta: Path, sequence: bytes) -> bytes:
-    """按固定 accession 核对碱基，返回可写入标准参考的大写序列。"""
+    """Check bases against the fixed accession and return uppercase sequence for the standard reference."""
     bases = sequence.translate(None, b"\r\n").upper()
     if sha256_bytes(bases) != _SPIKE_SEQUENCE_SHA256[name]:
         raise ValueError(f"{name} FASTA sequence differs from the required accession: {fasta}")
@@ -1325,21 +1325,21 @@ MANAGED_CONTIGS = {
 
 
 def managed_alignment_contigs(species: str) -> list[tuple[str, int]]:
-    """固定assembly的主染色体＋真实辅助/decoy清单；不影响下游主染色体定义。"""
+    """List primary and native auxiliary or decoy contigs for a fixed assembly. Downstream code defines its primary contigs separately."""
     path = CORE_ROOT / "reference" / f"{species}.alignment_contigs.json"
     records = [(name, int(length)) for name, length in json.loads(path.read_text())]
     return [*records, *SPIKE_CONTIGS.items()]
 
 
 def primary_analysis_contigs(species: str, *, include_mitochondrial: bool = False) -> tuple[str, ...]:
-    """标准组装按物种取主染色体；自管物种沿用 chr1–22/X/Y 的 QC 命名范围。"""
+    """Use the species-specific primary chromosomes for standard assemblies. User-maintained species follow the chr1–22/X/Y naming scope for QC."""
     contigs = _PRIMARY_CONTIGS.get(species, _PRIMARY_CONTIGS["hg38"])
     return tuple(name for name, _length in contigs
                  if include_mitochondrial or name != "chrM")
 
 
 def read_fasta_index(path: Path) -> list[tuple[str, int, int, int, int]]:
-    """读取 faidx 的五列 FASTA 索引，保留字面 contig 和实际文件几何。"""
+    """Read a five-column faidx index, preserving literal contig names and file geometry."""
     records = []
     seen: set[str] = set()
     with path.open(encoding="utf-8") as handle:
@@ -1364,7 +1364,7 @@ def read_fasta_index(path: Path) -> list[tuple[str, int, int, int, int]]:
 
 def verify_fasta_layout(fasta: Path, records: Sequence[tuple[str, int, int, int, int]],
                         *, allow_compressed: bool = False, check_spikes: bool = False) -> None:
-    """按 FAI 核实每条序列的标题、首行和末端；复用同一文件状态的成功检查。"""
+    """Check each sequence header, first line, and end against the FAI. Reuse a successful check for the same file state."""
     state = _reference_file_state(fasta)
     try:
         _verify_fasta_layout(fasta, tuple(records), state, allow_compressed, check_spikes)
@@ -1378,7 +1378,7 @@ def verify_fasta_layout(fasta: Path, records: Sequence[tuple[str, int, int, int,
 def _verify_fasta_layout(fasta: Path, records: tuple, state: tuple, allow_compressed: bool, check_spikes: bool) -> None:
     with fasta.open("rb") as raw, ExitStack() as stack:
         compressed = allow_compressed and raw.peek(2)[:2] == b"\x1f\x8b"
-        # BGZF 的 FAI 使用解压字节偏移。按物理顺序只向前读，不依赖待校验索引寻址。
+        # A BGZF FAI reports decompressed byte offsets. Verify them in forward physical order without seeking against the index under validation.
         handle = stack.enter_context(gzip.GzipFile(fileobj=raw)) if compressed else raw
 
         def next_record():
@@ -1399,7 +1399,7 @@ def _verify_fasta_layout(fasta: Path, records: tuple, state: tuple, allow_compre
             if check_spikes and name in SPIKE_CONTIGS:
                 if length != SPIKE_CONTIGS[name]:
                     raise ValueError(f"invalid {name} reference length: {fasta}")
-                # 对照很短，逐行核对 FAI，在同次顺序读取中核摘要，兼容 BGZF 偏移。
+                # Control sequences are short. Check each line and verify the digest in the same forward scan, including BGZF offsets.
                 sequence = bytearray()
                 remaining = length
                 while remaining:
@@ -1427,7 +1427,7 @@ def _verify_fasta_layout(fasta: Path, records: tuple, state: tuple, allow_compre
             newline = handle.read(1)
             if newline == b"\r":
                 newline += handle.read(1)
-            # HTSlib 可以将文件末尾省略的换行计入最后一个单行记录的行宽。
+            # HTSlib may count an omitted final newline toward the FAI line width of the final single-line record.
             if not newline and length == bases and width in (bases, bases + 1):
                 continue
             if newline not in (b"\n", b"\r\n") or width != bases + len(newline):
@@ -1443,7 +1443,7 @@ def _verify_fasta_layout(fasta: Path, records: tuple, state: tuple, allow_compre
 
 @contextmanager
 def checked_fasta_index(reference: Path, *, check_spikes: bool = False) -> Iterator[list[tuple[str, int, int, int, int]]]:
-    """在布局检查与身份读取之间固定同一 FASTA/FAI，换代时不提交凭证。"""
+    """Keep the same FASTA and FAI across layout validation and identity capture. Publish the receipt only for unchanged inputs."""
     fai = Path(str(reference) + ".fai")
     before = (_reference_file_state(reference), _reference_file_state(fai))
     records = read_fasta_index(fai)
@@ -1459,10 +1459,10 @@ def resolve_fai_contigs(
     *,
     field: str = "high_cph.excluded_contigs",
 ) -> tuple[str, ...]:
-    """把配置的 contig 解析为 FAI 中的权威精确名称。
+    """Resolve configured contigs to their exact authoritative FAI names.
 
-    精确拼写优先；唯一的大小写不敏感匹配可被项目接受，
-    歧义或缺失的值在作业启动前即失败。
+    Prefer exact names, then accept a unique case-insensitive match.
+    Reject missing or ambiguous contigs before starting the job.
     """
     path = Path(fai_path)
     if not path.is_file():
@@ -1500,7 +1500,7 @@ def resolve_fai_contigs(
 
 
 def _reference_file_present(path: Path) -> bool:
-    """只有路径真正缺席时才允许跳过可选参考或尝试另一根目录。"""
+    """Try another root or omit an optional reference only when the path is truly absent."""
     state = stat_if_present(path)
     if state is None:
         return False
@@ -1516,7 +1516,7 @@ def resolve_reference(
     *,
     pipeline_root: Path,
 ) -> str:
-    """解析某物种配置的 reference FASTA 路径。"""
+    """Resolve the configured reference FASTA for a species."""
     refs = config.get("references", {})
     if not isinstance(refs, Mapping) or species not in refs:
         raise ValueError(
@@ -1524,7 +1524,7 @@ def resolve_reference(
             f"Add references.{species}: /path/to/reference.fa to 00_config/config.yaml."
         )
 
-    # YAML 引号内的空格属于路径；裁剪可能静默选中另一份参考基因组。
+    # Spaces inside a quoted YAML path are literal. Trimming them could select a different reference.
     ref_path = str(refs[species] or "")
     if not ref_path.strip():
         raise ValueError(f"Reference path for species {species!r} is empty")
@@ -1565,7 +1565,7 @@ def _reference_file_state(path: Path) -> tuple[int, ...]:
 
 @lru_cache(maxsize=512)
 def _reference_content_hash(path: str, state: tuple[int, ...]) -> str:
-    """每个实际文件状态只哈希一次；读取期间变化不得生成有效绑定。"""
+    """Hash each observed file state once. Bind the content only if the file stays stable during the read."""
     p = Path(path)
     if _reference_file_state(p) != state:
         raise RuntimeError(f"reference file changed before hashing: {p}")
@@ -1585,7 +1585,7 @@ def _require_reference_record(record: object, path: Path) -> None:
 
 
 def _reference_file_record(path: Path, recorded=_NEW_REFERENCE_RECORD, *, verify_content: bool = False) -> dict:
-    # 省略记录仅用于新建身份；已封存的 null、空对象或不完整字段不能退化为首次签名。
+    # An omitted record permits initial sealing. Reject null, empty, or incomplete records in an existing seal.
     if recorded is not _NEW_REFERENCE_RECORD:
         _require_reference_record(recorded, path)
     state = _reference_file_state(path)
@@ -1601,7 +1601,7 @@ def _reference_file_record(path: Path, recorded=_NEW_REFERENCE_RECORD, *, verify
 
 
 def reference_binding_path(reference: Path, kind: str, *, root: Path | None = None) -> Path:
-    """每个独立提交组件各有一个commit-last绑定；不共写全局可变清单。"""
+    """Commit each independent component's binding last in its own record."""
     if kind == "fasta":
         return Path(str(reference) + ".reference.json")
     if kind == "rastair":
@@ -1629,7 +1629,7 @@ def _check_bound_artifacts(receipt: Path, payload: Mapping) -> None:
 
 
 def reference_sequence_identity(reference: str | Path, *, verify_content: bool = False) -> dict:
-    """内容身份与文件布局分离：同内容touch不强制科学重算，内容变化拒用旧派生。"""
+    """Separate content identity from file layout. Touching unchanged content preserves eligibility for reuse. Changed content invalidates earlier derivatives."""
     ref = Path(reference).resolve()
     receipt = reference_binding_path(ref, "fasta")
     paths = (("fasta", ref), ("fai", Path(str(ref) + ".fai")))
@@ -1687,7 +1687,7 @@ def active_alt_index(reference: Path, backend: str) -> Path | None:
 
 
 def active_reference_digest(reference: Path, kind: str, expected_reference: Mapping | None = None) -> str:
-    """用已验证的序列和当前比对器实际读取的索引内容标识一次分析。"""
+    """Identify an analysis by validated sequences and the index files actually read by its aligner."""
     component = validate_reference_component(reference, kind)
     if expected_reference is not None and component["reference"] != expected_reference:
         raise ValueError("Reference generation differs from the frozen run snapshot")
@@ -1713,7 +1713,7 @@ def validate_downstream_reference(reference: Path, artifact: Path, kind: str,
 
 def validate_tss_reference(reference: Path, artifact: Path,
                            annotation: Path | None = None) -> dict:
-    """核对TSS完整gene/bin语义；独立于Single-CpG，避免无关矩阵因TSS修复失效。"""
+    """Validate full TSS gene and bin semantics independently of SingleCpG so TSS repairs avoid invalidating matrices."""
     payload = validate_downstream_reference(reference, artifact, "tss", annotation)
     if payload.get("bin_unit") != "protein_coding_gene":
         raise ValueError(f"TSS reference lacks complete gene-bin membership; rebuild downstream references: {artifact}")
@@ -1725,9 +1725,9 @@ def reference_identity(
     *,
     expected_species: str | None = None,
 ) -> Mapping[str, object]:
-    """返回所有 backend 共用的 FASTA + FAI 身份。
+    """Return the FASTA and FAI identity shared across backends.
 
-    backend 专属 index 单独另行校验记录；未选中的 backend 绝不会成为重算或 run-start gate。
+    Check and record backend-specific indexes separately. Only the selected backend affects run startup or recomputation.
     """
     public_ref = Path(reference).expanduser().absolute()
     if not public_ref.is_file() or public_ref.stat().st_size == 0:
@@ -1771,9 +1771,9 @@ def backend_active_index_paths(
     bismark_local_alignment: bool = False,
     bismark_root: str | Path | None = None,
 ) -> list[Path]:
-    """枚举当前 backend/模式必需的完整 index 家族；构建期可指定候选 Bismark 根目录。
+    """List the complete index family required for the current backend and mode. Builders can pass an alternate Bismark root.
 
-    Bowtie2 以 .1.bt2 优先、其次 .1.bt2l 选择六文件家族；缺失成员也必须进入清单，不能被扫描漏掉。
+    Bowtie2 prefers .1.bt2 over .1.bt2l when selecting a six-file family. Include expected members even when files are absent.
     """
     reference = Path(reference)
     if backend == "rastair":
@@ -1789,7 +1789,9 @@ def backend_active_index_paths(
         )
         paths = []
         for prefix in prefixes:
-            extension = "bt2l" if not Path(f"{prefix}.1.bt2").is_file() and Path(f"{prefix}.1.bt2l").is_file() else "bt2"
+            extension = "bt2"
+            if not _reference_file_present(Path(f"{prefix}.1.bt2")) and _reference_file_present(Path(f"{prefix}.1.bt2l")):
+                extension = "bt2l"
             paths.extend(Path(f"{prefix}.{part}.{extension}") for part in ("1", "2", "3", "4", "rev.1", "rev.2"))
         return paths
     raise ValueError(f"Unsupported methylation backend: {backend!r}")
@@ -1824,13 +1826,13 @@ def _text(value: object, label: str, source: Path, *, empty: bool = False) -> st
     return value
 
 
-# Doctor 维护：环境和参考构建
+# Doctor maintenance for environment and reference builds
 
 ENVS_SPEC_NAME = "envs.yaml"
 
 
 def envs_section(envs_path: str | Path, role: str) -> dict[str, object]:
-    """用 Conda 自带的 ruamel.yaml 读取角色 spec，支持未安装 PyYAML 的 Seed。"""
+    """Read each role spec with Conda's bundled ruamel.yaml, including in seed environments without PyYAML."""
     from ruamel.yaml import YAML
 
     payload = YAML(typ="safe", pure=True).load(Path(envs_path).read_text(encoding="utf-8"))
@@ -1843,11 +1845,11 @@ def envs_section(envs_path: str | Path, role: str) -> dict[str, object]:
 
 
 def envs_section_sha256(envs_path: str | Path, role: str) -> str:
-    """角色 section 的 canonical SHA256（环境身份与复用判定的唯一口径）。"""
+    """Return the canonical SHA-256 for a role section, used for environment identity and reuse decisions."""
     section = envs_section(envs_path, role)
     return sha256_bytes(canonical_json_bytes(section))
 
 
 def envs_spec_logical_name(role: str) -> str:
-    """返回环境 spec 的逻辑名，与环境安装位置无关。"""
+    """Return the logical environment spec name independently of the installation path."""
     return f"{ENVS_SPEC_NAME}#{role}"

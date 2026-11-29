@@ -1,4 +1,4 @@
-"""从sealed交付生成甲基化QC、SingleCpG 矩阵和 1 Mb 整数计数与Notebook接入。"""
+"""Generate methylation QC, SingleCpG matrices, and 1 Mb integer counts from a sealed delivery for downstream use in notebooks."""
 from __future__ import annotations
 
 import argparse
@@ -42,7 +42,7 @@ from ..config import (
 from ..delivery import (load_run_manifest, load_run_snapshot, output_file_state,
                         read_sealed_final_manifest, run_manifest_state, verified_published_output_states)
 from ..identity import PythonSourceGraph, capture_loaded_source_codes, assert_loaded_sources_current
-from ..io import sha256_file, project_temporary_parent, stat_if_present
+from ..io import _fsync_directory, sha256_file, project_temporary_parent, stat_if_present
 from ..paths import CORE_ROOT as _CORE_ROOT, PIPELINE_ROOT as _PIPELINE_ROOT
 from ..runtime import effective_cpu_count
 
@@ -118,7 +118,7 @@ PAIR_COUNT_FIELDS = (
 
 @dataclass(frozen=True)
 class SealedQCContext:
-    """保存同一已发布交付中通过校验的只读输入。"""
+    """Hold validated, read-only inputs from one published delivery."""
 
     project_dir: Path
     run_manifest_path: Path
@@ -139,11 +139,13 @@ class SealedQCContext:
     output_inventory: Mapping[str, Mapping[str, object]]
     marker_state: tuple[int, ...]
     output_states: Mapping[str, tuple[int, ...]]
+    assert_reference_current: Callable[[], None]
 
     def assert_current(self) -> None:
-        """确认公开完成凭证与最终样本清单仍属加载时的同一次交付。"""
+        """Check the public completion record, final sample manifest, and reference of the loaded delivery."""
         _check_delivery_file(self.run_manifest_path, self.marker_state, manifest=True)
         self.assert_output_current("QC_Results/sample_manifest.tsv")
+        self.assert_reference_current()
 
     def assert_output_current(self, key: str) -> None:
         _check_delivery_file(self.project_dir / "03_results" / key, self.output_states[key])
@@ -164,9 +166,9 @@ def _mapping(value: object, label: str) -> Mapping[str, object]:
     return value
 
 
-def _snapshot_reference_fai(
+def _bind_snapshot_reference(
     snapshot: Mapping[str, object], reference_path: Path
-) -> Path:
+) -> tuple[Path, Callable[[], None]]:
     basis = _mapping(snapshot.get("basis"), "snapshot basis")
     reference = _mapping(basis.get("reference"), "snapshot reference")
     recorded_reference = Path(str(reference.get("resolved_path", ""))).expanduser().resolve()
@@ -175,13 +177,16 @@ def _snapshot_reference_fai(
             "run_manifest reference differs from the sealed run snapshot: "
             f"{reference_path} != {recorded_reference}"
         )
-    expected = Path(f"{reference_path}.fai").resolve()
+    fai = Path(f"{reference_path}.fai")
+    assert_current = _reference_guard(reference_path, fai)
+    expected = fai.resolve()
     record = _mapping(reference.get("fai"), "snapshot reference FAI")
     if Path(str(record.get("path", ""))).resolve() != expected:
         raise ValueError(f"Sealed run snapshot does not identify exactly one FAI: {expected}")
     if reference.get("content") != reference_sequence_identity(reference_path):
         raise ValueError("Sealed reference FASTA/FAI content changed after the Pipeline run")
-    return expected
+    assert_current()
+    return expected, assert_current
 
 
 def _manifest_delivery_id(manifest: Mapping[str, object]) -> str:
@@ -197,7 +202,7 @@ def load_sealed_qc_context(
     *,
     expected_pipeline_root: str | Path | None = None,
 ) -> SealedQCContext:
-    """加载完整交付及其不可变的 config/reference 契约。"""
+    """Load a complete delivery and its immutable configuration and reference contract."""
     project = Path(project_dir).expanduser().resolve()
     manifest_path = project / "03_results" / "run_manifest.json"
     marker_state = run_manifest_state(manifest_path)
@@ -256,7 +261,7 @@ def load_sealed_qc_context(
     reference_path = Path(str(run.get("reference_path", ""))).expanduser().resolve()
     if not reference_path.is_file():
         raise FileNotFoundError(f"Sealed Pipeline reference is missing: {reference_path}")
-    reference_fai = _snapshot_reference_fai(snapshot, reference_path)
+    reference_fai, assert_reference_current = _bind_snapshot_reference(snapshot, reference_path)
 
     run_config = _mapping(run, "run metadata")
     cpg_representation = str(run_config.get("cpg_representation", ""))
@@ -298,6 +303,7 @@ def load_sealed_qc_context(
         output_inventory=output_inventory,
         marker_state=marker_state,
         output_states=output_states,
+        assert_reference_current=assert_reference_current,
     )
     context.assert_current()
     return context
@@ -359,7 +365,7 @@ def read_active_cells(
     *,
     sealed_context: SealedQCContext | None = None,
 ) -> list[dict[str, Any]]:
-    """按规范 read-pair 契约从任一 backend 返回已完成分析的细胞。"""
+    """Return cells with completed analysis from any backend using the canonical read-pair contract."""
     context = sealed_context or load_sealed_qc_context(project_dir)
     project = Path(project_dir).expanduser().resolve()
     if project != context.project_dir:
@@ -369,6 +375,22 @@ def read_active_cells(
         context, FINAL_MANIFEST, label="final sample manifest"
     )
     reader = read_sealed_final_manifest(manifest, record)
+    active = _active_manifest_cells(reader, protocol=context.config["analysis"]["protocol"],
+                                    backend=context.methylation_backend, representation=context.cpg_representation)
+    if not active:
+        raise ValueError("Final sample manifest contains no completed DNA cells")
+    for cell in active:
+        cpg_file, cpg_identity = _inventory_record_for_project_file(
+            context, cell["cpg_path"], label=f"CpG result for {cell['sample_id']}"
+        )
+        cell["cpg_file"] = cpg_file
+        cell["cpg_output_identity"] = dict(cpg_identity)
+    context.assert_current()
+    return active
+
+
+def _active_manifest_cells(reader, *, protocol, backend, representation, selected=None):
+    """Parse selected active cells using the sealed backend's count, rate, and coordinate conventions."""
     missing = sorted(REQUIRED_MANIFEST_FIELDS - set(reader.fieldnames or ()))
     if missing:
         raise ValueError(
@@ -384,37 +406,32 @@ def read_active_cells(
             row["dna_status"] == "Pass"
             and row["analysis_status"] == "PASS"
             and row["backend_qc_status"] == "PASS"
-            and row["cpg_path"]
         ):
             continue
         sample_id = row["sample_id"]
-        if row["protocol"] != context.config["analysis"]["protocol"]:
-            raise ValueError(f"Cell {sample_id!r} protocol disagrees with sealed config")
         if not sample_id:
             raise ValueError("Active row in sample_manifest.tsv has an empty sample_id")
-        if not row["project_sample_id"]:
-            raise ValueError(
-                f"Active row {sample_id!r} in sample_manifest.tsv has an empty project_sample_id"
-            )
         if sample_id in seen:
             raise ValueError(f"Duplicate active sample_id in sample_manifest.tsv: {sample_id}")
         seen.add(sample_id)
-        if row["methylation_backend"].strip().lower() != context.methylation_backend:
+        if selected is not None and sample_id not in selected:
+            continue
+        if not row["project_sample_id"]:
+            raise ValueError(f"Active row {sample_id!r} in sample_manifest.tsv has an empty project_sample_id")
+        if row["protocol"] != protocol:
+            raise ValueError(f"Cell {sample_id!r} protocol disagrees with sealed config")
+        if row["methylation_backend"].lower() != backend:
             raise ValueError(
                 f"Cell {sample_id!r} backend disagrees with the sealed run manifest"
             )
-        row_representation = str(row.get("cpg_representation", "") or "").strip()
-        if row_representation != context.cpg_representation:
+        if row["cpg_representation"] != representation:
             raise ValueError(
                 f"Cell {sample_id!r} CpG representation disagrees with the sealed run manifest"
             )
 
+        if row["cpg_path"] != f"03_results/CpG/{sample_id}.cpg.tsv.zst":
+            raise ValueError(f"Unexpected published CpG path for {sample_id}: {row['cpg_path']}")
         cell: dict[str, Any] = dict(row)
-        cpg_file, cpg_identity = _inventory_record_for_project_file(
-            context, row["cpg_path"], label=f"CpG result for {sample_id}"
-        )
-        cell["cpg_file"] = cpg_file
-        cell["cpg_output_identity"] = dict(cpg_identity)
         cell["demux_dna_reads_count"] = _required_nonnegative_int(
             row, "dna_reads", sample_id
         )
@@ -430,7 +447,6 @@ def read_active_cells(
         )
         if cell["pair_qc_metric_unit"] != "read_pairs":
             raise ValueError(f"Cell {sample_id!r} does not use read-pair QC units")
-        backend = context.methylation_backend
         expected_policy = {
             "biscuit": "biscuit_any_primary_pair_funnel",
             "bismark": "bismark_unique_concordant",
@@ -452,9 +468,19 @@ def read_active_cells(
             raise ValueError(f"Cell {sample_id!r} has an invalid native_mapping_policy")
         if cell["native_mapping_unit"] != expected_native_unit:
             raise ValueError(f"Cell {sample_id!r} has an invalid native_mapping_unit")
-        native_pct = float(row["native_mapping_pct"])
-        if not 0.0 <= native_pct <= 100.0:
-            raise ValueError(f"Cell {sample_id!r} has an invalid native_mapping_pct")
+        native_pct = _required_percentage(row, "native_mapping_pct", sample_id)
+        if backend == "biscuit":
+            optimal, suboptimal, unmapped = (
+                _required_nonnegative_int(row, key, sample_id) for key in
+                ("optimally_aligned_reads", "suboptimally_aligned_reads", "unaligned_native_reads")
+            )
+            mapped, total = optimal, optimal + suboptimal + unmapped
+        else:
+            mapped, total = cell["backend_accepted_pairs"], cell["trimmed_pairs"]
+            if cell["one_primary_mapped_pairs"] != 0:
+                raise ValueError(f"Cell {sample_id!r} includes single-mate pairs in {expected_native_policy}")
+        if native_pct != (100.0 * mapped / total if total else 0.0):
+            raise ValueError(f"Cell {sample_id!r} native mapping percentage disagrees with {mapped}/{total}")
         cell["native_mapping_pct"] = native_pct
         expected_dedup_policy = {
             "biscuit": "dupsifter_wgbs_signature_remove_dups",
@@ -542,9 +568,6 @@ def read_active_cells(
             raise ValueError(f"Cell {sample_id!r} final pair count is inconsistent")
         active.append(cell)
 
-    if not active:
-        raise ValueError("Final sample manifest contains no completed DNA cells")
-    context.assert_current()
     return active
 
 
@@ -553,7 +576,7 @@ def build_qc_records(
     *,
     sealed_context: SealedQCContext | None = None,
 ) -> list[dict[str, Any]]:
-    """由 sealed 最终 manifest 构建经校验的计算行。"""
+    """Build validated analysis rows from the sealed final sample manifest."""
     context = sealed_context or load_sealed_qc_context(project_dir)
     records: list[dict[str, Any]] = []
     for cell in read_active_cells(project_dir, sealed_context=context):
@@ -607,7 +630,7 @@ def source_identity(
     extra_files: Mapping[str, str | Path] | None = None,
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
-    """返回绑定 delivery、snapshot 与输出哈希的内容身份。"""
+    """Return a content identity bound to the delivery, snapshot, and output hashes."""
     sealed = sealed_context or load_sealed_qc_context(project_dir)
     project = Path(project_dir).expanduser().resolve()
     if project != sealed.project_dir:
@@ -707,6 +730,11 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         help="Generate all non-TSS outputs when TSS resources are intentionally unavailable.",
     )
+    parser.add_argument(
+        "--skip-single-cpg",
+        action="store_true",
+        help="Generate QC and applicable 1 Mb counts without writing a SingleCpG matrix.",
+    )
     for name, default in QC_FILTER_DEFAULTS.items():
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=default,
                             help=f"SingleCpG HQ filter threshold (default: {default}).")
@@ -723,7 +751,7 @@ def _early_print_help_if_requested() -> None:
 if __name__ == "__main__":
     _early_print_help_if_requested()
 
-# CLI帮助先于科学依赖加载，计算worker不导入绘图库。
+# Load CLI help before scientific dependencies, and keep plotting dependencies out of calculation workers.
 import numpy as np
 import pandas as pd
 
@@ -771,6 +799,7 @@ class RunConfig:
     tss_sample_fraction: float = 0.1
     tss_sample_seed: int = 0
     qc_filter_parameters: Mapping[str, float | None] = dataclass_field(default_factory=QC_FILTER_DEFAULTS.copy)
+    generate_adata: bool = True
 
 
 def _log(message: str, level: str = "INFO") -> None:
@@ -818,7 +847,7 @@ def _project_directory(
 def _resolve_project_dir(path: Path) -> Path:
     path = path.resolve()
     if not (path / "03_results" / "run_manifest.json").is_file():
-        raise FileNotFoundError(f"指定目录没有完整的 sealed Alopex delivery: {path}")
+        raise FileNotFoundError(f"No Alopex delivery manifest at {path / '03_results/run_manifest.json'}")
     return path
 
 
@@ -842,7 +871,7 @@ _QC_WRITE_LOCKS: dict[Path, tuple[int, int]] = {}
 
 
 def _qc_locks_after_fork() -> None:
-    # fork 子进程不能延长父事务的锁寿命，也不能对共享 open description 执行 unlock。
+    # A forked child must leave the shared open file description locked and allow the parent transaction to release it.
     for _, descriptor in _QC_WRITE_LOCKS.values():
         os.close(descriptor)
     _QC_WRITE_LOCKS.clear()
@@ -856,10 +885,10 @@ os.register_at_fork(before=_QC_WRITE_GUARD.acquire,
 
 @contextmanager
 def _qc_write_lock(directory: Path):
-    """保护下游目录事务；跨进程/线程冲突立即拒绝，同线程嵌套复用锁。
+    """Protect the downstream transaction. Reject concurrent processes or threads immediately and reuse locks for nested calls on the same thread.
 
-    锁文件保留原 inode，绝不 unlink；异常或进程退出由关闭描述符释放锁。
-    上游仍只使用 Snakemake 锁，sealed marker 的前后复验保持独立。
+    Keep the lock file on its original inode. Closing the descriptor on exception or process exit releases the lock.
+    Upstream uses only the Snakemake lock. Recheck the sealed marker independently before and after the transaction.
     """
     directory = Path(directory)
     if directory.is_symlink():
@@ -892,12 +921,12 @@ def _qc_write_lock(directory: Path):
         if not nested and os.getpid() == process_id:
             with _QC_WRITE_GUARD:
                 del _QC_WRITE_LOCKS[directory]
-                # close 足以释放 flock；避免任何清理路径删除另一个进程使用的锁文件。
+                # Closing the descriptor releases flock. Keep the lock file available to other processes.
                 os.close(descriptor)
 
 
 def resolve_qc_results_dir(project_dir: Path) -> Path:
-    """固定输出到06_downstream；是否可复用由完成身份决定，不由目录名决定。"""
+    """Write to 06_downstream and use completion identity to determine whether outputs can be reused."""
     project_dir = project_dir.resolve()
     root = _project_directory(project_dir, Path("06_downstream"), create=False)
     root.mkdir(exist_ok=True)
@@ -941,8 +970,9 @@ def build_config(
     tss_sample_fraction: float = 0.1,
     tss_sample_seed: int = 0,
     qc_filter_parameters: Mapping[str, float | None] | None = None,
+    generate_adata: bool = True,
 ) -> RunConfig:
-    """解析 reference FAI，并在需要时强制检查共享 TSS 输入。"""
+    """Read the reference FAI and require the shared TSS inputs when TSS analysis is enabled."""
     config = sealed.config
     _validate_tss_sampling(tss_sample_fraction, tss_sample_seed)
     project_dir = sealed.project_dir
@@ -967,6 +997,7 @@ def build_config(
         tss_sample_fraction=tss_sample_fraction,
         tss_sample_seed=tss_sample_seed,
         qc_filter_parameters={**QC_FILTER_DEFAULTS, **(qc_filter_parameters or {})},
+        generate_adata=generate_adata,
     )
     required_paths: list[tuple[str, Path | None]] = [("reference .fai", cfg.ref_fai)]
     if not skip_tss:
@@ -1067,7 +1098,7 @@ _QC_SITE_COUNTS = (
 
 
 def _read_qc_table(path: Path) -> pd.DataFrame:
-    """按 CSV 原文读取位点计数与身份，比例保留既有的缺失值和精度。"""
+    """Read site counts and identities from the original CSV text. Preserve missingness and precision in ratios."""
     frame = pd.read_csv(
         path, converters=dict.fromkeys(QC_INFO_COLUMNS[:3], str),
         dtype=dict.fromkeys(_QC_SITE_COUNTS, str), float_precision="round_trip",
@@ -1138,17 +1169,27 @@ def _atomic_write_csv(df: pd.DataFrame, path: Path, *, before_commit=None) -> No
             temporary.unlink(missing_ok=True)
 
 
-def _fsync_directory(path: Path) -> None:
-
-    directory_fd = os.open(str(Path(path)), os.O_RDONLY)
+def _replace_checked_output(staged: Path, destination: Path, check_inputs: Callable[[], None]) -> None:
+    """Install a synced QC output under its writer lock and withdraw it if the final input check or sync fails."""
+    owned = staged.lstat()
+    check_inputs()
+    os.replace(staged, destination)
     try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+        _fsync_directory(destination.parent)
+        check_inputs()
+    except BaseException as exc:
+        try:
+            if os.path.samestat(owned, destination.lstat()):
+                _invalidate_completion(destination)
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            exc.add_note(f"Could not finish withdrawing {destination}: {cleanup_error}")
+        raise
 
 
-def _atomic_write_json(payload: dict, path: Path, *, before_commit=None) -> None:
-
+def _atomic_write_json(payload: dict, path: Path, *, before_commit) -> None:
+    """Publish a completion record under the downstream lock and recheck its inputs after directory sync."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
@@ -1167,16 +1208,8 @@ def _atomic_write_json(payload: dict, path: Path, *, before_commit=None) -> None
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if before_commit is not None:
-            before_commit()
-        os.replace(temporary, path)
+        _replace_checked_output(temporary, path, before_commit)
         temporary = None
-        try:
-            _fsync_directory(path.parent)
-        except OSError:
-            # 完成凭证的目录提交失败，不能由下一次读取批准本次结果。
-            path.unlink(missing_ok=True)
-            raise
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1205,7 +1238,7 @@ def _published_file_binding(path: Path) -> dict:
 
 
 def _reference_guard(*paths: Path | None, before_commit=None) -> Callable[[], None]:
-    """绑定本次读取的参考文件状态；仅瞬时复验，不把mtime/ctime写入内容身份。"""
+    """Bind the observed reference file state for an immediate recheck. Use content alone for the resulting identity."""
     def state(path):
         stat = path.stat()
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
@@ -1241,7 +1274,7 @@ def _content_binding(path: Path) -> dict:
 
 
 def _invalidate_completion(path: Path) -> None:
-    """替换任一缓存之前撤销旧完成身份；失败由下一次 Processor 恢复。"""
+    """Invalidate the old completion identity before replacing any cache. A subsequent Processor run can recover from failure."""
     try:
         path.unlink()
     except FileNotFoundError:
@@ -1261,7 +1294,7 @@ def _remove_skipped_tss(paths: RunPaths) -> None:
 
 @dataclass(frozen=True)
 class CompletedQCContext:
-    """当前 QC、SingleCpG 和适用的 1 Mb 计数的共同完成身份。"""
+    """Return the shared completion identity for current QC, SingleCpG, and applicable 1 Mb counts."""
 
     identity: Mapping[str, Any]
     sample_ids: tuple[str, ...]
@@ -1274,7 +1307,7 @@ def _single_bed(sealed: SealedQCContext) -> Path:
 
 
 def _require_completed_qc(
-    paths: RunPaths, sealed: SealedQCContext, *, algorithms=None, verify_diagnostics=(),
+    paths: RunPaths, sealed: SealedQCContext, *, algorithms=None, verify_diagnostics=(), require_single=True,
 ) -> CompletedQCContext:
     assert_loaded_sources_current(_LOADED_SOURCE_CODES)
     try:
@@ -1307,8 +1340,12 @@ def _require_completed_qc(
                 or identity["algorithms"] != algorithms
                 or identity["qc_table"] != _content_binding(paths.qc_info)):
             raise ValueError("stale QC completion identity")
-        assert_current = _reference_guard(paths.single_schema, paths.single_cpg, before_commit=assert_current)
-        _require_current_single(paths, identity)
+        has_single = identity["context"]["bed"] is not None
+        if require_single and not has_single:
+            raise ValueError("Completed QC has no SingleCpG matrix")
+        if has_single:
+            assert_current = _reference_guard(paths.single_schema, paths.single_cpg, before_commit=assert_current)
+            _require_current_single(paths, identity)
         artifacts = [paths.composition_cache if name == paths.composition_cache.name
                      else paths.qc_results_dir / name for name in sorted(expected_artifacts)]
         assert_current = _reference_guard(*artifacts, before_commit=assert_current)
@@ -1374,7 +1411,7 @@ def _source_cpg_coordinate_base(representation: str) -> int:
 
 @contextmanager
 def _managed_cpg_text(path: Path):
-    """每个细胞独占一个流式解码器，完整读取所有帧及校验和。"""
+    """Use a separate stream decoder per cell and consume all frames, including their checksums."""
     if path.suffix != ".zst":
         raise ValueError(f"CpG input must use the current .cpg.tsv.zst contract: {path}")
     try:
@@ -1447,7 +1484,7 @@ def compute_cpg_signal_composition(
     if not comp["Sample_CpG_Signals"].equals(comp["host_cov"]):
         raise ValueError("Sample_CpG_Signals differs from host CpG coverage")
 
-    # 逐类扣减，避免有符号整型加总回绕；只在计算比例时使用浮点数。
+    # Subtract each class separately to avoid signed overflow. Use floating point only for the final ratios.
     remaining = comp["total_cov"]
     denominator = remaining.replace(0, np.nan)
     base = comp[["Sample_ID", "Sample_CpG_Signals"]].copy()
@@ -1472,7 +1509,7 @@ def _gini_from_sorted_positive(x_sorted: np.ndarray) -> float:
     n = x_sorted.size
     if n == 0:
         return float("nan")
-    # 有序整数窗的成对差之和。单细胞总覆盖已核验，分子与分母仅在最后相除时舍入。
+    # Sum pairwise differences over sorted integer windows. The validated cell total keeps the calculation exact until final division.
     denominator = n * int(x_sorted.sum())
     weights = np.arange(1 - n, n, 2, dtype=np.int64)
     if denominator <= np.iinfo(np.int64).max:
@@ -1539,7 +1576,7 @@ def _validated_tss_cache(
 
 @njit(cache=True, nogil=True)
 def _coverage_bins(indices, coverage, chrom_offsets, bin_offsets, bin_size, base, primary):
-    """按主核染色体分箱，以整数累加有观测位点的覆盖深度。"""
+    """Bin primary nuclear chromosomes and sum integer coverage depth at observed sites."""
     values = np.empty(min(len(indices), bin_offsets[-1]), dtype=np.int64)
     chrom = 0
     previous = -1
@@ -1771,7 +1808,7 @@ def _export_qc(
                 "Gini_Index",
             ]
             sample_id_values = df_qc["Sample_ID"].astype(str)
-            # Gini只定义于宿主主核覆盖；对照/线粒体/辅助序列有信号仍可无此分母。
+            # Gini uses primary nuclear coverage as its denominator. A cell may have signal on controls, mitochondria, or auxiliary contigs without nuclear coverage.
             primary_empty_mask = df_qc["Sample_Unique_CpG_Sites"].eq(0)
             umi_consensus_sample_ids = set(
                 pipeline_qc.loc[
@@ -1847,7 +1884,7 @@ def _summarize_cpg_row(indices, methyl_counts, depths, offsets, categories, wind
 
 
 class _SinglePassCells:
-    """按 sealed 细胞身份有界并行。每个 worker 只解码一次并独立算完该行。"""
+    """Limit parallelism by sealed cell identity. Each worker decodes one cell and computes its row independently."""
 
     def __init__(self, sources, sizes, base, representation, workers):
         self.obs_names = pd.Index(sorted(sources))
@@ -1868,7 +1905,7 @@ class _SinglePassCells:
             yield from map(process, self.obs_names)
             return
         ids = iter(self.obs_names)
-        # 较慢的前序细胞等待写入时，worker 可提前处理下一行，只保留有界的待提交结果。
+        # While an earlier cell is still processing, workers can prepare subsequent rows within a bounded queue.
         pending = deque(executor.submit(process, sid) for sid in islice(ids, 2 * self.workers))
         try:
             while pending:
@@ -1920,7 +1957,7 @@ def _calculate_cpg_products(reader, cfg, selected, zero_mapped, bed, single_tmp,
         profile = None
         if tss_index is not None and sid in tss_clones:
             profile = diagnostics.tss_profile_row(reader, row, sid, tss_clones[sid], tss_index)
-        single = matrices.single_cpg_row(reader, row, single_index, n_vars)
+        single = matrices.single_cpg_row(reader, row, single_index, n_vars) if writer is not None else None
         return single, stats, _gini_from_sorted_positive(counts), chrom, profile, cell_mc, cell_cov, is_empty
 
     with ThreadPoolExecutor(max_workers=reader.workers) as executor:
@@ -1930,13 +1967,16 @@ def _calculate_cpg_products(reader, cfg, selected, zero_mapped, bed, single_tmp,
                 tss_future = executor.submit(diagnostics.tss_intervals, cfg.tss_bed, reference, host_contigs)
             else:
                 tss_index = diagnostics.tss_intervals(cfg.tss_bed, reference, host_contigs)
-        with matrices.single_cpg_writer(reader, bed, single_tmp, host_lengths) as (writer, single_index):
+        matrix_output = (matrices.single_cpg_writer(reader, bed, single_tmp, host_lengths)
+                         if single_tmp is not None else contextlib.nullcontext((None, None)))
+        with matrix_output as (writer, single_index):
             if tss_future is not None:
                 tss_index = tss_future.result()
-            n_vars = writer.n_vars
+            n_vars = writer.n_vars if writer is not None else 0
             with contextlib.closing(reader.map_cells(executor, calculate)) as cells:
                 for start, (single, stats, score, chrom, profile, cell_mc, cell_cov, is_empty) in enumerate(cells):
-                    writer.append(single)
+                    if writer is not None:
+                        writer.append(single)
                     statistics.append(stats)
                     gini.append(score)
                     chromosome.extend(chrom)
@@ -1959,7 +1999,7 @@ def _calculate_cpg_products(reader, cfg, selected, zero_mapped, bed, single_tmp,
 
 
 def _single_cpg_obs(frame, pipeline_qc, reasons):
-    """将同一次 QC 的筛选结果和 sealed 细胞身份保存到 SingleCpG。"""
+    """Save the filter results and sealed cell identities from this QC run in SingleCpG."""
     obs = frame[list(QC_INFO_COLUMNS)].merge(reasons, on=list(QC_INFO_COLUMNS[:3]),
                                             validate="one_to_one", sort=False)
     obs = obs.set_index("Sample_ID", drop=False)
@@ -1980,7 +2020,7 @@ def run_pipeline(
     paths: RunPaths, cfg: RunConfig, workers: int, recompute_cpg_stats: bool,
     recompute_gini: bool, recompute_tss: bool, *, sealed_context: SealedQCContext | None = None,
 ) -> None:
-    """由同一次 CpG 解码生成完整下游，完成身份在所有文件提交后写出。"""
+    """Build the requested downstream outputs from one CpG pass and publish completion last."""
     with _qc_write_lock(paths.qc_results_dir):
         _run_pipeline_impl(paths, cfg, workers, recompute_cpg_stats or recompute_gini or recompute_tss,
                            sealed_context=sealed_context)
@@ -1993,26 +2033,27 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
     def stage(number, title):
         nonlocal stage_start
         if number != 1:
-            _log(f"阶段完成；耗时：{time.perf_counter()-stage_start:.2f}s")
+            _log(f"Stage complete. Elapsed: {time.perf_counter()-stage_start:.2f}s")
         stage_start = time.perf_counter()
-        _log(f"阶段 {number}/6：{title}")
+        _log(f"Stage {number}/6: {title}")
 
-    stage(1, "核对当前完整交付和 QC 输入")
+    stage(1, "Check the completed delivery and QC inputs")
     assert_loaded_sources_current(_LOADED_SOURCE_CODES)
     sealed = sealed_context or load_sealed_qc_context(paths.project_dir, expected_pipeline_root=_pipeline_dir())
     if cfg.genome != sealed.config["species"] or cfg.ref_fai != sealed.reference_fai:
         raise ValueError("QC species and reference FAI must match the sealed delivery")
-    bed = _single_bed(sealed)
-    check_references = _reference_guard(sealed.reference_path, cfg.ref_fai, bed, cfg.tss_bed,
-        Path(str(bed)+".reference.json"), Path(str(cfg.tss_bed)+".reference.json") if cfg.tss_bed else None,
+    bed = _single_bed(sealed) if cfg.generate_adata else None
+    check_references = _reference_guard(bed, cfg.tss_bed,
+        Path(str(bed)+".reference.json") if bed is not None else None,
+        Path(str(cfg.tss_bed)+".reference.json") if cfg.tss_bed else None,
         before_commit=sealed.assert_current)
-    single_reference = validate_downstream_reference(sealed.reference_path, bed, "single-cpg")
+    single_reference = validate_downstream_reference(sealed.reference_path, bed, "single-cpg") if bed is not None else None
     tss_reference = validate_tss_reference(sealed.reference_path, cfg.tss_bed) if cfg.tss_bed else None
     records = build_qc_records(paths.project_dir, sealed_context=sealed)
     if not records:
         raise ValueError("QC requires at least one cell")
     pipeline_qc = pd.DataFrame.from_records(records)
-    _log(f"QC 输入：{len(records)} 个细胞；物种：{cfg.genome}；CPU预算：{workers}")
+    _log(f"QC input: {len(records)} cells. Species: {cfg.genome}. CPU budget: {workers}")
     sources = {record["sample_id"]: record["cpg_file"] for record in records}
     def assert_current():
         check_references()
@@ -2032,7 +2073,7 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
     algorithms = _algorithm_fingerprints()
     identity = source_identity(paths.project_dir, records, sealed_context=sealed,
         extra_files={"reference_fai": cfg.ref_fai},
-        context={"bed": single_reference["files"][bed.name]["sha256"],
+        context={"bed": single_reference["files"][bed.name]["sha256"] if single_reference is not None else None,
                  "tss": tss_reference["files"][cfg.tss_bed.name]["sha256"] if tss_reference else None,
                  "gini_bin_size": cfg.gini_bin_size, "tss_sampling": sampling if cfg.tss_bed else None})
     identity["algorithms"] = algorithms
@@ -2041,63 +2082,76 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
     droplet = sealed.config["analysis"]["protocol"] in DD_PROTOCOLS
     if not recompute:
         try:
-            completed = _require_completed_qc(paths, sealed, algorithms=algorithms, verify_diagnostics=None)
+            completed = _require_completed_qc(paths, sealed, algorithms=algorithms, verify_diagnostics=None,
+                                              require_single=cfg.generate_adata)
         except ValueError:
             pass
         else:
-            if completed.identity["identity_sha256"] == identity["identity_sha256"]:
+            previous = completed.identity
+            same_filters = previous["qc_filter_parameters"] == filter_parameters
+            same_inputs = previous["identity_sha256"] == identity["identity_sha256"]
+            if not cfg.generate_adata and previous["context"]["bed"] is not None:
+                # Read-only reuse of a full generation leaves its matrix and annotations in place.
+                same_inputs = same_filters and dict(previous["context"], bed=None) == identity["context"] and all(
+                    previous.get(key) == value for key, value in identity.items()
+                    if key not in {"context", "identity_sha256", "qc_filter_parameters"}
+                )
+            if same_inputs:
                 completed.assert_current()
                 assert_current()
                 if not droplet:
                     _invalidate_completion(paths.doublet_counts)
                 if cfg.tss_bed is None:
                     _remove_skipped_tss(paths)
-                if completed.identity["qc_filter_parameters"] != filter_parameters:
+                if not same_filters:
                     frame = _read_qc_table(paths.qc_info)
                     frame = _require_exact_sample_ids(frame, ids, "Filter QC")
                     reasons = diagnostics.filter_reasons(frame, **filter_parameters)
-                    obs = _single_cpg_obs(frame, pipeline_qc, reasons)
-                    schema = _require_current_single(paths, completed.identity)
-                    current = dict(completed.identity, qc_filter_parameters=filter_parameters)
+                    current = dict(previous, qc_filter_parameters=filter_parameters)
+                    if cfg.generate_adata:
+                        obs = _single_cpg_obs(frame, pipeline_qc, reasons)
+                        schema = _require_current_single(paths, previous)
                     completed.assert_current()
                     assert_current()
                     _invalidate_completion(paths.input_identity)
-                    _invalidate_completion(paths.single_schema)
-                    matrices.update_obs(paths.single_cpg, obs, filter_uns)
-                    _fsync_file(paths.single_cpg)
+                    if cfg.generate_adata:
+                        _invalidate_completion(paths.single_schema)
+                        matrices.update_obs(paths.single_cpg, obs, filter_uns)
+                        _fsync_file(paths.single_cpg)
                     _atomic_write_csv(reasons, filter_output, before_commit=assert_current)
                     current["diagnostic_artifacts"][filter_output.name] = _content_binding(filter_output)
-                    schema["h5ad"] = _published_file_binding(paths.single_cpg)
-                    current["single_cpg_ctime_ns"] = paths.single_cpg.lstat().st_ctime_ns
-                    schema["input"]["qc_filter_parameters"] = filter_parameters
-                    _atomic_write_json(schema, paths.single_schema, before_commit=assert_current)
+                    if cfg.generate_adata:
+                        schema["h5ad"] = _published_file_binding(paths.single_cpg)
+                        current["single_cpg_ctime_ns"] = paths.single_cpg.lstat().st_ctime_ns
+                        schema["input"]["qc_filter_parameters"] = filter_parameters
+                        _atomic_write_json(schema, paths.single_schema, before_commit=assert_current)
                     _atomic_write_json(current, paths.input_identity, before_commit=assert_current)
-                    _log("复用已核验缓存中的 CpG 结果，已更新 HQ 筛选注释")
-                    _log(f"QC 已完成；总耗时：{time.perf_counter()-overall_t0:.2f}s")
+                    _log("Reused validated cached CpG results and updated HQ filter annotations")
+                    _log(f"QC complete. Total elapsed: {time.perf_counter()-overall_t0:.2f}s")
                     return
                 completed.assert_current()
                 assert_current()
-                _log("已复用当前完整 QC、SingleCpG 和适用的 1 Mb 计数")
-                _log(f"QC 已完成；总耗时：{time.perf_counter()-overall_t0:.2f}s")
+                _log("Reused current complete QC and downstream products")
+                _log(f"QC complete. Total elapsed: {time.perf_counter()-overall_t0:.2f}s")
                 return
 
-    stage(2, "准备同一交付的 CpG 和参考")
+    stage(2, "Prepare the delivery's CpG files and reference")
     base = _source_cpg_coordinate_base(sealed.cpg_representation)
     sizes = _read_chrom_sizes(cfg.ref_fai)
     reader = _SinglePassCells(sources, sizes, base, sealed.cpg_representation, workers)
     zero_mapped = {r["sample_id"] for r in records if r["backend_accepted_pairs"] == 0}
-    temp_dir = project_temporary_parent(paths.single_cpg)
+    temp_dir = project_temporary_parent(paths.qc_info)
     with tempfile.TemporaryDirectory(prefix="cpg-products.", dir=temp_dir) as folder:
         work = Path(folder)
-        single_tmp = work/paths.single_cpg.name
+        single_tmp = work/paths.single_cpg.name if cfg.generate_adata else None
         counts_tmp = work/paths.doublet_counts.name if droplet else None
-        stage(3, "单次解码，汇总并写出 SingleCpG")
+        stage(3, "Decode once, summarize, and write SingleCpG" if single_tmp else "Decode once and summarize CpG")
         stats, gini, chromosome, tss, empty = _calculate_cpg_products(
             reader, cfg, selected, zero_mapped, bed, single_tmp, counts_tmp)
-        stage(4, "按细胞身份合并 Pipeline QC")
+        stage(4, "Merge pipeline QC by cell identity")
         frame = _merge_pipeline_qc(pipeline_qc, stats[list(MAPPING_STAT_COLUMNS)])
         composition = stats[["Sample_ID",*COMPOSITION_COV_COLS]]
-        stage(5, "整理 QC、信号组成及诊断表")
+        stage(5, "Prepare QC, signal composition, and diagnostic tables")
         frame = compute_cpg_signal_composition(frame, work/paths.composition_cache.name, composition, empty)
         frame["Gini_Index"] = frame.Sample_ID.map(gini)
         frame = _require_exact_sample_ids(frame, ids, "Single-pass QC")
@@ -2108,22 +2162,24 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
             _atomic_write_csv(tss, work/paths.tss_info.name)
         reasons = diagnostics.filter_reasons(frame, **filter_parameters)
         _atomic_write_csv(reasons, work / filter_output.name)
-        matrices.update_obs(single_tmp, _single_cpg_obs(frame, pipeline_qc, reasons), filter_uns)
-        with contextlib.closing(matrices.CSRReader(single_tmp)) as single:
-            if list(single.obs_names) != ids:
-                raise ValueError("SingleCpG row order differs from the sealed CpG input")
-        stage(6, "提交 SingleCpG、整数计数与 QC 完成身份")
+        if single_tmp is not None:
+            matrices.update_obs(single_tmp, _single_cpg_obs(frame, pipeline_qc, reasons), filter_uns)
+            with contextlib.closing(matrices.CSRReader(single_tmp)) as single:
+                if list(single.obs_names) != ids:
+                    raise ValueError("SingleCpG row order differs from the sealed CpG input")
+        stage(6, "Commit downstream products and the QC completion record")
         assert_loaded_sources_current(_LOADED_SOURCE_CODES)
         assert_current()
         _invalidate_completion(paths.input_identity)
-        _invalidate_completion(paths.single_schema)
-        _fsync_file(single_tmp)
-        assert_current()
-        os.replace(single_tmp, paths.single_cpg)
-        _fsync_directory(paths.single_cpg.parent)
+        if single_tmp is not None:
+            _invalidate_completion(paths.single_schema)
+            _fsync_file(single_tmp)
+            assert_current()
+            os.replace(single_tmp, paths.single_cpg)
+            _fsync_directory(paths.single_cpg.parent)
+            identity["single_cpg_ctime_ns"] = paths.single_cpg.lstat().st_ctime_ns
         generation = uuid.uuid4().hex
         identity["cpg_generation"] = generation
-        identity["single_cpg_ctime_ns"] = paths.single_cpg.lstat().st_ctime_ns
         identity["empty_cpg_sample_ids"] = sorted(empty)
         if counts_tmp is not None:
             _fsync_file(counts_tmp)
@@ -2144,17 +2200,18 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
             os.replace(work/destination.name, destination)
             _fsync_directory(destination.parent)
         identity["diagnostic_artifacts"] = {path.name: _content_binding(path) for path in destinations}
-        _atomic_write_json({"input": {"cpg_generation": generation, "delivery_id": sealed.delivery_id,
-                                      "cpg_coordinate_base": base,
-                                      "cpg_interval_convention": matrices.SINGLE_CPG_INTERVAL_CONVENTION,
-                                      "bed_sha256": identity["context"]["bed"],
-                                      "qc_filter_parameters": filter_parameters,
-                                      "source_cpg_representation": sealed.cpg_representation},
-                            "h5ad": _published_file_binding(paths.single_cpg)},
-                           paths.single_schema, before_commit=assert_current)
+        if single_tmp is not None:
+            _atomic_write_json({"input": {"cpg_generation": generation, "delivery_id": sealed.delivery_id,
+                                          "cpg_coordinate_base": base,
+                                          "cpg_interval_convention": matrices.SINGLE_CPG_INTERVAL_CONVENTION,
+                                          "bed_sha256": identity["context"]["bed"],
+                                          "qc_filter_parameters": filter_parameters,
+                                          "source_cpg_representation": sealed.cpg_representation},
+                                "h5ad": _published_file_binding(paths.single_cpg)},
+                               paths.single_schema, before_commit=assert_current)
         _export_qc(paths, frame, pipeline_qc, ids, identity, sealed, before_commit=assert_current)
-    _log(f"阶段完成；耗时：{time.perf_counter()-stage_start:.2f}s")
-    _log(f"QC 已完成；总耗时：{time.perf_counter()-overall_t0:.2f}s")
+    _log(f"Stage complete. Elapsed: {time.perf_counter()-stage_start:.2f}s")
+    _log(f"QC complete. Total elapsed: {time.perf_counter()-overall_t0:.2f}s")
 
 
 def parse_args() -> argparse.Namespace:
@@ -2162,9 +2219,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def _log_config_summary(paths: RunPaths, cfg: RunConfig):
-    _log(f"DNA QC 开始；物种：{cfg.genome}；项目：{paths.project_dir}")
-    _log(f"输入：{paths.cpg_dir}；输出：{paths.qc_results_dir}")
-    _log(f"参考索引：{cfg.ref_fai}；TSS：{cfg.tss_bed if cfg.tss_bed is not None else '跳过'}")
+    _log(f"Starting DNA QC for {cfg.genome}. Project: {paths.project_dir}")
+    _log(f"Input: {paths.cpg_dir}. Output: {paths.qc_results_dir}")
+    _log(f"Reference index: {cfg.ref_fai}. TSS: {cfg.tss_bed if cfg.tss_bed is not None else 'skipped'}")
 
 
 def main() -> None:
@@ -2183,6 +2240,7 @@ def main() -> None:
         tss_sample_fraction=args.tss_sample_fraction,
         tss_sample_seed=args.tss_sample_seed,
         qc_filter_parameters={name: getattr(args, name) for name in QC_FILTER_DEFAULTS},
+        generate_adata=not args.skip_single_cpg,
     )
 
     _log_config_summary(paths, cfg)
@@ -2200,11 +2258,11 @@ def main() -> None:
 def load_cpg_density_frame(
     paths: NotebookPaths,
 ) -> pd.DataFrame:
-    """从原始来源组装 CpG_Density 输入帧，不依赖 20 列 QC 表之外的衍生列。
+    """Assemble the CpG_Density input frame from original sources with the standard 20-column QC table.
 
-    pair 计数来自 sealed final manifest（build_qc_records 唯一加载链），
-    Sample_CpG_Signals 来自 composition cache，CloneID 与 unique CpG sites
-    来自当前 QC 表；三个来源须属于 Notebook 捕获的同一次已完成 QC。
+    Read pair counts from the sealed final manifest via build_qc_records.
+    Read Sample_CpG_Signals from the composition cache and CloneID and unique CpG sites
+    from the current QC table. All three sources must match the complete QC run captured by the notebook.
     """
     sealed = load_sealed_qc_context(paths.project_dir, expected_pipeline_root=paths.pipeline_root)
     if sealed.delivery_id != paths.delivery_id:
@@ -2213,7 +2271,7 @@ def load_cpg_density_frame(
     if run_paths.qc_results_dir != paths.qc_results_dir:
         raise ValueError("Notebook QC directory differs from the current delivery")
     assert_qc_current = _require_completed_qc(
-        run_paths, sealed, verify_diagnostics=(run_paths.composition_cache.name,),
+        run_paths, sealed, verify_diagnostics=(run_paths.composition_cache.name,), require_single=False,
     ).assert_current
     qc = _read_qc_table(run_paths.qc_info)
     required = ("Sample_ID", "CloneID", "Sample_Unique_CpG_Sites")
@@ -2271,7 +2329,7 @@ def load_cpg_density_frame(
 
 @dataclass(frozen=True)
 class NotebookPaths:
-    """Notebook 引导所需的项目、Pipeline 与 06_downstream 输出路径。"""
+    """Project, pipeline, and 06_downstream paths required to initialize the notebook."""
 
     project_dir: Path
     pipeline_root: Path
@@ -2311,7 +2369,7 @@ def _notebook_project_root(dna_project_root: str | Path | None) -> Path:
             raise ValueError(f"Delivery manifest must be a regular file: {candidate}")
         return base
     if option:
-        raise FileNotFoundError(f"DNA_PROJECT_ROOT 没有 sealed delivery: {start}")
+        raise FileNotFoundError(f"No sealed delivery found under DNA_PROJECT_ROOT: {start}")
     raise FileNotFoundError(
         "Cannot find a completed Alopex delivery "
         "(03_results/run_manifest.json); set DNA_PROJECT_ROOT."
@@ -2339,12 +2397,12 @@ def resolve_notebook_paths(
     dna_project_root: str | Path | None = None,
     dna_pipeline_root: str | Path | None = None,
 ) -> NotebookPaths:
-    """按 Notebook 契约解析项目与 Pipeline 根并导出 06_downstream 路径。
+    """Resolve the project and pipeline roots under the notebook contract and return the 06_downstream paths.
 
-    显式填写（参数或同名环境变量）不回退；留空时项目按 Jupyter 当前目录
-    向上查找 completed delivery，Pipeline 取 sealed run manifest 记录的
-    source_root。alopex.downstream.qc 位于 Pipeline 树内，Notebook 第一格
-    的定位 bootstrap 之外的完整校验以本函数为唯一实现。
+    Use explicit arguments or their environment variables when supplied. Otherwise find the completed delivery
+    by searching upward from the Jupyter working directory, and read the pipeline source_root from its sealed run manifest.
+    Use this helper for the QC Processor and the Processor's export API. The downstream notebook templates load
+    their published inputs directly.
     """
     assert_loaded_sources_current(_LOADED_SOURCE_CODES)
     project_dir = _notebook_project_root(dna_project_root)
@@ -2375,13 +2433,14 @@ def run_qc_processor(
     recompute_gini: bool = False,
     recompute_tss: bool = False,
     qc_filter_parameters: Mapping[str, float | None] | None = None,
+    generate_adata: bool = True,
 ) -> None:
-    """以独立子进程运行 alopex.downstream.qc 计算 main 并在失败时终止 Notebook。
+    """Run alopex.downstream.qc in a subprocess and stop notebook execution on failure.
 
-    worker 与 native 线程共同受进程 affinity 和 Slurm allocation 的 CPU 预算约束；
-    重算开关透传 CLI，强制重新解码 sealed CpG；默认复用同代完整结果。
-    TSS 默认每个 CloneID 抽检 10%（不足 10 个全检，最多 100 个）。
-    比例设为 1.0 时全量检查，修改参数触发整代重算。
+    Workers and native threads share the CPU budget allowed by affinity and the Slurm allocation.
+    Forward the recompute option to the CLI to decode the sealed CpG tables again. Reuse complete matching results by default.
+    TSS analysis samples 10% per CloneID by default, including all groups below 10 cells and capping each group at 100.
+    Set the fraction to 1.0 to analyze every cell. Set generate_adata=False for QC without SingleCpG.
     """
     assert_loaded_sources_current(_LOADED_SOURCE_CODES)
     _validate_tss_sampling(tss_sample_fraction, tss_sample_seed)
@@ -2418,19 +2477,20 @@ def run_qc_processor(
         ("--recompute-cpg-stats", recompute_cpg_stats),
         ("--recompute-gini", recompute_gini),
         ("--recompute-tss", recompute_tss),
+        ("--skip-single-cpg", not generate_adata),
     ):
         if enabled:
             command.append(flag)
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(paths.pipeline_root / "core")
-    # 使用本 Pipeline 已构建的解码工具，避免继承 Jupyter 服务的其他 Conda 环境。
+    # Use the decoder built for this pipeline instead of inheriting one from the Jupyter service environment.
     environment["PATH"] = str(paths.pipeline_root / "conda/current/control/bin") + os.pathsep + environment.get("PATH", "")
     for variable in _THREAD_LIMIT_ENV_VARS:
         environment[variable] = worker_count
     from ..presentation import run_displayed
     log_dir = _project_directory(paths.project_dir, Path("04_logs/downstream"), create=False)
     exit_code = run_displayed(
-        command, mode="qc", title=f"DNA 甲基化 QC · {paths.project_dir.name}",
+        command, mode="qc", title=f"DNA methylation QC · {paths.project_dir.name}",
         log_dir=log_dir, project=paths.project_dir, budget=int(worker_count),
         env=environment, notebook=True,
     )
@@ -2441,7 +2501,7 @@ def run_qc_processor(
 def load_notebook_qc_frame(
     paths: NotebookPaths,
 ) -> tuple[pd.DataFrame, dict[str, str] | None]:
-    """加载 Processor 同代 QC 与筛选结果并初始化绘图主题与 CloneID 配色。"""
+    """Load the Processor's matching QC and filter results, then initialize the plotting theme and CloneID colors."""
     sealed = load_sealed_qc_context(paths.project_dir, expected_pipeline_root=paths.pipeline_root)
     if sealed.delivery_id != paths.delivery_id:
         raise ValueError("Delivery changed; rerun the Notebook from its first cell")
@@ -2449,7 +2509,7 @@ def load_notebook_qc_frame(
     if run_paths.qc_results_dir != paths.qc_results_dir:
         raise ValueError("Notebook QC directory differs from the current delivery")
     assert_qc_current = _require_completed_qc(
-        run_paths, sealed, verify_diagnostics=(diagnostics.FILTER_INFO,),
+        run_paths, sealed, verify_diagnostics=(diagnostics.FILTER_INFO,), require_single=False,
     ).assert_current
     _project_directory(paths.project_dir, Path("06_downstream/plots"), create=True)
     from .plotting import setup_nature_style, normalize_clone_id_value, generate_clone_color_map
@@ -2459,7 +2519,7 @@ def load_notebook_qc_frame(
     reasons = pd.read_csv(run_paths.qc_results_dir / diagnostics.FILTER_INFO,
                           converters=dict.fromkeys(QC_INFO_COLUMNS[:3], str))
     df_qc = df_qc.merge(reasons, on=list(QC_INFO_COLUMNS[:3]), how="left", validate="one_to_one")
-    print(f"✅ 已加载 QC 数据: {len(df_qc)} 个样本")
+    print(f"Loaded QC data for {len(df_qc)} samples.")
     clone_color_map: dict[str, str] | None = None
     if not df_qc.empty and "CloneID" in df_qc.columns:
         df_qc["CloneID"] = df_qc["CloneID"].map(normalize_clone_id_value)
@@ -2470,14 +2530,15 @@ def load_notebook_qc_frame(
 
 
 def load_notebook_tss_frame(paths: NotebookPaths) -> pd.DataFrame:
-    """读取当前已完成 QC 的 TSS 缓存，独立重跑绘图单元也须核对交付。"""
+    """Read the TSS cache for the current completed QC and validate the delivery even when rerunning only plotting cells."""
     sealed = load_sealed_qc_context(paths.project_dir, expected_pipeline_root=paths.pipeline_root)
     if sealed.delivery_id != paths.delivery_id:
         raise ValueError("Delivery changed; rerun the Notebook from its first cell")
     run_paths = build_paths(paths.project_dir)
     if run_paths.qc_results_dir != paths.qc_results_dir:
         raise ValueError("Notebook QC directory differs from the current delivery")
-    completed = _require_completed_qc(run_paths, sealed, verify_diagnostics=(run_paths.tss_info.name,))
+    completed = _require_completed_qc(run_paths, sealed, verify_diagnostics=(run_paths.tss_info.name,),
+                                      require_single=False)
     if completed.identity["tss_sampling"] is None:
         raise ValueError("TSS was skipped in the completed QC run; set SKIP_TSS=False and rerun the QC Processor")
     frame = _validated_tss_cache(
@@ -2488,26 +2549,6 @@ def load_notebook_tss_frame(paths: NotebookPaths) -> pd.DataFrame:
         raise ValueError("TSS cache is incomplete or invalid; rerun the QC Processor")
     completed.assert_current()
     return frame
-
-
-def _load_qc_diagnostic(paths, name):
-    """读取完成凭证绑定的诊断CSV；不接纳同名旧表或读取期间的替换。"""
-    sealed = load_sealed_qc_context(paths.project_dir, expected_pipeline_root=paths.pipeline_root)
-    if sealed.delivery_id != paths.delivery_id:
-        raise ValueError('Delivery changed; rerun the Notebook from its first cell')
-    run_paths = build_paths(paths.project_dir)
-    if run_paths.qc_results_dir != paths.qc_results_dir:
-        raise ValueError("Notebook QC directory differs from the current delivery")
-    completed = _require_completed_qc(run_paths, sealed, verify_diagnostics=(name,))
-    path = run_paths.qc_results_dir / name
-    frame = pd.read_csv(path, converters={'Sample_ID': str, 'CloneID': str, 'chrom': str}, float_precision='round_trip')
-    completed.assert_current()
-    return frame
-
-
-def load_chromosome_qc_frame(paths):
-    """加载全部细胞的同代逐染色体计数/甲基化率。"""
-    return _load_qc_diagnostic(paths, diagnostics.CHROMOSOME_INFO)
 
 
 if __name__ == "__main__":

@@ -63,15 +63,15 @@ fn illumina_mate(field: &[u8]) -> Option<u8> {
     if control.is_empty() || !control.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    // 末字段可以是样本号、单/双 index，或留空；只取读段端，不将 index 当成配对键。
+    // The final field may be a sample number, a single or dual index, or blank. Use the mate marker for pairing.
     let sample_number = index.iter().all(u8::is_ascii_digit);
     let is_index = |s: &[u8]| !s.is_empty() && s.iter().all(|b| b"ACGTN".contains(b));
     (sample_number || index.splitn(2, |&b| b == b'+').all(is_index)).then_some(*side)
 }
 
 fn parse_read_id(id: &[u8]) -> Result<ReadId<'_>> {
-    // needletail 的 id() 已移除 FASTQ marker；名称中的 @ 不能再删，
-    // 否则不同分子会同名。首字符为空白时没有 ID，不能把备注提升成名称。
+    // needletail's id() removes the FASTQ marker. Preserve any at-sign inside the read ID
+    // so different molecules stay distinct. An initial blank means the read has no ID.
     let mut fields = id.split(is_read_id_whitespace);
     let mut name = fields.next().unwrap_or_default();
     let mut mate = None;
@@ -80,7 +80,7 @@ fn parse_read_id(id: &[u8]) -> Result<ReadId<'_>> {
         mate = name.last().copied();
         name = &name[..name.len() - 2];
     } else if let Some(offset) = name.len().checked_sub(3 + 17) {
-        // SeekGene 的 mate 标记在 CB17 注释之前；注释仍是配对身份的一部分。
+        // SeekGene places the mate marker before the CB17 annotation, which remains part of the pair identity.
         let (stem, suffix) = name.split_at(offset);
         if let [b'/', side @ (b'1' | b'2'), b':', cb @ ..] = suffix {
             if cb.iter().all(|base| b"ACGTN".contains(base)) {

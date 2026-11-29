@@ -1,4 +1,4 @@
-"""Backend科学处理、原生报告与整数计数；不调用Doctor或交付。"""
+"""Backend scientific processing, native reports, and integer counts."""
 from __future__ import annotations
 
 import csv
@@ -40,7 +40,7 @@ from .io import (
 )
 
 
-# 科学处理：共用统计
+# Shared scientific statistics
 
 def _native_count(token: str, *, grouped: bool = False) -> int:
     """Parse an unsigned ASCII count, optionally accepting grouped thousands."""
@@ -77,7 +77,7 @@ def _count_bam_pairs(bam: Path, samtools: str) -> int:
 
 
 def _parse_cutadapt_metrics(path: Path, mates: tuple[str, str], payload: Mapping[str, Any]) -> dict[str, int | float]:
-    """核对原生报告与本次拆分的双端路径。交付时 FASTQ 可能已回收。"""
+    """Match native reports to the paired paths used for this demux. Delivery may occur after FASTQ cleanup."""
     inputs = payload.get("input")
     if (not isinstance(inputs, dict) or inputs.get("paired") is not True
             or (inputs.get("path1"), inputs.get("path2")) != mates):
@@ -104,7 +104,7 @@ def _parse_cutadapt_metrics(path: Path, mates: tuple[str, str], payload: Mapping
     if (type(too_short) is not int or too_short < 0 or too_short + values["output"] != values["input"]
             or any(value is not None for key, value in filtered.items() if key != "too_short")):
         raise ValueError(f"Cutadapt filtered and retained pairs disagree with input: {path}")
-    # 各协议每端只传一个接头，且每条 read 至多修剪一次。
+    # Pass one adapter per end and trim each read at most once for every protocol.
     for mate in (1, 2):
         adapters = payload.get(f"adapters_read{mate}")
         if (not isinstance(adapters, list) or len(adapters) != 1 or not isinstance(adapters[0], dict)
@@ -173,7 +173,7 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
         raise ValueError(f"High-CpH summary fraction is invalid: {path}")
     expected_fraction = flagged / candidate if candidate else 0.0
-    # 两个后端均以整数计数直接相除并写入 JSON，读回的浮点值可精确复算。
+    # Both backends write ratios of integer counts to JSON. Recompute the same floating-point values from those counts on load.
     if fraction != expected_fraction:
         raise ValueError(f"High-CpH summary fraction is inconsistent: {path}")
     threshold = payload["threshold"]
@@ -188,7 +188,7 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     excluded_rows = _integer(payload["excluded_rows"], "excluded_rows", path)
     missing = _integer(payload["missing_metric_rows"], "missing_metric_rows", path)
     total = _integer(payload["observed_rows"], "observed_rows", path)
-    # 每个类别的 QNAME 来自该类原始行去重。未标记的模板至少各有一行未超阈值。
+    # Deduplicate QNAMEs within each class. Each unflagged template has at least one row at or below the threshold.
     for pairs, rows in ((candidate, metric_rows), (flagged, high_rows), (excluded, excluded_rows)):
         if pairs > rows or bool(pairs) != bool(rows):
             raise ValueError(f"BISCUIT High-CpH row accounting is inconsistent: {path}")
@@ -203,13 +203,13 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     return payload
 
 
-# 科学处理：BISCUIT
+# BISCUIT scientific processing
 
 BSCONV_P_COLUMNS = 9
 
 
 def read_pileup_variant_count(path: str | Path, sample: str) -> int:
-    """读取当前细胞的 pileup 计数；非法计数或身份不得触发空结果分支。"""
+    """Read current cell pileup counts. Reject invalid counts or identities before handling empty results."""
     value = json.loads(Path(path).read_text(encoding="utf-8"))
     if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
             or value["schema_version"] != 1 or value.get("sample") != sample):
@@ -229,7 +229,7 @@ _BISCUIT_FIVE_BASES = re.compile(rb"[ACGTRYSWKMBDHVN]{2}C[ACGTRYSWKMBDHVN]{2}")
 
 
 def _biscuit_is_cpg(ref: bytes, info: bytes, path: Path, line_no: int) -> bool:
-    """按原生 fivenuc_context 核对 CX。负链的 N5 已反向互补，边界 N 对应 CN。"""
+    """Verify CX against native fivenuc_context. Reverse-strand N5 is already reverse complemented, and a boundary N corresponds to CN."""
     tags = _BISCUIT_CONTEXT_TAGS.findall(info)
     if ref not in (b"C", b"G"):
         if tags:
@@ -255,11 +255,11 @@ def _biscuit_is_cpg(ref: bytes, info: bytes, path: Path, line_no: int) -> bool:
 def _biscuit_pileup_records(
     vcf: str | Path, stats: str | Path, sample: str,
 ) -> Iterator[tuple[bytes, list[bytes] | None]]:
-    """流式核对样本、化学体系、上下文与记录数，附上已拆分的 CpG 行供整数提取。"""
+    """Validate sample, chemistry, context, and counts in a stream and attach split CpG rows for integer extraction."""
     expected = read_pileup_variant_count(stats, sample)
     path = Path(vcf)
     opener = gzip.open if path.suffix == ".gz" else open
-    # pileup 由输入 BAM 文件名派生样本列，生产 BAM 固定为 <Sample_ID>.dna.bam。
+    # Pileup derives the sample column from the input BAM basename. Production uses <Sample_ID>.dna.bam.
     header = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + f"{sample}.dna".encode()
     with opener(path, "rb") as handle:
         chemistry_seen = False
@@ -293,18 +293,18 @@ def _biscuit_pileup_records(
 
 
 def biscuit_pileup_lines(vcf: str | Path, stats: str | Path, sample: str) -> Iterator[bytes]:
-    """将已校验的原始记录逐行交给 SNP 和 QC 的原生消费者。"""
+    """Yield validated original records line by line to the native SNP and QC consumers."""
     for line, _ in _biscuit_pileup_records(vcf, stats, sample):
         yield line
 
 
 def emit_biscuit_cpg(vcf: str | Path, stream: TextIO, *, stats: str | Path, sample: str) -> None:
-    """从单样本原生 VCF 的 SP/CV 输出 CpG 原始整数，不从三位小数 BT 反推。
+    """Extract integer CpG counts from SP and CV in the native single-sample VCF. BT carries a rounded fraction.
 
-    BISCUIT 同一过滤循环中，参考 C 的 BSW 转换计入 SP.Y，参考 G 的
-    BSC 转换计入 SP.R；CV 为可调用链的 retention+conversion。相反链的
-    非信息观测也计入 SP.C/G，因此参考碱基支持仅是 retention 的上界。
-    保留原生可调用/SNP/质量/重叠过滤、逐链位置及文件顺序，不合并 CpG dyad。
+    In one BISCUIT filtering pass, reference-C BSW conversions enter SP.Y and reference-G BSC conversions enter SP.R.
+    CV is retention plus conversion for the callable strand. Uninformative observations on the opposite strand
+    also enter SP.C/G, making support for the reference base an upper bound for retention.
+    Preserve native callability, SNP, quality, and overlap filters, as well as per-strand positions and record order. Keep both dyad rows.
     """
     for line_no, (_, fields) in enumerate(_biscuit_pileup_records(vcf, stats, sample), 1):
         if fields is None:
@@ -316,7 +316,7 @@ def emit_biscuit_cpg(vcf: str | Path, stream: TextIO, *, stats: str | Path, samp
         if len(names) != len(set(names)) or len(names) != len(values):
             raise ValueError(f"{label}: malformed or duplicate FORMAT fields")
         calls = dict(zip(names, values))
-        # 原生 SNP 干扰可使此行没有 CV；CV=0 同样表示本样本不可调用。
+        # SNP interference can make CV absent. CV 0 also means the sample is uncallable at this site.
         if b"CV" not in calls:
             continue
         if not calls[b"CV"].isdigit():
@@ -342,7 +342,7 @@ _SAM_QNAME = re.compile(r"[!-?A-~]{1,254}")
 
 
 def _require_sam_qname(name: str | None, source: str | Path, line: int | None = None) -> str:
-    """依赖模板身份的步骤须按完整 SAM QNAME 匹配；单独的 * 表示名称缺失。"""
+    """Match template identity by the full SAM QNAME. A single asterisk denotes a missing name."""
     if not name or name == "*" or _SAM_QNAME.fullmatch(name) is None:
         location = f"{source}:{line}" if line is not None else str(source)
         raise ValueError(f"Invalid or unavailable SAM QNAME in {location}: {name!r}")
@@ -350,7 +350,7 @@ def _require_sam_qname(name: str | None, source: str | Path, line: int | None = 
 
 
 def indexed_excluded_contigs(bam_path: Path, samtools: str, excluded: set[str]) -> list[tuple[str, int]]:
-    """从原生索引读取精确 contig 名及全长，供 BED 查询使用。"""
+    """Read exact contig names and full lengths from the native index for BED queries."""
     proc = subprocess.run(
         [samtools, "idxstats", str(bam_path)],
         text=True,
@@ -370,15 +370,15 @@ def indexed_excluded_contigs(bam_path: Path, samtools: str, excluded: set[str]) 
 
 
 def excluded_reads_from_bam(bam_path: Path, samtools: str, excluded: set[str]) -> set[str]:
-    """经 samtools idxstats/view 流式收集排除 contig 上的 QNAME，不物化完整 SAM。"""
+    """Collect QNAMEs on excluded contigs through streamed samtools idxstats and view output."""
     contigs = indexed_excluded_contigs(bam_path, samtools, excluded)
     if not contigs:
         return set()
 
-    # CLI region 会把 -h 当选项、chr1:10-20 当区间，连花括号也不能转义所有合法名称。
-    # BED 的第一列按名称精确关联；通常覆盖完整 contig 并保留索引查询。
-    # 合法的 # 前缀在 BED 中却是注释，此时只能流式按 SAM 的精确 RNAME 选择。
-    # stdout 流式读取，stderr 落临时文件，避免双 PIPE 互相等待。
+    # CLI regions interpret strings such as -h as an option and chr1:10-20 as an interval. Braces cannot escape every legal contig name.
+    # The first BED column matches exact names while permitting indexed whole-contig queries.
+    # A valid contig may start with #, which BED interprets as a comment. Use a streaming exact SAM RNAME match in that case.
+    # Stream stdout and redirect stderr to a temporary file to prevent a two-pipe deadlock.
     with ExitStack() as temporary, tempfile.TemporaryFile(mode="w+t", errors="replace", dir=project_temporary_parent(bam_path)) as diagnostics:
         command = [samtools, "view"]
         if not any(name.startswith('#') for name, _ in contigs):
@@ -493,10 +493,19 @@ def _sort_unique_count(source: Path, destination: Path) -> int:
         temporary_path.unlink(missing_ok=True)
 
 
+def _reciprocal_bismark_mates(left, right) -> bool:
+    return all(
+        read.next_reference_id == mate.reference_id
+        and read.next_reference_start == mate.reference_start
+        and read.mate_is_reverse == mate.is_reverse
+        for read, mate in ((left, right), (right, left))
+    )
+
+
 def split_pairs(
     source: Path, bio: Path, excluded: Path, excluded_contigs: set[str]
 ) -> tuple[int, int]:
-    """按原始顺序拆分 paired BAM，校验相邻 R1/R2 并在写出时累计两路 pair 数。"""
+    """Split paired BAM in record order, validate adjacent R1/R2 mates, and count pairs in both destinations."""
     import pysam
 
     counts = [0, 0]
@@ -520,10 +529,13 @@ def split_pairs(
                 and left.is_read2 == right.is_read1
             ):
                 raise ValueError(f"Bismark records are not an R1/R2 pair: {left.query_name!r}")
-            route = int(bool(excluded_ids.intersection((
-                left.reference_id, left.next_reference_id,
-                right.reference_id, right.next_reference_id,
-            ))))
+            if any(read.is_unmapped or read.mate_is_unmapped or read.is_secondary
+                   or read.is_supplementary or read.reference_id < 0 or read.reference_start < 0
+                   for read in (left, right)):
+                raise ValueError(f"Expected two primary mapped Bismark records: {left.query_name!r}")
+            if not _reciprocal_bismark_mates(left, right):
+                raise ValueError(f"Bismark mate fields disagree with the actual pair: {left.query_name!r}")
+            route = int(left.reference_id in excluded_ids or right.reference_id in excluded_ids)
             destination = excluded_out if route else bio_out
             destination.write(left)
             destination.write(right)
@@ -532,8 +544,8 @@ def split_pairs(
 
 
 def run_bsconv_extraction(args) -> None:
-    """主流程：流式解析 bsconv TSV、排除指定 contig、按阈值划分高 retention QNAME，
-    外部 sort -u 按 read-pair 去重后写出 high-read-names、summary 与 MultiQC JSON。"""
+    """Stream bsconv TSV, exclude the configured contigs, and classify high-retention QNAMEs by threshold.
+    Deduplicate by pair using external sort -u and write the high-read names, summary, and MultiQC JSON."""
     _validate_high_cph_route("biscuit", args.protocol, args.high_cph_role)
     if isinstance(args.threshold, bool) or not isinstance(args.threshold, (int, float)) or not 0 <= args.threshold <= 1:
         raise ValueError("--threshold must be between 0 and 1")
@@ -578,7 +590,7 @@ def run_bsconv_extraction(args) -> None:
             raw_excluded_path = Path(raw_excluded_handle.name)
             with (nullcontext(sys.stdin) if str(args.bsconv_tsv) == "-"
                   else args.bsconv_tsv.open(encoding="utf-8")) as handle:
-                # 原生 bsconv 不转义 QNAME；合法双引号属于读段身份，不能按 CSV 解码。
+                # Native bsconv leaves QNAMEs unescaped. A literal double quote belongs to the read identity.
                 reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
                 for row in reader:
                     if len(row) != BSCONV_P_COLUMNS or not all(
@@ -691,7 +703,7 @@ def write_dupsifter_mqc(
     metadata: Mapping[str, str],
     cutadapt_report: Path,
 ) -> None:
-    """从 DAG 提交的 manifest 行写 Dupsifter custom content。"""
+    """Write Dupsifter custom content from a committed DAG manifest row."""
     row = {str(key): str(value or "") for key, value in metadata.items()}
     if row.get("demux_sample") != demux_sample:
         raise ValueError(
@@ -819,7 +831,7 @@ def _dupsifter_pair_counts(row: Mapping[str, object], path: Path, trimmed_pairs:
     no_primary = row["No_Primary"]
     accepted = both + one
     rejected = unmapped + no_primary
-    # 两端均已比对或均未比对的模板各占两条 primary。单端比对可另含一条未比对 mate。
+    # Two mapped or two unmapped mates contribute two primary records. A one-end alignment can also retain its unmapped mate.
     min_primary = 2 * (both + unmapped) + one
     if not min_primary <= row["Primary_Reads"] <= min_primary + one or no_primary > row["Secondary_Supplementary"]:
         raise ValueError(f"Dupsifter pair categories disagree with alignment records: {path}")
@@ -842,7 +854,7 @@ def _dupsifter_pair_counts(row: Mapping[str, object], path: Path, trimmed_pairs:
 
 
 def _biscuit_mapq_counts(path: Path, text: str) -> dict[str, int]:
-    """受管版 biscuit qc 为 unmapped 和 MAPQ 0–60 各写一行，包括零计数。"""
+    """Managed biscuit qc writes one row for unmapped reads and every MAPQ bin from 0 to 60, including zero counts."""
     lines = text.splitlines()
     if lines[:2] != ["BISCUITqc Mapping Quality Table", "MapQ\tCount"]:
         raise ValueError(f"Malformed BISCUIT MAPQ table header: {path}")
@@ -884,7 +896,7 @@ def _read_biscuit_native_mapping(path: Path) -> dict[str, object]:
     }
 
 
-# 科学处理：Bismark 与 Droplet UMI
+# Bismark and Droplet UMI scientific processing
 
 def _bismark_trimmed_mates(cutadapt: Mapping[str, Any], path: Path) -> tuple[str, str]:
     """Cutadapt records both output paths verbatim even after job scratch is reclaimed."""
@@ -908,7 +920,7 @@ def _bismark_trimmed_mates(cutadapt: Mapping[str, Any], path: Path) -> tuple[str
 
 def _bismark_cytosine_counts(text: str, path: Path, *, unmethylated_field: str,
                             pairs: int) -> dict[str, tuple[int, int]]:
-    """核对报告显示值，保留每种 context 的修饰和未修饰观测数。"""
+    """Validate the displayed report values and retain modified and unmodified observations per context."""
     total_calls = _bismark_report_count(text, "Total number of C's analysed", path)
     lines = set(text.split("\n"))
     counts = {}
@@ -999,7 +1011,7 @@ class BismarkExtractionReport:
 
     @property
     def non_cpg_pct(self) -> float:
-        """合并 CHG、CHH 原始观察，以两种 context 的总覆盖为分母。"""
+        """Combine original CHG and CHH observations and use their total coverage as the denominator."""
         chg_m, chg_u = self.counts["CHG"]
         chh_m, chh_u = self.counts["CHH"]
         total = chg_m + chh_m + chg_u + chh_u
@@ -1108,8 +1120,8 @@ DROPLET_MIN_MAPQ = 10
 
 DROPLET_MIN_BASEQ = 20
 
-# Bismark PE 原生写入 FASTQ R1、R2。键为顺序 FLAG，值为共同 XG 和两端 XR。
-# CTOT/CTOB 的 0x40/0x80 与物理端相反。
+# Native Bismark PE writes physical FASTQ R1 and R2. Map FLAG ordering to shared XG and per-end XR tags.
+# For CTOT and CTOB, flags 0x40 and 0x80 are reversed relative to the physical ends.
 _BISMARK_PE_CONVERSIONS = {
     (99, 147): ("CT", ("CT", "GA")),  # OT
     (83, 163): ("GA", ("CT", "GA")),  # OB
@@ -1119,7 +1131,7 @@ _BISMARK_PE_CONVERSIONS = {
 
 
 def droplet_umi_consensus(groups: Mapping[str, Sequence[int]]) -> tuple[int, int, int, int]:
-    """逐位点按原始丰度合并 Hamming-1 UMI；多数碱基优先，平票比较平均质量，仍平票则不调用。"""
+    """Merge Hamming-1 UMIs by original abundance at each site. Prefer the majority base, break ties by mean quality, and leave remaining ties uncalled."""
     counts = {umi: int(v[0]) + int(v[1]) for umi, v in groups.items()}
     remaining = {umi: list(v) for umi, v in groups.items()}
     merged = ambiguous = methyl = unmethyl = 0
@@ -1151,7 +1163,7 @@ def droplet_umi_consensus(groups: Mapping[str, Sequence[int]]) -> tuple[int, int
 
 
 def _droplet_consensus_table(sample: str, protocol: str, cpg: Mapping[str, int]) -> dict[str, Any]:
-    """按当前协议和同一份 CpG 整数生成 MultiQC 表。"""
+    """Generate MultiQC data from the current protocol and the same integer CpG counts."""
     policy = DD_CONSENSUS[protocol]
     return {
         "id": f"alopex_droplet_{policy.tag}_consensus",
@@ -1170,7 +1182,7 @@ def _droplet_consensus_table(sample: str, protocol: str, cpg: Mapping[str, int])
 def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Path,
                      qc: str | Path, mbias: str | Path, *, sample: str,
                      scratch: str | Path, samtools: str, threads: int = 1, protocol: str = "DD-MET5") -> None:
-    """保留过滤 BAM 的全部 pairs，按参考胞嘧啶/UMI 生成分子共识 coverage、QC 及 read-level M-bias。"""
+    """Retain all pairs in the filtered BAM and derive molecule consensus coverage per reference cytosine and UMI, QC, and read-level M-bias."""
     import pysam
 
     if SAMPLE_ID_RE.fullmatch(sample) is None:
@@ -1199,10 +1211,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                 if conversions is None:
                     raise ValueError("Unexpected Bismark paired flags")
                 conversion, read_conversions = conversions
-                if (first.reference_id != second.reference_id
-                        or any(record.next_reference_id != mate.reference_id
-                               or record.next_reference_start != mate.reference_start
-                               for record, mate in ((first, second), (second, first)))):
+                if first.reference_id != second.reference_id or not _reciprocal_bismark_mates(first, second):
                     raise ValueError("Droplet mate coordinates disagree with the actual pair")
                 read_id, _, umi = name.rpartition(":")
                 if not read_id or not re.fullmatch(r"[ACGTN]{12}", umi):
@@ -1337,7 +1346,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
 
 
 def read_droplet_umi_qc(path: str | Path, sample: str, protocol: str = "DD-MET5") -> dict[str, Any]:
-    """校验逐胞嘧啶 UMI 共识计数、单位与实际参数，禁止作为 read-pair 去重率解释。"""
+    """Validate per-cytosine UMI consensus counts, units, and actual options. Keep these units distinct from read-pair deduplication rates."""
     policy = DD_CONSENSUS[protocol]
     data = _read_json(Path(path), "Droplet tag consensus QC")
     for key, value in {"schema_version": 1, "sample": sample, "dedup_policy": policy.dedup_policy,
@@ -1365,12 +1374,12 @@ def read_droplet_umi_qc(path: str | Path, sample: str, protocol: str = "DD-MET5"
         if ((not data["processed_pairs"] and observations) or bool(called) != bool(values["strand_sites"])
                 or bool(observations) != bool(groups) or bool(groups) != bool(called + ambiguous)):
             raise ValueError(f"Droplet {context} observations disagree with input pairs, groups or called sites: {path}")
-        # 未决代表至少有两条原始观测。合并也要求代表的原始丰度严格大于邻居。
+        # An unresolved representative has at least two original observations. A merge also requires its representative to be strictly more abundant than its neighbor.
         if (values["strand_sites"] > called or groups + ambiguous > observations
                 or (merged and observations == groups) or groups != called + merged + ambiguous):
             raise ValueError(f"Droplet {context} consensus accounting does not close: {path}")
     table = _droplet_consensus_table(sample, protocol, contexts["CpG"])
-    # Python 的 True 和 1.0 均等于 1，但都不是观测计数。
+    # Python True and 1.0 compare equal to 1, but observed counts require integer values.
     if (any(data.get(key) != expected for key, expected in table.items())
             or any(type(count) is not int for count in data["data"][sample].values())):
         raise ValueError(f"Droplet MultiQC table disagrees with {sample} {protocol} CpG counts or units: {path}")
@@ -1387,8 +1396,8 @@ def build_metrics(
     filter_summary: Mapping[str, Any],
     protocol: str = "cabernet",
 ) -> dict[str, Any]:
-    """reconcile 各 pair-level 来源：alignment/dedup 报告与恒定执行的 non-conversion
-    已统一校验的过滤摘要（含 processed BAM 的 retained 实测计数）必须守恒，矛盾即抛错。"""
+    """Reconcile all pair-level sources, including alignment and dedup reports and the required nonconversion filter summary.
+    Validated fields must conserve counts, including retained pairs measured in the processed BAM."""
     version_lines = [line.strip() for line in version.splitlines() if line.strip()]
     if not sample or not version_lines:
         raise ValueError("sample and Bismark version are required")
@@ -1463,10 +1472,10 @@ def write_filter_summary(
     summary: Path,
     multiqc: Path,
 ) -> None:
-    """按规则内实测计数写出 schema v3 filter summary 与 MultiQC table JSON。
+    """Write the schema v3 filter summary and MultiQC table JSON from counts measured by the rule.
 
-    retained 必须等于 candidate - removed + excluded（processed BAM 的实测
-    pair 数）；任何计数矛盾都在写出前失败。
+    The retained count measured in the processed BAM must equal candidate minus removed plus excluded.
+    Reject inconsistent counts before writing.
     """
     if isinstance(minimum_count, bool) or not isinstance(minimum_count, int) or minimum_count < 1:
         raise SystemExit("filter summary minimum_count must be an integer >= 1")
@@ -1522,7 +1531,7 @@ def write_filter_summary(
 
 
 def run_bismark_pair_split(args) -> int:
-    """把 BAM 路由到 bio/excluded，标准输出仅返回两路 pair 计数供当前规则使用。"""
+    """Route BAM pairs to bio and excluded targets and return their two counts on stdout for the calling rule."""
     excluded_contigs = _parse_excluded_contigs_json(args.excluded_contigs_json)
     args.bio.parent.mkdir(parents=True, exist_ok=True)
     args.excluded.parent.mkdir(parents=True, exist_ok=True)
@@ -1539,7 +1548,7 @@ def _bismark_version_text(bismark: str | None) -> str:
     return (version.stdout + version.stderr).strip()
 
 
-# 科学处理：TAPS
+# TAPS scientific processing
 
 TAPS_BWA_INSERT_UPPER_FLOOR = 1000
 
@@ -1551,7 +1560,7 @@ TAPS_BWA_BATCH_BASES = 150000000
 
 
 def taps_bwa_insert_model(r1: str, r2: str, bwa: str, prefix: str, scratch: str, threads: int) -> str:
-    """用 BWA 原生 FR 推断均值与标准差，将上限至少放宽至 1000 bp；证据不足时沿用自动推断。"""
+    """Estimate mean and standard deviation from native BWA FR evidence and allow an upper bound of at least 1,000 bp. Fall back to automatic inference when evidence is sparse."""
     import pysam
 
     sampled = 0
@@ -1606,7 +1615,7 @@ TAPS_EXCLUDE_FLAGS = 3852
 
 @contextmanager
 def _taps_collate(bam, samtools, scratch, *, primary_only=False):
-    """隔离 samtools 的溢写文件；解析失败时先回收子进程，再清理本次目录。"""
+    """Isolate temporary samtools outputs. On parsing failure, reap the child before cleaning this run's directory."""
     with tempfile.TemporaryDirectory(prefix=".taps_collate.", dir=scratch) as directory:
         command = [samtools, "collate"]
         if primary_only:
@@ -1652,7 +1661,7 @@ def _taps_primary_pair(records, name, bam, groups):
 
 
 def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, output: str) -> None:
-    """按 QNAME 核算完整 BAM 与 Rastair 可用 pair；仅任一 mate 达到调用条件的 pair 进入漏斗。"""
+    """Count complete BAM pairs and those usable by Rastair by QNAME. A pair enters calling if either mate qualifies."""
     import itertools
     import pysam
 
@@ -1811,10 +1820,10 @@ class _TapsReferenceWindow:
 
 
 def taps_non_cpg_metrics(bam: str, reference: str, samtools: str, scratch: str, *, alignment_qc: Mapping, species: str) -> dict[str, object]:
-    """统计可判链分子的宿主 CHG/CHH 转换率；未知或冲突链不随机分配，重叠 mate 每位置只计一次。
+    """Measure host CHG and CHH conversion in oriented molecules. Exclude unknown or conflicting strands and count overlapping mates once per position.
 
-    这是未经 SNP/测序错误校正的原始修饰信号 QC；只用高质量 CpG 转换证据判链，
-    指标只代表可判链子集，不能直接作为全基因组真实 mCH 或 cDNA 污染率。
+    This QC uses original modification signals before SNP or sequencing-error correction, and high-quality CpG evidence for orientation.
+    Interpret the result only within the orientable subset, where it does not estimate genome-wide mCH or cDNA contamination directly.
     """
     import itertools
     import pysam
@@ -1898,7 +1907,7 @@ def taps_non_cpg_metrics(bam: str, reference: str, samtools: str, scratch: str, 
 
 
 def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int:
-    """校验原生占位样本及候选位点参考，保留 PASS SNP 注释并绑定当前细胞、建立索引。"""
+    """Validate the native placeholder sample and candidate reference, preserve PASS SNP annotations, and bind and index the current cell."""
     import pysam
     import pysam.bcftools
 
@@ -1921,7 +1930,7 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
                     if (len(alleles) < 2 or any(a not in {"A", "C", "G", "T"} for a in alleles)
                             or "GT" not in row.format):
                         continue
-                    # pysam 的 GT 元组会把越界索引和真正缺失都解码成 None；按 VCF 中的数字校验。
+                    # pysam decodes both invalid GT indices and genuinely missing alleles as None. Validate the numeric alleles in the VCF text.
                     record = str(row)
                     sample_data = record.rstrip("\n").rsplit("\t", 1)[1]
                     gt = sample_data.split(":")[row.format.keys().index("GT")]
@@ -1950,7 +1959,7 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
 
 
 def _emit_rastair_bed(bed: str, reference: str, stream: TextIO) -> dict:
-    """写出共用 CpG writer 的整数输入，并统计原生行与两个对照的分母。"""
+    """Write integer inputs for the shared CpG writer and tally native rows and both control denominators."""
     import pysam
 
     counts = {"native_cpg_rows": 0, "canonical_cpg_rows": 0, "excluded_variant_or_denovo_rows": 0,
@@ -2046,7 +2055,7 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO) -> dict:
 
 def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str, stream: TextIO,
                      *, bam: str, samtools: str, scratch: str, vcf: str, output_snp: str, sample: str, species: str) -> None:
-    """按当前 BAM 的细胞身份提交候选 SNP、索引和 QC，CpG 整数行交给共用 writer。"""
+    """Stage candidate SNPs, index, and QC for the cell identified by its BAM, and send CpG counts to the shared writer."""
     snp_path, qc_path = Path(output_snp), Path(output_qc)
     index = Path(f"{output_snp}.tbi")
     locks = {path.parent.resolve() / ".alopex-rastair-call.lock" for path in (snp_path, qc_path)}
@@ -2069,13 +2078,13 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
         qc["snp_sites"] = emit_taps_snps(vcf, snp, sample, reference=reference)
         qc.update(_emit_rastair_bed(bed, reference, stream))
         stream.flush()
-        # 原生文件和输出流均通过后才撤旧 QC；规则再将四件产物一起发布。
+        # Invalidate old QC only once native files and the stream pass validation. The rule then publishes all four artifacts together.
         with publication_locks(locks):
             require_distinct_paths(members, label=path_label)
             qc_path.unlink(missing_ok=True)
             os.replace(snp, snp_path)
             os.replace(f"{snp}.tbi", index)
-            # 在忽略大小写的卷上，新建的成员可能同时占用了刚撤下的 QC 路径。
+            # On case-insensitive volumes, a newly created member can occupy the QC path just invalidated.
             if qc_path.exists():
                 qc_path.unlink()
                 raise ValueError(f"{path_label} must be distinct: {qc_path}")

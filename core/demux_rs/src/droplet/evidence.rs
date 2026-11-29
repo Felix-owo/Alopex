@@ -1,4 +1,4 @@
-//! 直接扫描完整spool核验独立分子证据，不以父条码诊断代替观测。
+//! Scan the complete spool for independent molecule evidence. Treat parent-barcode diagnostics separately.
 use super::spool::*;
 use crate::*;
 

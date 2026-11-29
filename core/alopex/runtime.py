@@ -1,4 +1,4 @@
-"""资源预算、重试及执行器适配；不依赖科学处理、交付或 Doctor。"""
+"""Resource budgets, retries, and executor adapters independent of scientific processing, delivery, and Doctor."""
 from __future__ import annotations
 
 import sys
@@ -15,7 +15,7 @@ from types import MappingProxyType
 
 
 def effective_cpu_count(requested: int = 0) -> int:
-    """取宿主、进程 affinity、Slurm allocation 与调用方预算的最小正 CPU 数。"""
+    """Use the smallest positive CPU budget allowed by the host, process affinity, Slurm allocation, and caller."""
     limits = [max(1, os.cpu_count() or 1)]
     if hasattr(os, "sched_getaffinity"):
         try:
@@ -35,7 +35,7 @@ def effective_cpu_count(requested: int = 0) -> int:
 
 
 def read_controller_progress(path: str | Path, offset: int = 0) -> tuple[int, str]:
-    """有界读取新增进度；半行留待下次，文件缩短时从头读取，长日志行不整体驻留。"""
+    """Read new progress in bounded chunks. Retain incomplete lines for the next read and restart at zero after truncation."""
     progress = ""
     with Path(path).open("rb") as handle:
         size = os.fstat(handle.fileno()).st_size
@@ -55,7 +55,7 @@ def read_controller_progress(path: str | Path, offset: int = 0) -> tuple[int, st
 
 
 def disable_snakemake_output_mtime_gate() -> None:
-    """禁用 Snakemake 跨节点 output/input mtime 硬失败，保留其余输出与完整性检查。"""
+    """Disable Snakemake's hard failure for cross-node input or output mtime mismatches. Keep other integrity checks."""
 
     from snakemake.dag import DAG
 
@@ -73,7 +73,7 @@ def disable_snakemake_output_mtime_gate() -> None:
 
 
 def honor_slurm_no_account(workflow: object) -> None:
-    """使空账户配置沿用集群默认值，不触发 executor 的账户猜测。"""
+    """Let an empty Slurm account inherit the cluster default instead of triggering account inference."""
     if not getattr(getattr(workflow, "executor_settings", None), "no_account", False):
         return
     from snakemake_executor_plugin_slurm import Executor
@@ -83,8 +83,8 @@ def honor_slurm_no_account(workflow: object) -> None:
         return
 
     def account_arg(executor: object, job: object) -> Iterator[str]:
-        # 当前插件虽接收 no_account，却仍进入猜测；其 sacct 管道还会误作普通 argv。
-        # 每次查询当前 workflow，避免同进程的其他显式账户运行受影响。
+        # The current plugin infers an account despite no_account and treats its sacct pipeline as literal arguments.
+        # Look up the current workflow each time so explicit account settings in other same-process runs still apply.
         if getattr(executor.workflow.executor_settings, "no_account", False):
             yield ""
         else:
@@ -95,7 +95,7 @@ def honor_slurm_no_account(workflow: object) -> None:
 
 
 def preserve_executor_cli_paths() -> None:
-    """需shell引用的绝对路径使用原生Path序列化，保留换行、反斜线与命令字符。"""
+    """Serialize absolute paths with native Path semantics before shell quoting to preserve newlines, backslashes, and shell metacharacters."""
     import snakemake_interface_executor_plugins.utils as executor_utils
 
     current = executor_utils.format_cli_value
@@ -103,7 +103,7 @@ def preserve_executor_cli_paths() -> None:
         return
 
     def format_value(value, quote=False, base64_encode=False):
-        # 路径已经过Alopex定位；只校正传输类型，不resolve或改变科学文件身份。
+        # Alopex has already located paths. Normalize the transport type without resolving paths or changing input identities.
         if isinstance(value, str) and value.startswith("/") and quote and not base64_encode:
             value = Path(value)
         return current(value, quote=quote, base64_encode=base64_encode)
@@ -152,7 +152,7 @@ def _attempt_memory_mb(first_mem_mb: int, attempt_no: int) -> int:
 
 @dataclass(frozen=True)
 class ResourceRequest:
-    """静态策略选出的一笔不可变调度请求。"""
+    """An immutable scheduling request selected by static policy."""
 
     policy: str
     rule_key: str
@@ -259,7 +259,7 @@ def _read_count(value: object) -> int | None:
 
 
 def size_tier(dna_reads: object) -> str:
-    """按 DNA read pairs 判定 S/M/L/XL tier；缺失或非法值为 XL。"""
+    """Choose S, M, L, or XL by DNA read-pair count. Missing or invalid counts use XL."""
 
     reads = _read_count(dna_reads)
     if reads is None:
@@ -274,9 +274,9 @@ def size_tier(dna_reads: object) -> str:
 
 
 def demux_size_tier(total_bytes: object) -> str:
-    """按压缩 FASTQ 总字节判定 demux 的 S/M/L/XL tier。
+    """Choose the demux size tier from the total compressed FASTQ bytes.
 
-    ``None``（无 run snapshot 或文件总大小不可得）保守回退 XL。
+    Use XL when the total is unavailable, including runs without a snapshot.
     """
 
     total = _read_count(total_bytes)
@@ -292,7 +292,7 @@ def demux_size_tier(total_bytes: object) -> str:
 
 
 def demux_resource_request(total_bytes: object, attempt: int = 1) -> ResourceRequest:
-    """返回孔板 demux 请求；重试仅提高内存，Droplet 各阶段由其独立入口预算。"""
+    """Return the plate demux request and increase only memory on retry. Droplet stages have separate resource budgets."""
 
     attempt_no = _attempt_number(attempt)
     key, row = _rule("demux")
@@ -311,7 +311,7 @@ def demux_resource_request(total_bytes: object, attempt: int = 1) -> ResourceReq
 
 
 def droplet_resource_request(total_r1_bytes: object, stage: str, attempt: int = 1) -> ResourceRequest:
-    """按紧凑计数的大库斜率与配对缓冲请求 Droplet 单库资源，保留两次内存重试。"""
+    """Schedule one Droplet library from compact-count measurements and pairing buffers, with two memory retries."""
     if stage not in {"calling", "demux"}:
         raise ValueError("Droplet stage must be calling or demux")
     request = resource_request("droplet_" + stage, attempt=1)
@@ -320,7 +320,7 @@ def droplet_resource_request(total_r1_bytes: object, stage: str, attempt: int = 
     if stage == "calling":
         total = _read_count(total_r1_bytes)
         if tier == "XL" and total is not None:
-            # 保留 F-real-2609SG 全库计数实测斜率、余量及紧凑表换算，逐层向上取整。
+            # Use the measured F-real-2609SG whole-library slope, headroom, and compact-table conversion. Round up at each layer.
             count_mem_mb = math.ceil((2 + 0.048 * (total / 1024 ** 3)) * 1.3 * 1024)
         else:
             count_mem_mb = STATIC_RESOURCE_REQUESTS["demux"].memory_gib[_tier_index(tier)] * 1024
@@ -332,7 +332,7 @@ MULTIQC_MAX_CELLS = 1000
 
 
 def multiqc_resource_request(source_count: object, attempt: int = 1) -> ResourceRequest:
-    """按全量声明依赖数为报告及 Snakemake worker 分配资源，重试仅提高内存。"""
+    """Size reporting and Snakemake workers by the complete declared dependency count. Increase only memory on retry."""
 
     attempt_no = _attempt_number(attempt)
     count = _read_count(source_count) or 0
@@ -350,7 +350,7 @@ def multiqc_resource_request(source_count: object, attempt: int = 1) -> Resource
 
 
 def controller_resource_request(rule_key: str, attempt: int = 1) -> ResourceRequest:
-    """返回控制器类小任务的固定调度请求（键不存在即硬错误）。"""
+    """Return a fixed request for a small controller task and fail for an unknown key."""
 
     attempt_no = _attempt_number(attempt)
     try:
@@ -400,7 +400,7 @@ def _tier_index(tier: str) -> int:
 def resource_request(
     rule_key: str, dna_reads: object = None, attempt: int = 1
 ) -> ResourceRequest:
-    """返回一条 rule/cell 的确定性调度请求。"""
+    """Return the deterministic scheduling request for one rule and cell."""
 
     attempt_no = _attempt_number(attempt)
     key, row = _rule(rule_key)
@@ -419,7 +419,7 @@ def resource_request(
 
 
 def resource_threads(rule_key: str, dna_reads: object = None) -> int:
-    """返回 ``rule_key`` 按 tier 选定的确定性线程数。"""
+    """Return the deterministic thread count for rule_key at the selected size tier."""
 
     _, row = _rule(rule_key)
     tier = size_tier(dna_reads)
@@ -429,7 +429,7 @@ def resource_threads(rule_key: str, dna_reads: object = None) -> int:
 def resource_runtime_min(
     rule_key: str, dna_reads: object, attempt: int = 1
 ) -> int:
-    """返回 walltime 分钟数；retry 不改变 walltime。"""
+    """Return wall time in minutes and use the same limit for retries."""
 
     return resource_request(rule_key, dna_reads, attempt).runtime_min
 
@@ -437,7 +437,7 @@ def resource_runtime_min(
 def combined_runtime_min(
     rule_keys: tuple[str, ...], dna_reads: object, attempt: int = 1
 ) -> int:
-    """合并同一 fused job 内多个静态 stage 的时限。"""
+    """Combine time limits across static stages in one fused job."""
 
     _attempt_number(attempt)
     if not rule_keys:
@@ -478,9 +478,9 @@ def backend_resource_request(
     local_cores: object = None,
     bismark_local_alignment: bool = False,
 ) -> ResourceRequest:
-    """返回结合 backend/executor/sample tier 的调度请求。
+    """Return a scheduling request for the selected backend, executor, and sample tier.
 
-    memory/runtime 始终绑定 backend 的读数 tier；只有 local CPU 分配会再被配置的工作站预算截断。
+    The backend read-count tier sets memory and time limits. Only local CPU allocation is capped at the configured workstation budget.
     """
 
     backend_key = str(backend).strip().lower()
@@ -523,7 +523,7 @@ def backend_resource_request(
 
 
 def scratch_mb(scratch_group: str, dna_reads: object) -> int:
-    """返回 fused job 固定的项目 scratch 容量（MiB）。"""
+    """Return the fixed project scratch allocation for a fused job in MiB."""
 
     key = str(scratch_group).strip()
     try:

@@ -1,4 +1,4 @@
-"""按实际 Python 导入及 Shell 定义追踪阶段的科学源码身份。"""
+"""Track scientific source identity through actual Python imports and shell definitions."""
 from __future__ import annotations
 
 import sys
@@ -22,7 +22,7 @@ from .paths import CORE_ROOT
 
 
 def capture_loaded_source_codes() -> tuple[tuple[str, ModuleType, Path, CodeType], ...]:
-    """固定本次已导入的 Alopex 实现；reload 或替换 sys.modules 不能刷新旧的 from-import 引用。"""
+    """Bind this run to the imported Alopex implementation. An existing from-import binding survives reload or sys.modules replacement."""
     records = []
     for name, module in tuple(sys.modules.items()):
         canonical = getattr(getattr(module, "__spec__", None), "name", None) or name
@@ -48,8 +48,8 @@ def _loaded_constant_structure(value) -> tuple:
 
 
 def _loaded_code_structure(code: CodeType) -> tuple:
-    # 行号、源路径和调试行表不定义算法；保留常量的类型/精确字面值及异常表。
-    # 只比较 code object，不执行或 reload 磁盘上的模块。
+    # Ignore line numbers, source paths, and debug line tables for algorithm identity. Retain constant types, exact values, and exception tables.
+    # Compare code objects directly without executing or reloading modules from disk.
     return (code.co_name, code.co_qualname, code.co_argcount, code.co_posonlyargcount,
             code.co_kwonlyargcount, code.co_nlocals, code.co_stacksize, code.co_flags,
             code.co_code, code.co_exceptiontable, code.co_names, code.co_varnames,
@@ -81,9 +81,9 @@ def _verify_loaded_source(path: Path, source: str | bytes, code: CodeType) -> No
 
 
 def assert_loaded_sources_current(records: Sequence[tuple[str, ModuleType, Path, CodeType]]) -> None:
-    """拒绝旧内核实现与新磁盘源码混用；成功内容可复用编译比较，逐次读取内容确认未变。"""
-    # Notebook 的 from-import 可在 reload 后继续持有旧函数；其 globals 已换新，
-    # 因而还须核实际调用栈中的 code object，不能只看 sys.modules 的新记录。
+    """Reject mixed old kernel code and new on-disk source. Reuse successful compile comparisons only after rereading and matching file contents."""
+    # A notebook can retain an old from-import function after reload while its globals point to newer code.
+    # Check the code objects on the active call stack as well as the records in sys.modules.
     modules = {id(module.__dict__): code for _, module, _, code in records}
     frame = sys._getframe(1)
     try:
@@ -105,7 +105,7 @@ def assert_loaded_sources_current(records: Sequence[tuple[str, ModuleType, Path,
 
 
 def python_ast_bindings(source: str, *, conditional_bindings: bool = False) -> dict[str, ast.AST]:
-    """提取去 docstring 的模块绑定；可选保留条件定义的外围条件，不登记推导式局部变量。"""
+    """Extract module bindings without docstrings. Optionally retain enclosing conditions and exclude comprehension locals."""
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -126,7 +126,7 @@ def python_ast_bindings(source: str, *, conditional_bindings: bool = False) -> d
             for alias in node.names:
                 binding = owner
                 if owner is node:
-                    # 同一 import 语句内未消费的其他名字不应扩大阶段身份。
+                    # Ignore unused names from a shared import when computing a stage's identity.
                     binding = copy.copy(node)
                     binding.names = [alias]
                 bindings[alias.asname or alias.name.split(".")[0]] = binding
@@ -140,9 +140,9 @@ def python_ast_bindings(source: str, *, conditional_bindings: bool = False) -> d
 
 
 def _global_loads(node: ast.AST) -> set[str]:
-    """区分真实全局读取与参数、推导式和嵌套作用域中的局部同名变量。"""
+    """Distinguish true global reads from parameters and locals in comprehensions or nested scopes."""
     scope_node = node
-    # 去掉唯一 docstring 后的空定义才需要补 Pass，普通绑定保持只读，避免深拷贝。
+    # Insert Pass only if docstring removal leaves an empty definition. Ordinary bindings can stay read-only without deep copying.
     if any(isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
            and not child.body for child in ast.walk(node)):
         scope_node = copy.deepcopy(node)
@@ -162,7 +162,7 @@ def _global_loads(node: ast.AST) -> set[str]:
 
 
 class PythonSourceGraph:
-    """只读源码，不 import 或执行被审查模块；每次收集固定一份解析视图。"""
+    """Read source without importing or executing reviewed modules. Use a fixed parsed view for each collection."""
 
     def __init__(self, source_roots: Sequence[Path] | None = None, *,
                  loaded_sources: Sequence[tuple[str, ModuleType, Path, CodeType]] = ()):
@@ -218,7 +218,7 @@ class PythonSourceGraph:
         source = path.read_text(encoding="utf-8")
         code = self.loaded_codes.get(path.resolve())
         if code is not None:
-            # 校验将要进入 AST 指纹的同一份内容，不能另读已回滚的磁盘版本批准它。
+            # Validate the same contents used in the AST fingerprint. A second read could accept a rolled-back file.
             _verify_loaded_source(path.resolve(), source, code)
         bindings = python_ast_bindings(source, conditional_bindings=True)
         imports: dict[str, tuple[str, str | None]] = {}
@@ -235,7 +235,7 @@ class PythonSourceGraph:
         return bindings, imports
 
     def member(self, module: str, parts: Sequence[str]) -> tuple[str, str] | None:
-        """解析模块属性链；类/值属性由其完整绑定覆盖，不猜动态模块引用。"""
+        """Resolve module attribute chains. Treat class and value attributes as part of their complete bindings."""
         if not parts:
             return None
         bindings, imports = self.load(module)
@@ -256,7 +256,7 @@ class PythonSourceGraph:
         raise ValueError(f"Unknown local scientific dependency: {module}.{'.'.join(parts)}")
 
     def dependencies(self, roots: Sequence[str], exclude: Sequence[str] = ()) -> dict[str, str]:
-        """从本次已读源码视图收集各根的传递依赖；可供多阶段共用解析结果。"""
+        """Collect transitive dependencies from the current source view, allowing multiple stages to share parsing."""
         selected: dict[str, str] = {}
         excluded = set(exclude)
         pending = []
@@ -296,8 +296,8 @@ class PythonSourceGraph:
             for dependency in loads & bindings.keys():
                 pending.append((module, dependency))
 
-            # 模块属性和函数内惰性导入都须追到真实定义；动态模块分派无法
-            # 静态枚举科学消费者，明确失败，不能悄悄留下一个 import 指纹。
+            # Trace module attributes and lazy imports inside functions to their actual definitions.
+            # Reject dynamic module dispatch when static analysis cannot enumerate its scientific consumers.
             parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
             all_loads = {child.id for child in ast.walk(node)
                          if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)}
@@ -340,7 +340,7 @@ def scientific_code_identity(
     python: tuple[str, ...] = (), shell: tuple[str, ...] = (),
     *, source_graph: PythonSourceGraph | None = None,
 ) -> str:
-    """按规则实际消费的 Python 根及 Shell 函数计算科学身份，不执行用户启动文件。"""
+    """Compute scientific identity from the Python roots and shell functions consumed by a rule, without executing user startup files."""
     graph = source_graph if source_graph is not None else PythonSourceGraph()
     selected = graph.dependencies(python, exclude=("alopex.runtime.effective_cpu_count",))
     shell_code = ""

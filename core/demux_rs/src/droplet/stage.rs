@@ -1,4 +1,4 @@
-//! 完整双端暂存、结构计数和manifest最后提交；不读取最终called名单。
+//! Stage complete read pairs, count their structure, and commit the manifest last. Cell calling consumes the stage.
 use super::spool::*;
 use crate::compression::compress_stage_shards;
 use crate::*;
@@ -303,7 +303,7 @@ fn count_table_rehash_keeps_all_counts_and_global_order() {
 }
 
 #[test]
-#[ignore = "Linux16GiB高基数内存压力验收，普通回归不分配10GiB"]
+#[ignore = "High-cardinality memory stress test for Linux with 16 GiB RAM. Requires a 10 GiB allocation."]
 fn count_table_large_cardinality_under_memory_limit() {
     let mut ballast = vec![0u8; 10usize * 1024 * 1024 * 1024];
     for byte in ballast.iter_mut().step_by(4096) {

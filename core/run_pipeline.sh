@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 入口定位与 CLI
-# 按脚本真实路径定位 Pipeline，支持 launcher 符号链接。
+# Entrypoint discovery and CLI
+# Locate the pipeline by the script's resolved path, including launcher symlinks.
 dna_pipeline_resolve_launcher_source() {
     local source="${BASH_SOURCE[0]}" directory target
     [[ "$source" == /* ]] || source="$PWD/$source"
@@ -21,7 +21,7 @@ dna_pipeline_resolve_launcher_source() {
     DNA_PIPELINE_LAUNCHER_SOURCE="${directory%.}/${source##*/}"
 }
 dna_pipeline_resolve_launcher_source
-# 命令替换会删掉末尾换行；哨兵只保护路径字面值，不改变实际目录。
+# Command substitution strips trailing newlines. The sentinel preserves literal path characters.
 DNA_PIPELINE_ROOT="$(cd -P -- "${DNA_PIPELINE_LAUNCHER_SOURCE%/*}/.." && printf '%s.' "$PWD")"
 DNA_PIPELINE_ROOT="${DNA_PIPELINE_ROOT%.}"
 export DNA_PIPELINE_ROOT
@@ -38,29 +38,29 @@ DNA_PIPELINE_READ_ONLY=0
 
 usage() {
     cat <<'EOF'
-Alopex 项目启动器
+Alopex project launcher
 
-常规用户流程（在项目目录内运行）：
+Typical workflow from a project directory:
   ./run_pipeline.sh --init-project
   ./run_pipeline.sh --refresh-manifest
   ./run_pipeline.sh --dry-run
   ./run_pipeline.sh
 
-项目发现：
-  当前目录包含 00_config/config.yaml 时直接使用；否则自动向上层目录查找。
+Project discovery:
+  Use 00_config/config.yaml from the current directory or search parent directories for it.
 
-选项：
-  --init-project [PROJECT]  初始化项目骨架（独立维护动作，完成后立即退出）。
-  --refresh-manifest        按配对分块刷新文库清单。
-  --dry-run, -n             只读检查：不写任何项目状态。
-  -h, --help                显示本帮助。
+Options:
+  --init-project [PROJECT]  Create the project structure and exit.
+  --refresh-manifest        Refresh the library manifest from paired FASTQ chunks.
+  --dry-run, -n             Check the workflow without writing project state.
+  -h, --help                Show this help.
 
-平台路由：
-  macOS                         -> Snakemake local 执行器
-  Linux + Slurm login 节点      -> 当前 shell 作为 controller，Snakemake Slurm executor 提交 rule jobs
-  Linux + 已有 SLURM allocation -> 当前计算节点直接作为 controller，继续通过 Slurm executor 提交 rule jobs
+Execution by platform:
+  macOS                         -> Snakemake local executor.
+  Linux on a Slurm login node   -> Run the controller in the current shell and submit rule jobs through the Slurm executor.
+  Linux in a Slurm allocation  -> Run the controller on the current compute node and submit rule jobs through the Slurm executor.
 
-启动器不接受其他选项或 Snakemake target；未知参数一律拒绝。
+Use the options listed here. The launcher rejects unknown arguments and Snakemake targets.
 EOF
 }
 
@@ -134,7 +134,7 @@ if [[ -n "$DNA_PIPELINE_INIT_PROJECT" ]]; then
         "$DNA_PIPELINE_INIT_PROJECT" --pipeline-root "$DNA_PIPELINE_ROOT"
     exit $?
 fi
-# 运行环境与项目发现
+# Runtime environment and project discovery
 DNA_PIPELINE_BISCUIT_ENV="$DNA_PIPELINE_ROOT/conda/current/biscuit"
 DNA_PIPELINE_BISMARK_ENV="$DNA_PIPELINE_ROOT/conda/current/bismark"
 DNA_PIPELINE_RASTAIR_ENV="$DNA_PIPELINE_ROOT/conda/current/rastair"
@@ -168,7 +168,7 @@ DNA_PIPELINE_SNAKEMAKE="$DNA_PIPELINE_CONTROL_ENV/bin/snakemake"
 DNA_PIPELINE_CONDA="$DNA_PIPELINE_CONTROL_ENV/bin/conda"
 export DNA_PIPELINE_CONTROL_ENV
 
-# 定位归输入模块；权限/I/O失败不能跨过当前项目而选中父项目。
+# Input discovery owns project resolution. Propagate permission and I/O errors when locating a project.
 DNA_PIPELINE_CONFIG="$(PYTHONPATH="$DNA_PIPELINE_ROOT/core" "$DNA_PIPELINE_PYTHON" \
     -m alopex discover-project-config "$DNA_PIPELINE_LAUNCH_DIR")" || {
     echo "ERROR: cannot locate an accessible Alopex project in the current directory or its parents." >&2
@@ -179,7 +179,7 @@ DNA_PIPELINE_PROJECT_DIR="$(cd -P -- "${DNA_PIPELINE_CONFIG%/*}/.." && printf '%
 DNA_PIPELINE_PROJECT_DIR="${DNA_PIPELINE_PROJECT_DIR%.}"
 export DNA_PIPELINE_CONFIG DNA_PIPELINE_PROJECT_DIR
 
-# 仅用户运行入口使用父进程展示；内部 Doctor 路线、只读和维护动作不递归创建面板。
+# Use the parent display only for the public run entrypoint. Keep Doctor, read-only, and maintenance operations independent.
 if (( DNA_PIPELINE_READ_ONLY == 0 && DNA_PIPELINE_REFRESH_MANIFEST == 0 )) && \
     [[ -z "${DNA_PIPELINE_PRESENTATION_CHILD:-}" && -f "$DNA_PIPELINE_ROOT/core/alopex/presentation.py" ]]; then
     exec env PYTHONPATH="$DNA_PIPELINE_ROOT/core" "$DNA_PIPELINE_PYTHON" -m alopex present-command \
@@ -188,15 +188,15 @@ if (( DNA_PIPELINE_READ_ONLY == 0 && DNA_PIPELINE_REFRESH_MANIFEST == 0 )) && \
         -- bash "$DNA_PIPELINE_LAUNCHER_SOURCE"
 fi
 
-# 正式运行从 snapshot 到作业结束持共享输入锁，刷新清单须等待本轮完成。
+# Hold a shared input lock from snapshot creation through job completion. Manifest refresh waits for this run.
 if (( DNA_PIPELINE_READ_ONLY == 0 && DNA_PIPELINE_REFRESH_MANIFEST == 0 )) && \
     [[ "${DNA_PIPELINE_RAW_LOCK_PID:-}" != "$$" ]]; then
     exec env PYTHONPATH="$DNA_PIPELINE_ROOT/core" "$DNA_PIPELINE_PYTHON" -m alopex with-raw-input-lock \
         "$DNA_PIPELINE_PROJECT_DIR" "$DNA_PIPELINE_LAUNCHER_SOURCE"
 fi
 
-# 日志、中断与启动器临时文件
-# 清理 launcher 临时合成目录。
+# Logging, interruption, and launcher temporary files
+# Remove the launcher's temporary configuration directory.
 cleanup_launcher_tmp() {
     local temporary="${DNA_PIPELINE_RUNTIME_TMP:-}" parent leaf
     [[ -n "$temporary" ]] || return 0
@@ -205,7 +205,7 @@ cleanup_launcher_tmp() {
         /*/dna-pipeline-launch.?*) ;;
         *) printf 'ERROR: refusing to remove unexpected launcher temp path: %s\n' "$temporary" >&2; return 2 ;;
     esac
-    # 与科学 scratch 一样在清理时重验父目录；rm 不跟随末级链接，仍会跟随父链接。
+    # Recheck the real parent before cleanup. rm follows ancestor symlinks even when it removes the final symlink itself.
     parent="$temporary"
     while [[ "$parent" != / ]]; do
         [[ ! -L "$parent" && ( ! -e "$parent" || -d "$parent" ) ]] || {
@@ -241,7 +241,7 @@ if (( DNA_PIPELINE_REFRESH_MANIFEST == 1 )); then
     exit $?
 fi
 
-# 运行快照与公共参数
+# Run snapshots and public arguments
 project_hash8() {
     "$DNA_PIPELINE_PYTHON" -c 'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' "$DNA_PIPELINE_PROJECT_DIR"
 }
@@ -258,14 +258,14 @@ pipeline_interrupt_tracked_run() {
     exit "$exit_code"
 }
 
-# 安装 launcher 外层信号处理，恢复临时目录清理与约定退出码。
+# Install launcher signal handlers that preserve temporary cleanup and the expected exit status.
 install_launcher_signal_traps() {
     trap 'cleanup_launcher_tmp || true; exit 130' INT
     trap 'cleanup_launcher_tmp || true; exit 143' TERM
     trap 'cleanup_launcher_tmp || true; exit 129' HUP
 }
 
-# 受控执行 Snakemake：接管中断信号；完整输出进 controller log，进度以 Snakemake 原生输出为准。
+# Forward interruption to Snakemake, capture complete controller logs, and use native Snakemake progress.
 run_snakemake_tracked() {
     local run_id="$1" rc=0 controller_log
     local progress_interval last="" done_n total_n pct_n
@@ -302,10 +302,10 @@ run_snakemake_tracked() {
             fi
         fi
         if [[ -n "$last" ]]; then
-            printf '进度: 已完成 %s/%s 个作业（%s%%；完整输出见 %s）\n' \
+            printf 'Progress: %s/%s jobs complete (%s%%). Full output: %s\n' \
                 "$done_n" "$total_n" "$pct_n" "$controller_log"
         else
-            printf '进度: 运行中，尚无已完成作业；已等待 %ss（详情：%s）\n' "$polled_seconds" "$controller_log"
+            printf 'Progress: Running with no completed jobs after %ss. Full output: %s\n' "$polled_seconds" "$controller_log"
         fi
     done
     wait "$DNA_PIPELINE_ACTIVE_SNAKEMAKE_PID"
@@ -314,20 +314,20 @@ run_snakemake_tracked() {
     install_launcher_signal_traps
     set -e
     if (( rc != 0 )); then
-        echo "ERROR: workflow 执行失败（rc=${rc}）；以下为日志尾部：" >&2
+        echo "ERROR: Workflow failed (rc=${rc}). See the log tail below." >&2
         tail -n 40 "$controller_log" >&2 || true
         if grep -q "cannot be locked" "$controller_log" 2>/dev/null; then
-            echo "提示: Snakemake 项目锁未释放。确认没有其它 launcher 在本项目上运行后，" >&2
-            echo "删除 $DNA_PIPELINE_PROJECT_DIR/.snakemake/locks 再重试。" >&2
+            echo "Hint: Snakemake could not acquire the project lock. Check that no other launcher is running in this project." >&2
+            echo "Once the project is idle, remove $DNA_PIPELINE_PROJECT_DIR/.snakemake/locks and retry." >&2
         fi
         return "$rc"
     fi
-    printf 'INFO: workflow 已完成；结果：%s/03_results；日志：%s\n' "$DNA_PIPELINE_PROJECT_DIR" "$controller_log"
+    printf 'INFO: Workflow complete. Results: %s/03_results. Log: %s\n' "$DNA_PIPELINE_PROJECT_DIR" "$controller_log"
     return 0
 }
 
 
-# 有效配置与独立维护动作
+# Effective configuration and standalone maintenance actions
 for internal_helper in \
     "$DNA_PIPELINE_ROOT/core/job_runtime.sh" \
     "$DNA_PIPELINE_ROOT/core/alopex/__main__.py"; do
@@ -370,7 +370,7 @@ fi
 [[ -d "$DNA_PIPELINE_RASTAIR_ENV" ]] && DNA_PIPELINE_RASTAIR_ENV="$(cd "$DNA_PIPELINE_RASTAIR_ENV" && pwd -P)"
 export DNA_PIPELINE_BISCUIT_ENV DNA_PIPELINE_BISMARK_ENV DNA_PIPELINE_RASTAIR_ENV
 
-# 一次解析 status JSON 的 status 与 reason 两个字段，避免逐字段 spawn Python。
+# Read status and reason in one call to avoid spawning Python for each field.
 pipeline_status_fields() {
     "$DNA_PIPELINE_PYTHON" -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("status","")); print(d.get("reason",""))' "$1"
 }
@@ -394,7 +394,7 @@ DNA_PIPELINE_SNAKEMAKE_MAJOR="$(printf '%s' "$DNA_PIPELINE_SNAKEMAKE_VERSION" | 
 }
 
 
-# 仅强制无输出的 all 聚合节点，确保仅重发布时也进入持锁成功回调，不强制其科学依赖重算。
+# Force only the output-free all target so publication retries still enter the locked success callback without rerunning scientific dependencies.
 dna_pipeline_prepare_common_args() {
     local latency_wait="$1"
     DNA_PIPELINE_COMMON_ARGS=(
@@ -449,7 +449,7 @@ else
     cleanup_launcher_tmp
 fi
 
-# 正式运行的执行器参数与规则环境必须来自 Snakemake 使用的同一封存配置。
+# Use the same sealed configuration for executor settings, rule environments, and Snakemake.
 DNA_PIPELINE_CONFIG_SCALARS="$("$DNA_PIPELINE_PYTHON" -m alopex config-scalars --config "$SNAPSHOT_CONFIG")"
 eval "$DNA_PIPELINE_CONFIG_SCALARS"
 DNA_PIPELINE_METHYLATION_BACKEND="$CFG_METHYLATION_BACKEND"
@@ -467,7 +467,7 @@ case "$DNA_PIPELINE_METHYLATION_BACKEND" in
         DNA_PIPELINE_RULE_ENV="$DNA_PIPELINE_BISMARK_ENV"
         ;;
     *)
-        echo "ERROR: 当前协议的 methylation_backend 必须为 biscuit、bismark 或 rastair。" >&2
+        echo "ERROR: methylation_backend for this protocol must be biscuit, bismark, or rastair." >&2
         exit 2
         ;;
 esac
@@ -495,8 +495,8 @@ elif [[ "$DNA_PIPELINE_PROJECT_STATUS" == resumable ]]; then
     fi
 fi
 
-# 执行器参数与统一启动
-# 按平台选择执行器，已有 Slurm allocation 仍提交规则作业。
+# Executor arguments and launch
+# Select the executor by platform. Submit rule jobs even from an existing Slurm allocation.
 detect_executor() {
     local system_name
     system_name="$(uname -s)"
@@ -519,7 +519,7 @@ if [[ "$(uname -s)" == Linux && -n "${SLURM_JOB_ID:-}" ]]; then
 fi
 export DNA_PIPELINE_EXECUTOR DNA_PIPELINE_IN_SLURM_ALLOCATION DNA_PIPELINE_DATA_MODE DNA_PIPELINE_TEST_ROUTE
 
-# 本地 mem_mb 预算取 allocation 实际内存或宿主总内存，约束大内存作业的并发。
+# Use allocation or host memory as the local mem_mb budget to limit concurrency of large-memory jobs.
 dna_pipeline_local_mem_budget_mib() {
     local budget=""
     if [[ "${SLURM_MEM_PER_NODE:-}" =~ ^[1-9][0-9]*$ ]]; then
@@ -527,7 +527,7 @@ dna_pipeline_local_mem_budget_mib() {
     elif [[ "${SLURM_MEM_PER_CPU:-}" =~ ^[1-9][0-9]*$ && "${SLURM_CPUS_ON_NODE:-}" =~ ^[1-9][0-9]*$ ]]; then
         budget=$(( SLURM_MEM_PER_CPU * SLURM_CPUS_ON_NODE ))
     elif [[ "$(uname -s)" == Darwin ]]; then
-        # sysconf 在受限进程中也可获取物理页数及页长。
+        # sysconf can report physical page counts and sizes in restricted processes.
         budget="$("$DNA_PIPELINE_PYTHON" -c '
 import os
 pages = os.sysconf("SC_PHYS_PAGES")
@@ -537,11 +537,11 @@ print(max(0, pages) * max(0, page_size) // (1024 * 1024))
     else
         budget=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0) / 1024 ))
     fi
-    [[ "$budget" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: 无法确定本地 mem_mb 预算。" >&2; return 2; }
+    [[ "$budget" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Could not determine the local mem_mb budget." >&2; return 2; }
     echo "$budget"
 }
 
-# 为 macOS 或 Doctor 内部小型路线准备本地执行参数与预算。
+# Configure local execution budgets for macOS and Doctor's small test routes.
 prepare_local_executor() {
     local cores mem_budget
     cores="$CFG_LOCAL_CORES"
@@ -550,8 +550,8 @@ prepare_local_executor() {
     cores="$("$DNA_PIPELINE_PYTHON" -c 'import sys; from alopex.runtime import effective_cpu_count; print(effective_cpu_count(int(sys.argv[1])))' "$cores")" || return $?
     mem_budget="$(dna_pipeline_local_mem_budget_mib)" || return $?
     DNA_PIPELINE_EXECUTOR_ARGS=(--executor local --cores "$cores" --resources mem_mb="$mem_budget" --default-resources "tmpdir=$DNA_PIPELINE_TMP_LITERAL")
-    # Doctor 的唯一 run-rule 为 MultiQC；复用当前控制进程，避免为小型路线
-    # 再启动 Python、重读整份 DAG 与共享文件系统依赖。原生命令仍按规则环境启动。
+    # MultiQC is Doctor's only run rule. Reuse the control process to avoid a second Python startup and DAG and dependency scan.
+    # Start native tools in their rule environments.
     if [[ "$DNA_PIPELINE_DATA_MODE" == test && -n "$DNA_PIPELINE_DOCTOR_LOCAL_CORES" ]]; then
         DNA_PIPELINE_EXECUTOR_ARGS+=(--force-use-threads)
     fi
@@ -560,7 +560,7 @@ prepare_local_executor() {
     export DNA_PIPELINE_LOCAL_CORES="$cores"
 }
 
-# 为 Slurm 准备提交参数，controller 始终留在当前 shell 或 allocation。
+# Build Slurm submission arguments. The controller remains in the current shell or allocation.
 prepare_slurm_executor() {
     local jobs controller_cores account partition qos project_hash plugin_version logdir
     local -a default_resources plugin_args
@@ -572,7 +572,7 @@ prepare_slurm_executor() {
         logdir="$DNA_PIPELINE_PROJECT_DIR/04_logs/slurm"
     fi
     mkdir -p "$logdir"
-    # 插件会对Path设置展开环境变量；传相对项目路径，保留根目录中的字面$字符。
+    # The plugin expands environment variables in path settings. A project-relative path keeps literal dollar signs in the root.
     logdir="${logdir#"$DNA_PIPELINE_PROJECT_DIR"/}"
     jobs="$CFG_SLURM_JOBS"; controller_cores="$CFG_SLURM_CONTROLLER_CORES"
     account="$CFG_SLURM_ACCOUNT"; partition="$CFG_SLURM_PARTITION"; qos="$CFG_SLURM_QOS"
@@ -583,7 +583,7 @@ prepare_slurm_executor() {
     default_resources=("tmpdir=$DNA_PIPELINE_TMP_LITERAL")
     if [[ -n "$partition" ]]; then default_resources+=("slurm_partition=$CFG_SLURM_PARTITION_LITERAL"); fi
     if [[ -n "$account" ]]; then default_resources+=("slurm_account=$CFG_SLURM_ACCOUNT_LITERAL"); fi
-    # 经原生脚本stdin传worker命令，避免--wrap外层双引号在提交端展开路径中的$或反引号。
+    # Pass the worker command through the native script's stdin to prevent submit-time expansion of dollar signs or backticks by --wrap.
     plugin_args=(--slurm-jobname-prefix "Alopex_${project_hash}" --slurm-logdir "$logdir" --slurm-delete-logfiles-older-than 0 --slurm-status-command squeue --slurm-pass-command-as-script)
     if [[ -n "${SBATCH_EXCLUDE:-}" ]]; then plugin_args+=(--slurm-exclude-failed-nodes "$SBATCH_EXCLUDE"); fi
     if [[ -z "$account" ]]; then plugin_args+=(--slurm-no-account); fi
@@ -600,7 +600,7 @@ prepare_slurm_executor() {
     if [[ -n "${SBATCH_EXCLUDE:-}" ]]; then DNA_PIPELINE_EXECUTOR_SUMMARY+=("SLURM excluded nodes: $SBATCH_EXCLUDE"); fi
 }
 
-# 统一准备 workflow、工作目录和启动日志，并透传 Snakemake 的退出结果。
+# Prepare the workflow, working directory, and launch logs, and propagate Snakemake's exit code.
 run_workflow() {
     [[ "$CFG_LATENCY_WAIT" =~ ^[0-9]+$ ]] || { echo "ERROR: runtime.latency_wait_seconds must be >=0." >&2; return 2; }
     case "$DNA_PIPELINE_EXECUTOR" in
@@ -608,7 +608,7 @@ run_workflow() {
         slurm) prepare_slurm_executor ;;
     esac
     dna_pipeline_prepare_common_args "$CFG_LATENCY_WAIT"
-    echo "INFO: Alopex 开始；执行器：$DNA_PIPELINE_EXECUTOR_LABEL"
+    echo "INFO: Alopex started. Executor: $DNA_PIPELINE_EXECUTOR_LABEL"
     echo "Config: $DNA_PIPELINE_WORKFLOW_CONFIG"
     echo "Project: $DNA_PIPELINE_PROJECT_DIR"
     echo "Protocol: $CFG_PROTOCOL | Backend: $DNA_PIPELINE_METHYLATION_BACKEND | Reference: $CFG_SPECIES"

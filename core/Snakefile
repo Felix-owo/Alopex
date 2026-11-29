@@ -1,4 +1,4 @@
-# 初始化与配置契约
+# Initialization and configuration contracts
 
 import hashlib
 import functools
@@ -90,7 +90,7 @@ disable_snakemake_output_mtime_gate()
 preserve_executor_cli_paths()
 
 PIPELINE_ROOT = Path(workflow.basedir).parent.resolve()
-# 同一次DAG构建共用源码解析视图；不跨进程或按mtime复用旧源码。
+# Reuse the source parsing view within one DAG build. Keep it process-local and independent of mtime.
 scientific_code_identity = functools.partial(
     scientific_code_identity, source_graph=PythonSourceGraph((PIPELINE_ROOT / "core",))
 )
@@ -226,7 +226,7 @@ SAMPLE_MANIFEST_ROWS = read_project_sample_manifest(
     species=str(config["species"]),
     protocol=PROTOCOL_POLICY.name,
 )
-# 正式 DAG 消费启动时封存的配对与顺序；只读规划才发现当前目录。
+# Production uses the input pairs and ordering sealed at launch. Read-only planning discovers current inputs.
 if RUN_SNAPSHOT:
     raw_records = RUN_SNAPSHOT["basis"]["raw_fastqs"]
 else:
@@ -287,13 +287,10 @@ BISMARK_NONCONVERSION_MIN_COUNT = int(BISMARK_CONFIG["non_conversion_minimum_cou
 if BARCODE_MAP is not None:
     validate_barcode_map_for_protocol(BARCODE_MAP, PROTOCOL_POLICY)
 SPECIES = str(config["species"])
-_CONFIGURED_REFERENCE_GENOME = resolve_reference(
-    config, SPECIES, PROJECT_DIR, pipeline_root=PIPELINE_ROOT
-)
 REFERENCE_GENOME = (
     str(RUN_SNAPSHOT["basis"]["reference"]["resolved_path"])
     if RUN_SNAPSHOT
-    else _CONFIGURED_REFERENCE_GENOME
+    else resolve_reference(config, SPECIES, PROJECT_DIR, pipeline_root=PIPELINE_ROOT)
 )
 REFERENCE_PATH = Path(REFERENCE_GENOME)
 REFERENCE_FAI = Path(f"{REFERENCE_GENOME}.fai")
@@ -392,7 +389,7 @@ else:
     ]
 
 
-# 只读复验当前backend/模式的同代内容绑定；不把receipt当作科学DAG输入。
+# Recheck the selected backend and mode's content binding without using the receipt as a scientific DAG input.
 _reference_kind = ("bismark-local" if BISMARK_LOCAL_ALIGNMENT else "bismark-combined") if METHYLATION_BACKEND == "bismark" else METHYLATION_BACKEND
 ACTIVE_REFERENCE_DIGEST = active_reference_digest(
     REFERENCE_PATH, _reference_kind, RUN_SNAPSHOT["basis"]["reference"]["content"] if RUN_SNAPSHOT else None,
@@ -404,7 +401,7 @@ if RUN_SNAPSHOT and ACTIVE_REFERENCE_DIGEST != RUN_SNAPSHOT["basis"]["backend_re
 def repeated_cli_flag(flag, values):
     return " ".join(f"{flag} {shlex.quote(str(value))}" for value in values)
 
-# 动态输入与 checkpoint 查询
+# Dynamic inputs and checkpoint queries
 
 @functools.lru_cache(maxsize=1)
 def current_demux_manifest_index():
@@ -500,7 +497,7 @@ def static_resource_runtime_min(rule_key, demux_sample=None, attempt=1):
 
 @functools.lru_cache(maxsize=None)
 def demux_run_total_bytes(run_id, mates=("r1", "r2")):
-    """只读本次快照记录的压缩 FASTQ 字节；无快照的 dry-run 使用保守资源档位。"""
+    """Read compressed FASTQ sizes from the run snapshot. Use conservative resources for dry runs without a snapshot."""
     if not RUN_SNAPSHOT:
         return None
     target = RAW_SAMPLES_MAP[run_id]["raw_sample"]
@@ -629,10 +626,10 @@ def get_staged_delivery_targets():
     ]
 
 
-# 默认交付目标与输入解复用规则
+# Default delivery targets and input demultiplexing rules
 
 rule all:
-    """聚合唯一交付边界 DELIVERY_READY 作为整个 workflow 的终点。"""
+    """End the workflow at the single delivery target, DELIVERY_READY."""
     input:
         DELIVERY_READY
 
@@ -640,20 +637,22 @@ rule all:
 onstart:
     if RUN_SNAPSHOT:
         verify_run_snapshot_inputs(RUN_SNAPSHOT["basis"])
-    # executor_settings 在解析 Snakefile 后才绑定，须在提交首个作业前应用。
+    # executor_settings is bound after parsing the Snakefile. Apply it before the first job submission.
     honor_slurm_no_account(workflow)
     if os.environ.get("DNA_PIPELINE_PRESENTATION_CHILD"):
         from alopex.presentation import observe_slurm_group_completion
         observe_slurm_group_completion(workflow)
 
 onsuccess:
-    if PROVENANCE_SNAPSHOT_PATH is not None and DELIVERY_READY.is_file():
+    if PROVENANCE_SNAPSHOT_PATH is not None and any(
+        job.rule.name in {"all", "delivery_ready"} for job in workflow.dag.targetjobs
+    ):
         marker = publish_delivery(DELIVERY_READY)
         print(f"Published sealed delivery: {marker.parent}", flush=True)
 
 
 rule initial_cell_manifest:
-    """合并项目 manifest 与孔板 map 或逐文库 called cells，生成初始 cell manifest。"""
+    """Merge the project manifest with the plate map or per-library cell calls to write the initial cell manifest."""
     input:
         project_manifest = SAMPLE_MANIFEST,
         barcode_map = [BARCODE_MAP] if BARCODE_MAP is not None else [],
@@ -690,7 +689,7 @@ rule initial_cell_manifest:
         """
 if IS_DROPLET:
     rule droplet_call_cells:
-        """配对解析并暂存原始条码，再调用细胞，失败时保留谷底诊断。"""
+        """Parse paired reads and stage raw barcodes before calling cells. Preserve trough diagnostics on failure."""
         input:
             r1 = lambda wc: RAW_SAMPLES_MAP[wc.sample]["r1"],
             r2 = lambda wc: RAW_SAMPLES_MAP[wc.sample]["r2"],
@@ -738,7 +737,7 @@ if IS_DROPLET:
 
 
     rule droplet_cell_manifest:
-        """在同文库作业组内生成身份表，避免等待其他文库的 calling。"""
+        """Write the identity table in the library's job group so it can proceed independently of other libraries' cell calls."""
         input:
             project_manifest = SAMPLE_MANIFEST,
             called = INTERMEDIATE_DIR / "demux/calling/{sample}/called_cells.csv"
@@ -769,7 +768,7 @@ if IS_DROPLET:
 
 
 checkpoint demux:
-    """按 raw run 原子提交解复用 FASTQ、manifest、报告与 completion 边界。"""
+    """Atomically commit demultiplexed FASTQs, the manifest, the report, and the completion record for each raw run."""
     group: "droplet_run" if IS_DROPLET else None
     input:
         r1 = lambda wc: RAW_SAMPLES_MAP[wc.sample]["r1"],
@@ -888,8 +887,8 @@ checkpoint demux:
         }}
 
         rollback_demux_publish() {{
-            # EXIT条件调用会关闭隐式errexit；任一成员恢复失败都须保留备份，
-            # 不能继续移动目录或恢复completion来批准未完整恢复的文件组。
+            # A conditional call from EXIT suppresses implicit errexit. Preserve backups when any member fails to restore.
+            # Stop before moving more entries or restoring completion for a partially recovered group.
             restore_demux_path "$dna_final" || return $?
             restore_demux_path {output.json_report:q} || return $?
             restore_demux_path {output.json_mqc:q} || return $?
@@ -1039,11 +1038,11 @@ checkpoint demux:
         """
 
 
-# 科学处理：BISCUIT
+# BISCUIT processing
 
 if METHYLATION_BACKEND == "biscuit":
     rule align_sort_dedup:
-        """在单个项目 scratch 作业内完成一个细胞的 Cutadapt trimming、BISCUIT 比对、Dupsifter 去重与坐标排序。"""
+        """Run Cutadapt trimming, BISCUIT alignment, Dupsifter deduplication, and coordinate sorting for one cell in a single project scratch job."""
         input:
             r1 = lambda wc: current_demux_fastq(wc.demux_sample, 1),
             r2 = lambda wc: current_demux_fastq(wc.demux_sample, 2),
@@ -1183,7 +1182,7 @@ if METHYLATION_BACKEND == "biscuit":
 
             sort_extra_threads=$(({threads} - 1))
             (( sort_extra_threads > 15 )) && sort_extra_threads=15
-            # index 的 -@ 是主线程之外的附加线程，单核分配须允许 0。
+            # The index -@ option counts threads in addition to the main thread. Allow zero extra threads for a one-CPU job.
             (( sort_extra_threads >= 0 )) || sort_extra_threads=0
             echo "INFO: stage=samtools_sort status=START extra_threads=$sort_extra_threads mem_per_thread=768M" >&2
             set +e
@@ -1241,7 +1240,7 @@ if METHYLATION_BACKEND == "biscuit":
 
 
     rule bsconv_filter_dna:
-        """在同一 scratch 作业内识别 high-CpH reads 并发布过滤后的 DNA BAM。"""
+        """Identify high-CpH reads and publish the filtered DNA BAM within the same scratch job."""
         input:
             demux_completion = current_demux_completion,
             bam = CELL_PATH_PATTERN.post_alignment_bam,
@@ -1362,7 +1361,7 @@ if METHYLATION_BACKEND == "biscuit":
 
 
     rule pileup:
-        """对单个细胞的过滤后 BAM 执行 BISCUIT pileup，产出 bgzip VCF 与变体统计；零比对 cell 发布合法空 VCF。"""
+        """Run BISCUIT pileup on one cell's filtered BAM and write a bgzip-compressed VCF with variant statistics. Cells without alignments get a valid empty VCF."""
         input:
             demux_completion = current_demux_completion,
             bam = get_pileup_bam,
@@ -1435,7 +1434,7 @@ if METHYLATION_BACKEND == "biscuit":
             trap - EXIT
             """
     rule generate_cpg_input:
-        """将 BISCUIT CpG calls 按配置坐标写成四列表；零变体 cell 发布合法空表。"""
+        """Write BISCUIT CpG calls as a four-column table in the configured coordinate system. Cells without variants get a valid empty table."""
         input:
             demux_completion = current_demux_completion,
             vcf = rules.pileup.output.vcf,
@@ -1489,7 +1488,7 @@ if METHYLATION_BACKEND == "biscuit":
 
     if GENERATE_SNP:
         rule generate_snp_input:
-            """把 BISCUIT pileup VCF 转换为可选公开 SNP BED 并建立 tabix 索引。"""
+            """Convert the BISCUIT pileup VCF to the optional public SNP BED and build a tabix index."""
             input:
                 demux_completion = current_demux_completion,
                 vcf = rules.pileup.output.vcf,
@@ -1542,7 +1541,7 @@ if METHYLATION_BACKEND == "biscuit":
                 trap - EXIT
                 """
     rule biscuit_qc:
-        """对单个细胞的 post-dedup BAM 运行 biscuit qc，并基于 pileup VCF 补齐碱基平均 conversion 表；零比对 cell 同样使用原生计数。"""
+        """Run biscuit qc on one cell's deduplicated BAM and complete the average base-conversion table from the pileup VCF. Use native counts for cells without alignments as well."""
         input:
             demux_completion = current_demux_completion,
             dna_bam = CELL_PATH_PATTERN.post_alignment_bam,
@@ -1678,11 +1677,11 @@ if METHYLATION_BACKEND == "biscuit":
             rm -f -- "$qc_absent"
             trap - EXIT
             """
-# 科学处理：TAPS / Rastair
+# TAPS and Rastair processing
 
 elif METHYLATION_BACKEND == "rastair":
     rule taps_align_mark:
-        """复用 Cabernet trimming，以 BWA 比对并标记重复，保留全部原始测得的比对记录。"""
+        """Reuse Cabernet trimming, align with BWA, and mark duplicates while retaining all original alignment records."""
         group: "taps_cell"
         input:
             r1 = lambda wc: current_demux_fastq(wc.demux_sample, 1),
@@ -1769,7 +1768,7 @@ elif METHYLATION_BACKEND == "rastair":
             """
 
     rule taps_call_cpg:
-        """调用 TAPS 的 CpG 与 SNP，统计可判链宿主 CHG/CHH，并原子提交结果和 QC。"""
+        """Call TAPS CpGs and SNPs, count host CHG and CHH calls with an assignable strand, and atomically commit the results and QC."""
         group: "taps_cell"
         input:
             bam = CELL_PATH_PATTERN.marked_bam,
@@ -1828,11 +1827,11 @@ elif METHYLATION_BACKEND == "rastair":
             dna_pipeline_release_scratch
             """
 
-# 科学处理：Bismark / Droplet
+# Bismark and Droplet processing
 
 else:
     rule bismark_align_dedup:
-        """在单个 scratch 作业内完成 Cutadapt 与比对；孔板执行 paired-end 去重，Droplet 保留全部 pairs。"""
+        """Run Cutadapt and alignment in one scratch job. Deduplicate paired-end reads for plate-based libraries and retain all pairs for Droplet."""
         group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
         input:
             r1 = lambda wc: current_demux_fastq(wc.demux_sample, 1),
@@ -1914,7 +1913,7 @@ else:
                 set -- -p "$bthreads"
             fi
             echo "INFO: stage=bismark_align allocated_threads={threads} alignment_instances={params.alignment_instances} bowtie_threads_per_instance=$bthreads" >> {log:q}
-            # 单线程实例不带 --reorder；避免继承的 OpenMP 线程数打乱 SAM 与原始 read 的同步。
+            # A single-threaded instance omits --reorder. Set its OpenMP thread count explicitly to keep SAM and raw reads in sync.
             OMP_NUM_THREADS=1 {params.bismark:q} align \
                 --genome "$(dirname {input.bismark_genome:q})" \
                 --path_to_bowtie2 {params.bowtie2_dir:q} \
@@ -1955,7 +1954,7 @@ else:
             dna_pipeline_release_scratch
             """
     rule bismark_filter_nonconversion:
-        """执行 bismark filter 非 CG（non-CG）评估/过滤，并保持输出 BAM 中 read pair 相邻。"""
+        """Run Bismark non-CG assessment and filtering, keeping read pairs adjacent in the output BAM."""
         group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
         input:
             demux_completion = current_demux_completion,
@@ -2072,7 +2071,7 @@ else:
 
 
     rule bismark_extract:
-        """从过滤 BAM 调用甲基化；Droplet 汇集逐胞嘧啶 UMI 共识，孔板使用原生 extraction。"""
+        """Call methylation from the filtered BAM. Droplet uses per-cytosine UMI consensus and plate-based libraries use native extraction."""
         group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
         input:
             demux_completion = current_demux_completion,
@@ -2162,7 +2161,7 @@ else:
             dna_pipeline_release_scratch
             """
     rule bismark_cpg:
-        """将 Bismark observed coverage 按配置坐标流式写成四列 CpG 表。"""
+        """Stream Bismark observed coverage into the four-column CpG table in the configured coordinate system."""
         group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
         input:
             demux_completion = current_demux_completion,
@@ -2214,7 +2213,7 @@ else:
             rm -f -- "$tmp_cpg"
             trap - EXIT
             """
-# 汇总、交付与持锁发布
+# Summarization, delivery, and publication under lock
 
 localrules: initial_cell_manifest, demux_completion_barrier, final_sample_manifest, delivery_ready
 
@@ -2253,7 +2252,7 @@ def current_final_manifest_qc_inputs(wildcards):
 
 
 rule multiqc:
-    """统一抽取最多 1000 个细胞生成 MultiQC，保留全量 DAG 依赖并原子提交标明抽样范围的 HTML。"""
+    """Sample up to 1,000 cells for MultiQC while keeping all DAG dependencies. Publish the HTML atomically and state which cells were sampled."""
     input:
         sources = current_multiqc_source_inputs,
         pair_qc = FINAL_SAMPLE_PAIR_QC,
@@ -2346,7 +2345,7 @@ rule multiqc:
 
 
 rule final_sample_manifest:
-    """汇总全部 staged deliverable 与逐细胞 QC 工件，生成公开 sample manifest 及配套 presentation-only QC JSON。"""
+    """Summarize all staged deliverables and per-cell QC artifacts in the public sample manifest and companion QC JSON for presentation."""
     input:
         trigger = DEMUX_COMPLETION_BARRIER,
         deliverables = current_pipeline_output_targets,
@@ -2404,7 +2403,7 @@ rule final_sample_manifest:
 
 
 rule delivery_ready:
-    """按最终 manifest 声明的产物记录一次 inventory，拒绝缺失文件并写入 delivery_ready 发布边界。"""
+    """Inventory the files declared in the final manifest. Reject missing files and write the delivery_ready publication marker."""
     input:
         multiqc_report = rules.multiqc.output.report,
         sample_manifest = rules.final_sample_manifest.output.manifest,
@@ -2438,7 +2437,7 @@ rule delivery_ready:
 
 
 rule demux_completion_barrier:
-    """等待全部 raw run 的 manifest、report、展示 JSON 与 completion 完整后落 marker，缺一项即重跑该 demux。"""
+    """Write the marker only after the manifest, report, presentation JSON, and completion record exist for every raw run. Rerun demultiplexing for any run missing an item."""
     input:
         DEMUX_COMPLETION_TARGETS
     output:

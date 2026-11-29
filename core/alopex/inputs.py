@@ -1,4 +1,4 @@
-"""原始输入、manifest、barcode及解复用提交边界。"""
+"""Raw inputs, manifests, barcodes, and demultiplexing commit boundaries."""
 from __future__ import annotations
 
 import sys
@@ -75,7 +75,7 @@ from .runtime import (
 from .paths import PIPELINE_ROOT
 
 
-# 输入与解复用：项目和原始输入
+# Project setup and raw inputs for demultiplexing
 
 FASTQ_SUFFIXES = (".fastq.gz", ".fq.gz")
 _MERGED_FASTQ_SUFFIXES = tuple(".merged" + suffix for suffix in FASTQ_SUFFIXES)
@@ -165,7 +165,7 @@ def _iter_fastq_inventory(
         yield path, sample, mate, segment
 
     if ignored_count:
-        logger.warning("未登记的 FASTQ 已跳过：%d 个文件；示例：%s", ignored_count, "; ".join(ignored_preview))
+        logger.warning("Skipped %d unregistered FASTQ files. Examples: %s", ignored_count, "; ".join(ignored_preview))
     if unsupported:
         preview = "; ".join(str(path) for path in unsupported[:10])
         more = f"; ... (+{len(unsupported) - 10} more)" if len(unsupported) > 10 else ""
@@ -182,11 +182,11 @@ def discover_samples(
     dir_raw: Path, *,
     selected_samples: set[str] | None = None,
 ) -> dict[str, dict[str, list[str]]]:
-    """按确定性的 lane/chunk 顺序发现配对 FASTQ。
+    """Discover paired FASTQs in deterministic lane and chunk order.
 
-    支持 R1/R2 或末尾 1/2、1-999 的 lane；仅去掉样本名前缀“样本_”，不改文件名或批次信息。
-    lane 按数值配对排序；归一化身份冲突、重复 mate 与缺配对均拒绝；普通配对按父目录分块。
-    指定样本集合时仅校验该集合的输入，其余 FASTQ 提示后跳过；未指定时完整扫描供 refresh 使用。
+    Accept R1/R2 or trailing 1/2 and numeric lanes 1 through 999. Strip only the legacy sample prefix U+6837 U+672C followed by an underscore.
+    Sort paired lanes numerically. Reject normalized identity collisions, duplicate mates, and missing mates. Pair ordinary inputs by parent directory.
+    When a sample set is supplied, validate only its inputs and warn about skipped FASTQs. A full scan supplies manifest refresh.
     """
     _require_no_raw_append(dir_raw.parent)
     logger.info("Starting sample discovery in: %s", dir_raw)
@@ -195,7 +195,7 @@ def discover_samples(
     inventory: dict[str, dict[tuple[str, Path], dict[str, Path]]] = {}
     duplicates: list[str] = []
     for path, sample, mate, segment in _iter_fastq_inventory(dir_raw, selected_samples):
-        # 普通命名只在同一个目录内配对，按目录路径稳定排序。
+        # Pair ordinary names within a directory and sort stably by directory path.
         key = (segment, path.parent if segment == "single" else Path())
         segment_map = inventory.setdefault(sample, {}).setdefault(key, {})
         if mate in segment_map and segment_map[mate] != path:
@@ -273,7 +273,7 @@ def _require_no_raw_append(project: Path) -> None:
 
 @contextmanager
 def raw_input_lock(project: Path, *, exclusive: bool) -> Iterator[int]:
-    """协调刷新和正式输入读取；锁文件保留，避免并发者切换 inode。"""
+    """Coordinate manifest refresh with production input reads. Keep the lock inode stable across processes."""
     path = project / _RAW_INPUT_LOCK
     project_temporary_parent(path, project_dir=project)
     access = os.O_RDWR if exclusive else os.O_RDONLY
@@ -294,7 +294,7 @@ def raw_input_lock(project: Path, *, exclusive: bool) -> Iterator[int]:
 
 
 def reject_duplicate_fastq_chunks(paths: Sequence[str]) -> None:
-    """相同尺寸的 FASTQ 分块在实际消费前比较压缩字节。"""
+    """Compare compressed bytes for equal-sized FASTQ chunks before consuming them."""
     by_size: dict[int, list[Path]] = {}
     for value in paths:
         path = Path(value)
@@ -305,7 +305,7 @@ def reject_duplicate_fastq_chunks(paths: Sequence[str]) -> None:
 
 
 def _previous_fastq_output(raw: Path) -> Path | None:
-    """排除旧版本的派生文件，避免与原始分块重复计数。"""
+    """Exclude legacy derived files to avoid counting the original chunks twice."""
     root = raw / "merged"
     try:
         state = (root / ".alopex-merged-fastq").lstat()
@@ -330,7 +330,7 @@ def _fastq_record(path: str, *, seen: dict[tuple[int, int], str] | None = None) 
 
 
 def fastq_inventory_records(discovered: DiscoveredSamples) -> list[dict]:
-    """按原始文库和配对顺序记录文件状态，避免对 TB 级 FASTQ 再读一遍。"""
+    """Record file state in original library and pair order without rereading terabytes of FASTQs."""
     seen = {}
     return [
         {"raw_sample": sample, "segment": segment, "r1": _fastq_record(r1, seen=seen), "r2": _fastq_record(r2, seen=seen)}
@@ -340,7 +340,7 @@ def fastq_inventory_records(discovered: DiscoveredSamples) -> list[dict]:
 
 
 def verify_snapshot_fastqs(records: Sequence[Mapping]) -> None:
-    """执行与发布只核对本次封存的分块，不重新选取文库或遍历原始目录。"""
+    """During execution and publication, recheck only the sealed chunks for this run. Preserve library selection from the snapshot."""
     for pair in records:
         for side in ("r1", "r2"):
             expected = pair[side]
@@ -403,7 +403,7 @@ def _audit_one_substitution_neighborhoods(values: list[str], label: str) -> None
 
 
 def _iter_delimited_rows(handle: TextIO, path: Path, *, delimiter: str) -> Iterator[tuple[int, list[str]]]:
-    """表格的坏引号必须带文件/物理行号失败，不能吞掉后续身份记录。"""
+    """Reject malformed quotes with the filename and physical line number before later identity records can be swallowed."""
     reader = csv.reader(handle, delimiter=delimiter, strict=True)
     try:
         for values in reader:
@@ -422,7 +422,7 @@ def _barcode_field(
 def validate_barcode_map_for_protocol(
     path: Path, policy: ProtocolPolicy
 ) -> list[BarcodeRow]:
-    """按当前 protocol 读取并校验带类型的 barcode 行。"""
+    """Read and validate typed barcode rows under the current protocol."""
     path = Path(path)
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         records = _iter_delimited_rows(handle, path, delimiter=",")
@@ -532,7 +532,7 @@ def _require_header(fields: list[str], expected: tuple[str, ...], *, source: Pat
 
 
 def _iter_project_sample_manifest_rows(handle: TextIO, path: Path) -> Iterator[tuple[int, dict[str, str]]]:
-    """严格解析六列清单，防止截断字段被补空或坏引号吞掉下一文库。"""
+    """Strictly parse the six-column manifest to reject truncated rows and improperly quoted library records."""
     records = _iter_delimited_rows(handle, path, delimiter="\t")
     _, fields = next(records, (0, []))
     _require_header(fields, PROJECT_SAMPLE_MANIFEST_FIELDS, source=path, label="sample manifest")
@@ -554,7 +554,7 @@ def read_project_sample_manifest(
     species: str,
     protocol: str,
 ) -> list[ProjectSampleRow]:
-    """读取并校验用户维护的项目 sample manifest。"""
+    """Read and validate the user-maintained project sample manifest."""
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         return _parse_project_sample_manifest(handle, path=path, species=species, protocol=protocol)
 
@@ -653,7 +653,7 @@ def build_refreshed_rows(
     species: str,
     protocol: str,
 ) -> list[dict[str, str]]:
-    """由 FASTQ inventory 构建确定性的项目 manifest 行，并提示移除失去本地输入的样本及关联。"""
+    """Build deterministic manifest rows from the FASTQ inventory and report removed samples and associations when local inputs disappear."""
     policy = get_protocol(protocol)
     protocol = policy.name
     input_columns = policy.raw_input_columns
@@ -673,11 +673,12 @@ def build_refreshed_rows(
         kept_rna = current_rna
         if not kept_dna:
             association = (
-                f"；外部 RNA 关联 {current_rna!r} 随该行移除"
+                f" This also removes the link to external RNA sample {current_rna!r}."
                 if current_rna else ""
             )
             warnings.warn(
-                f"样本 {old.get('sample_id', '')!r} 已无本地 FASTQ，刷新结果将移除该行{association}。",
+                f"Sample {old.get('sample_id', '')!r} has no local FASTQ files. "
+                f"Refreshing the manifest will remove its row.{association}",
                 UserWarning,
                 stacklevel=2,
             )
@@ -758,7 +759,7 @@ def _canonical_project_manifest_rows(
 
 
 def discover_project_config(start: str | Path) -> Path:
-    """向上定位项目配置；仅跳过确实缺席的候选，不把访问失败当作父项目授权。"""
+    """Find the project configuration by searching upward. Skip truly absent candidates and propagate access errors."""
     origin = Path(start).expanduser().resolve(strict=True)
     for base in (origin, *origin.parents):
         candidate = base / "00_config/config.yaml"
@@ -798,7 +799,7 @@ def refresh_manifest(
     config_path: Path,
     dry_run: bool = False,
 ) -> dict[str, object]:
-    """根据 FASTQ 路径与元数据更新文库清单。"""
+    """Refresh the library manifest from FASTQ paths and metadata."""
     project_dir = project_dir.absolute()
     if not project_dir.is_dir():
         raise FileNotFoundError(f"Project directory does not exist: {project_dir}")
@@ -862,9 +863,9 @@ def refresh_manifest(
 
 
 def init_project_directory(project_dir: str | Path, pipeline_root: str | Path) -> Path:
-    """初始化项目骨架：目录、config 模板、manifest 头、Barcode Map 与 launcher symlink。"""
+    """Initialize project directories, configuration, manifest header, barcode map, and launcher symlink."""
     def create_input(path: Path, content: bytes) -> None:
-        # 独占创建不跟随悬空链接，也不会截断在检查后由其他初始化者创建的输入。
+        # Create exclusively so dangling symlinks and files created by a concurrent initializer are protected.
         try:
             handle = path.open("xb")
         except FileExistsError:
@@ -907,7 +908,7 @@ def init_project_directory(project_dir: str | Path, pipeline_root: str | Path) -
 
 
 def print_refresh_result(args, result) -> int:
-    """refresh-manifest 的用户可见输出（预览/更新/未变化及配对分块数）。"""
+    """Format manifest refresh status for preview, update, or unchanged results and report the paired chunk count."""
     action = "Previewed" if args.dry_run else ("Updated" if result["changed"] else "Unchanged")
     print(f"{action} sample manifest")
     print(f"  Project:  {result['project_dir']}")
@@ -926,10 +927,10 @@ def print_refresh_result(args, result) -> int:
     return 0
 
 
-# 输入与解复用：细胞识别和提交边界
+# Cell identification and demultiplexing commit boundaries
 
 def demux_source_revision(source_root: str | Path, *, calling_only: bool = False) -> str:
-    """覆盖全部Rust源码；calling仅排除独立输出/replay，保留共享spool校验。"""
+    """Include all Rust sources in demux identity. Calling excludes only independent output and replay code and keeps shared spool validation."""
     root = Path(source_root).expanduser().resolve()
     main_rs = root / "src" / "main.rs"
     paths = [root / "Cargo.toml", root / "Cargo.lock", main_rs,
@@ -940,7 +941,7 @@ def demux_source_revision(source_root: str | Path, *, calling_only: bool = False
             "missing Rust source identity file(s): " + ", ".join(map(str, missing))
         )
     rust_sources = sorted(path for path in iter_tree_files(root / "src") if path.name.endswith(".rs"))
-    # 新增共享源码默认进入两种身份，不以固定文件清单漏掉实际依赖。
+    # Include newly added shared source in both identities by default so fixed file lists cannot omit dependencies.
     output_only = {"src/output.rs", "src/droplet/replay.rs"}
     paths.remove(main_rs)
     paths.extend(path for path in rust_sources
@@ -957,7 +958,7 @@ def demux_source_revision(source_root: str | Path, *, calling_only: bool = False
 
 
 def verify_demux_binary_revision(binary_path: str | Path, expected_revision: str) -> None:
-    """校验 demux_rs --build-info 内嵌的源码指纹与当前源码完全一致。"""
+    """Compare the fingerprint embedded by demux_rs --build-info with the current source."""
     binary = Path(binary_path).expanduser().resolve()
     if not binary.is_file():
         raise FileNotFoundError(f"demux binary missing: {binary}")
@@ -1033,12 +1034,12 @@ class DemuxReport(TypedDict):
 
 
 def cell_status(reads: int, threshold: int) -> str:
-    """demux cell 状态的唯一推导：0 读 Zero_Output、低于阈值 Low_Reads_Removed、其余 Pass。"""
+    """Derive cell state from read count. Use Zero_Output at 0, Low_Reads_Removed below the cutoff, and Pass otherwise."""
     return "Zero_Output" if reads == 0 else "Low_Reads_Removed" if reads < threshold else "Pass"
 
 
 def read_demux_report(path: str | Path) -> DemuxReport:
-    """完整加载一份 schema-4 report，不为缺失字段做任何推断。"""
+    """Load a complete schema 4 report and require all fields explicitly."""
 
     source = Path(path)
     if not source.is_file():
@@ -1124,7 +1125,7 @@ def _parse_demux_report(raw: object, source: Path) -> DemuxReport:
 
 def _validate_droplet_stage_paths(inputs: Sequence[str | Path], spool: Path,
                                   counts: Path, structure: Path) -> None:
-    """最终提交路径也须隔离；原生程序只看得到本次临时输出，无法代替这层核对。"""
+    """Check that final destinations are isolated as well as temporary outputs, which are the only paths visible to the native process."""
     protected: dict[Path, tuple[int, int]] = {}
     def protect_input_entries(path: Path, current: Path) -> Path:
         parts = path.parts
@@ -1135,11 +1136,11 @@ def _validate_droplet_stage_paths(inputs: Sequence[str | Path], spool: Path,
                 current = current.parent
                 continue
             current = current / part
-            # 连输入入口的链接/祖先也保护，不能删掉指向外部raw的入口后再尝试读取。
+            # Protect input symlinks and their ancestors so the route to external raw data remains readable.
             metadata = current.lstat()
             protected[current] = (metadata.st_dev, metadata.st_ino)
             if stat.S_ISLNK(metadata.st_mode):
-                current.resolve(strict=True)  # 保留循环/无效链接拒绝，再逐跳保护中间入口。
+                current.resolve(strict=True)  # Retain rejection of cycles and invalid links and protect each intermediate entry in the chain.
                 current = protect_input_entries(current.readlink(), current.parent)
                 metadata = current.stat()
                 protected[current] = (metadata.st_dev, metadata.st_ino)
@@ -1206,7 +1207,7 @@ def _validate_droplet_stage_paths(inputs: Sequence[str | Path], spool: Path,
                 raise ValueError(f"Droplet stage outputs overlap: {destination}")
         outputs.append((resolved, directory, identity, parents))
 
-    # 尚不存在的输出没有inode；在同一实际命名空间中试建，才能识别大小写/Unicode等别名。
+    # Probe nonexistent output names in the target namespace to detect case and Unicode aliases before they have inodes.
     groups: dict[tuple[int, int], tuple[Path, list[tuple[Path, bool]]]] = {}
     for resolved, directory, _, _ in outputs:
         parent = resolved.parent
@@ -1259,7 +1260,7 @@ def _validate_droplet_stage_paths(inputs: Sequence[str | Path], spool: Path,
 def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spool: str | Path,
                         counts: str | Path, structure: str | Path, *, binary: str | Path,
                         decoder_python: str | Path, threads: int, protocol: str = "DD-MET5") -> None:
-    """配对扫描一次并提交原始条码暂存及完整计数，任一解码或写出失败不提交暂存边界。"""
+    """Scan pairs once and commit barcode staging with complete counts. Any read or write failure prevents commit."""
     if not r1 or len(r1) != len(r2) or threads < 1:
         raise ValueError("Droplet stage requires ordered paired FASTQs and positive threads")
     spool, counts, structure = map(Path, (spool, counts, structure))
@@ -1302,11 +1303,11 @@ def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spoo
             metadata = path.lstat()
             return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
         try:
-            # 先撤含manifest的spool，再换两个成员；spool最后提交，回滚也最后恢复。
+            # Remove the spool and manifest first, then replace its two members. Commit the spool last, including during rollback.
             for name, destination in (("spool", spool), ("counts.tsv", counts), ("structure.json", structure)):
                 if destination.exists():
                     previous = backup / name
-                    # 先登记再rename，覆盖rename已生效、Python尚未记录时到达的中断。
+                    # Record each rename before executing it to cover interruptions after the rename but before Python observes completion.
                     saved[destination] = (previous, path_identity(destination))
                     os.replace(destination, previous)
             for source, destination in ((root / "counts.tsv", counts),
@@ -1359,7 +1360,7 @@ def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spoo
 
 
 def droplet_output_disk_mb(spool: str | Path) -> int:
-    """按已提交暂存压缩量预留输出 scratch；给副本和压缩差异留余量，不进入分析配置。"""
+    """Size output scratch from committed compressed staging with headroom for copies and compression variation."""
     spool = Path(spool)
     plan = json.loads((spool / "manifest.json").read_text())
     total = sum((spool / f"{i:04}.pack").stat().st_size for i in range(plan["shards"]))
@@ -1367,7 +1368,7 @@ def droplet_output_disk_mb(spool: str | Path) -> int:
 
 
 def copy_demux_fastq(source: str | Path, destination: str | Path, workers: int = 1) -> dict[str, object]:
-    """按完整文件物化 FASTQ；有界复制并尽力释放已消费缓存，失败仍由调用事务回滚。"""
+    """Materialize each complete FASTQ with bounded copies. Try to release consumed file cache and let the caller roll back on failure."""
     started = time.monotonic()
     source, destination = Path(source), Path(destination)
     if source.is_symlink() or destination.is_symlink() or source.resolve() == destination.resolve():
@@ -1433,7 +1434,7 @@ def copy_demux_fastq(source: str | Path, destination: str | Path, workers: int =
 
 @lru_cache(maxsize=1)
 def droplet_design_barcodes() -> frozenset[str]:
-    """读取固定内容身份的 DD DNA 设计条码，供 calling 约束身份，不依赖 RNA 名单。"""
+    """Read the fixed DD DNA barcode design for calling independently of RNA cell lists."""
     path = PIPELINE_ROOT / DROPLET_DESIGN_RESOURCE
     data = path.read_bytes()
     if sha256_bytes(data) != DROPLET_DESIGN_SHA256:
@@ -1446,7 +1447,7 @@ def call_droplet_cells(
     *, demux_binary: str | Path | None = None, threads: int = 1,
     spool: str | Path | None = None, protocol: str = "DD-MET5",
 ) -> None:
-    """按固定谷底及质量/共享分子筛查调用，再限定为设计条码并记录被排除的原始身份。"""
+    """Call cells using the fixed valley and quality and shared-molecule filters. Restrict results to design barcodes and record excluded raw identities."""
     rows = []
     seen = set()
     qualities = {}
@@ -1656,10 +1657,10 @@ def call_droplet_cells(
 
 
 def _cell_order_key(value: str) -> tuple[int, int | str]:
-    """与 Rust i64 排序一致；非 ASCII 数字或越界值按原字符串排序，不改写身份。"""
+    """Match Rust i64 ordering. Sort non-ASCII digits or out-of-range values by the original text."""
     match = re.fullmatch(r"([+-]?)([0-9]+)", value)
     if match:
-        # 去前导零只服务数值比较，避免 Python 超长十进制转换限制改变 Rust 的有效整数集合。
+        # Strip leading zeros only for numeric comparison so Python's decimal conversion limit does not change Rust's valid integer set.
         digits = match[2].lstrip("0") or "0"
         if len(digits) <= 19:
             number = int(match[1] + digits)
@@ -1669,7 +1670,7 @@ def _cell_order_key(value: str) -> tuple[int, int | str]:
 
 
 def cell_identity(project: str, protocol: str, plate: str, barcode: str) -> str:
-    """按孔板或液滴协议构造唯一 cell ID。"""
+    """Construct a unique cell ID for the plate or Droplet protocol."""
     if protocol in DD_PROTOCOLS:
         if plate or not re.fullmatch(r"[AGT]{17}", barcode):
             raise ValueError("Droplet requires a 17 bp AGT barcode and empty plate_id")
@@ -1689,7 +1690,7 @@ def write_initial_cell_manifest(
     called_cells: Sequence[Sequence[str]] = (),
     project_sample_id: str | None = None,
 ) -> None:
-    """按孔板 map 或 called cells 展开身份，可只写指定的已登记 Droplet 文库。"""
+    """Expand identities using the plate map or called cells. Optionally write only selected registered Droplet libraries."""
     project_rows = read_project_sample_manifest(
         Path(project_manifest), species=species, protocol=protocol
     )
@@ -1745,7 +1746,7 @@ def write_initial_cell_manifest(
 
 
 def read_cell_identity_manifest(path: str | Path) -> dict[str, CellIdentityRow]:
-    """读取 demux 前的 cell identity 快照并按 cell ID 索引。"""
+    """Read the pre-demux cell identity snapshot and index it by cell ID."""
     source = Path(path)
     with source.open("r", encoding="utf-8-sig", newline="") as handle:
         records = _iter_delimited_rows(handle, source, delimiter="\t")
@@ -1807,7 +1808,7 @@ def validate_demux_report_against_cell_manifest(
     cell_manifest: str,
     project_sample_id: str,
 ) -> None:
-    """要求 Rust demux 输出身份与 initial cell 快照一致。"""
+    """Require Rust demux output identities to match the initial cell snapshot."""
     expected_all = read_cell_identity_manifest(cell_manifest)
     expected = {
         cell_id: row
@@ -1857,7 +1858,7 @@ def validate_demux_report_against_cell_manifest(
 
 
 def manifest_raw_samples(manifest_rows: list[ProjectSampleRow], protocol: str) -> set[str]:
-    """提取 manifest 登记的本地物理输入；所有协议的外部 RNA 关联不参与选样。"""
+    """Select local physical inputs registered in the manifest. External RNA associations serve downstream linkage."""
     return {
         row[column] for row in manifest_rows
         for column in get_protocol(protocol).raw_input_columns if row.get(column)
@@ -1870,7 +1871,7 @@ def map_discovered_samples_to_manifest(
     *,
     protocol: str,
 ) -> MappedDemuxRuns:
-    """仅将 manifest 登记的 raw FASTQ 映射到 canonical 样本与 route；登记输入缺失时拒绝。"""
+    """Map only registered raw FASTQs to canonical samples and routes, and reject missing registered inputs."""
     route_id = default_dna_route(protocol)
     expected_raw = {
         row["dna_raw_sample"]: row["sample_id"]
@@ -1940,7 +1941,7 @@ def write_demux_manifest(
     raw_sample: str,
     cell_manifest_path: str,
 ) -> None:
-    """把 Rust report 转换为规范的 checkpoint manifest。"""
+    """Convert the Rust report to the canonical checkpoint manifest."""
     rep = report
     report_schema = rep["schema_version"]
     report_project_ids = {sample["sample_name"] for sample in rep["samples"]}
@@ -2048,7 +2049,7 @@ def write_demux_manifest(
 
 
 def read_demux_manifest(manifest_path: str) -> list[DemuxRow]:
-    """完整读取 demux manifest；任何不一致都以 fail closed 报错收场。"""
+    """Read the complete demux manifest and reject any inconsistency."""
     path = Path(manifest_path)
     if not path.is_file():
         raise FileNotFoundError(f"Demux manifest is missing: {path}")
@@ -2240,7 +2241,7 @@ def write_run_metadata(
     cell_manifest_path: str,
     *, calling_metrics: str = "", structure_metrics: str = "",
 ) -> None:
-    """把 Rust report 一次性转换为 MQC JSON 与 checkpoint manifest。"""
+    """Build MultiQC JSON and the checkpoint manifest from one pass over the Rust report."""
     report = read_demux_report(report_path)
     write_demux_mqc(report, mqc_path, pipeline_mode, route_id, calling_metrics=calling_metrics, structure_metrics=structure_metrics)
     write_demux_manifest(
@@ -2276,7 +2277,7 @@ def validate_demux_manifest_against_cell_manifest(
     *,
     rows: list[DemuxRow] | None = None,
 ) -> None:
-    """要求 demux manifest 恰好包含 initial cell manifest 中每个 planned cell 各一次。"""
+    """Require the demux manifest to include every planned cell from the initial manifest exactly once."""
     expected_all = read_cell_identity_manifest(cell_manifest_path)
     expected = {
         cell_id: row
@@ -2401,7 +2402,7 @@ def write_demux_completion(
     dna_dir: str,
     cell_manifest_path: str,
 ) -> None:
-    """为一个完整发布的 demux generation 写出 commit 边界记录。"""
+    """Write the commit boundary for one complete published demux generation."""
     rows = read_demux_manifest(manifest_path)
     validate_demux_manifest_against_cell_manifest(
         manifest_path, cell_manifest_path, project_sample_id, rows=rows
@@ -2432,7 +2433,7 @@ def validate_demux_completion(
     expected_manifest_path: str | Path | None = None,
     expected_cell_manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """校验一笔 demux generation 的 commit 记录及其全部语义输入。"""
+    """Check a demux generation's commit record and all semantic inputs."""
     value, identities, _run_id, project_sample_id = _load_committed_completion(completion_path)
     completion_file = Path(completion_path).resolve()
     for key in _CONTENT_VERIFIED_KEYS:
@@ -2469,9 +2470,9 @@ def demux_manifest_index(
     run_ids: list[str] | tuple[str, ...],
     *, protocol: str,
 ) -> DemuxIndex:
-    """校验已提交 generation 与当前协议，统一建立 run/cell 索引及通过名单。
+    """Validate a committed generation and current protocol, then build run and cell indexes and the ordered pass list.
 
-    反复展开 DAG 的调用方必须自行负责 memoisation；本模块保持纯校验/索引层，不藏任何状态。
+    DAG expansion callers manage memoization. This module performs stateless validation and indexing.
     """
     state_dir = Path(state_dir).resolve()
     protocol = get_protocol(protocol).name
@@ -2524,12 +2525,12 @@ def read_demux_generation(
     expected_manifest_path: str | Path,
     expected_cell_manifest_path: str | Path,
 ) -> dict[str, Any]:
-    """按结构读取一份已提交代际，供聚合作业消费，不做二次完整性校验。
+    """Read one committed generation for aggregation using structural validation.
 
-    完整性（文件 hash、cell-set digest、FASTQ 存在、manifest↔cell manifest
-    语义）由 DAG 展开期的 ``validate_demux_completion`` 单点负责；本函数只保
-    证结构可解析、声明的身份键一致、引用文件在读取时仍然存在。聚合作业自身
-    消费的行级绑定（cell 归属、route/raw 绑定）仍由调用方执行。
+    DAG expansion validates hashes, cell-set digest, FASTQ presence, and manifest-to-cell semantics
+    through validate_demux_completion. This reader checks parseability, matching declared identities,
+    and file presence. Aggregation callers check row-level bindings such as cell ownership
+    and route and raw-library associations.
     """
     value, identities, _run_id, _project_sample_id = _load_committed_completion(completion_path)
     completion_file = Path(completion_path).resolve()
@@ -2555,7 +2556,7 @@ def resolve_demux_fastq_from_manifest(
     *,
     manifest_index: DemuxIndex,
 ) -> Path:
-    """只从已提交的 manifest 解析 dna_status=Pass 的 DNA FASTQ。"""
+    """Resolve DNA FASTQs only for committed manifest rows with dna_status=Pass."""
     base = Path(str(demux_sample)).name
     key = f"dna_r{int(read_pair)}"
     match = manifest_index.by_cell.get(base)
@@ -2595,7 +2596,7 @@ def write_demux_mqc(
     report: DemuxReport, out_json: str, pipeline_mode: str, route_id: str,
     *, calling_metrics: str = "", structure_metrics: str = "",
 ) -> None:
-    """把 demultiplexing 统计转换为 MultiQC custom content。"""
+    """Convert demultiplexing statistics into MultiQC custom content."""
     rep = report
     policy = get_protocol(pipeline_mode)
     route = get_raw_route(route_id, policy.name)

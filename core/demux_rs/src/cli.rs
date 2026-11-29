@@ -52,7 +52,7 @@ struct PlannedOutput<'a> {
     parents: Vec<(u64, u64)>,
 }
 
-/// 在目标文件系统独占临时目录中模拟尚未存在的命名空间；不创建最终输出。
+/// Probe nonexistent names inside a private temporary directory on the destination filesystem.
 pub(crate) fn validate_prospective_paths(
     directories: &[&Path], files: &[&Path], replaced_root: Option<&Path>,
 ) -> Result<()> {
@@ -63,7 +63,7 @@ pub(crate) fn validate_prospective_paths(
     let mut groups: BTreeMap<(u64, u64), (PathBuf, Vec<(PathBuf, bool)>)> = BTreeMap::new();
     for (directory, paths) in [(true, directories), (false, files)] {
         for path in paths {
-            // 独占根将被删除重建；旧根权限/目录标志/子链接不定义新根的名称语义。
+            // The private root will be replaced. The old root's permissions, flags, and child symlinks cannot define names in the new root.
             let path = if let Some((root, resolved)) = &replacement {
                 resolved.join(path.strip_prefix(root)?)
             } else { resolve_output_path(path)? };
@@ -119,7 +119,7 @@ pub(crate) fn validate_prospective_paths(
             Ok(())
         })();
         let cleanup = (|| -> Result<()> {
-            // 清理只认本次父目录和临时根身份，不按前缀搜索，也不跟随替换后的根。
+            // Clean up only the known parent and temporary root identities. Avoid prefix searches and replacement roots.
             let parent_metadata = fs::symlink_metadata(&parent)?;
             let metadata = fs::symlink_metadata(&probe)?;
             anyhow::ensure!(!parent_metadata.file_type().is_symlink() && !metadata.file_type().is_symlink()
@@ -150,12 +150,12 @@ fn protect_input_entries<'a>(
             Component::ParentDir => { resolved.pop(); },
             Component::Normal(name) => {
                 resolved.push(name);
-                // 目录重置不能删掉输入所经的链接；只保canonical目标会漏掉入口及中间跳。
+                // Preserve every symlink an input traverses. A canonical target alone omits the entry path and intermediate hops.
                 let mut metadata = std::fs::symlink_metadata(&resolved)?;
                 protected.push(ProtectedInput { label, path: resolved.clone(), subtree: false,
                     identity: (metadata.dev(), metadata.ino()) });
                 if metadata.file_type().is_symlink() {
-                    // 沿用文件系统的循环/无效链接拒绝，再逐跳记录实际读取路径。
+                    // Let the filesystem reject loops and invalid links, then record each hop on the actual read path.
                     resolved.canonicalize()?;
                     let target = std::fs::read_link(&resolved)?;
                     let parent = resolved.parent().context("Input symlink has no parent")?;
@@ -171,7 +171,7 @@ fn protect_input_entries<'a>(
     Ok(resolved)
 }
 
-/// 在任何输出创建、清理或截断之前验证整组路径；主流程、stage和evidence共用。
+/// Validate all paths before creating, cleaning, or truncating outputs. Main demux, staging, and evidence use this check.
 pub(crate) fn validate_io_paths(
     inputs: &[(&str, &Path)], directories: &[(&str, &Path)], files: &[(&str, &Path)],
 ) -> Result<()> {
@@ -204,7 +204,7 @@ pub(crate) fn validate_io_paths(
                         "{label} must not be a symlink: {}", path.display());
                     anyhow::ensure!(if directory { metadata.is_dir() } else { metadata.is_file() },
                         "{label} has an invalid output type: {}", path.display());
-                    // Pipeline的report可预先由mktemp创建；不得沿共享inode截断输入或备份。
+                    // The pipeline can reserve the report with mktemp. Protect inputs and backups that share an inode with it.
                     anyhow::ensure!(directory || metadata.nlink() == 1,
                         "{label} must not be hard-linked: {}", path.display());
                 },
@@ -273,14 +273,14 @@ fn input_entries_and_existing_aliases_are_protected_without_mutation() {
     let directory_entry = root.join("reads");
     symlink("Output/reads", &directory_entry).unwrap();
     assert!(validate_io_paths(&[("raw", &directory_entry.join("R1.fastq.gz"))], &[("DNA", &output)], &[]).is_err());
-    // 合法相对链接链及重复经过同一目录链接仍可读，不把再次出现的链接误判为环。
+    // A valid relative symlink chain may traverse the same linked directory repeatedly. Allow it unless it forms a cycle.
     symlink("Raw", root.join("legal")).unwrap();
     let legal = root.join("legal/../legal/R1.fastq.gz");
     let report = root.join("report.json");
     validate_io_paths(&[("raw", &legal)], &[("DNA", &root.join("new"))], &[("report", &report)]).unwrap();
     symlink("cycle", root.join("cycle")).unwrap();
     assert!(validate_io_paths(&[("raw", &root.join("cycle"))], &[], &[("report", &report)]).is_err());
-    // 大小写别名仅在当前文件系统确实支持时检查；其他平台仍执行上面的完整路径用例。
+    // Check case aliases only on filesystems that support them. Run the other path cases on all platforms.
     let raw_alias = root.join("raw");
     if raw_alias.exists() {
         assert!(validate_io_paths(&[("raw", &input)], &[("DNA", &raw_alias)], &[]).is_err());
@@ -332,7 +332,7 @@ fn io_plan_rejects_aliases_without_creating_or_changing_files() {
         &[("report", &output.join("report.json"))]).is_err());
     assert!(validate_io_paths(&inputs, &[], &[("counts", &report), ("metrics", &report)]).is_err());
     assert!(validate_io_paths(&[("spool", raw.as_path())], &[], &[("report", &raw.join("manifest.json"))]).is_err());
-    // Pipeline独占mktemp report和正常独立目录仍合法；校验不提前创建目录或截断文件。
+    // Accept a private mktemp report and independent output directories. Validate before creating or truncating them.
     std::fs::write(&report, b"").unwrap();
     validate_io_paths(&inputs, &[("DNA", &output)], &[("report", &report)]).unwrap();
     assert!(!missing.exists());
@@ -342,23 +342,23 @@ fn io_plan_rejects_aliases_without_creating_or_changing_files() {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(author, version, about = "DNA FASTQ 高通量解复用器")]
+#[command(author, version, about = "High-throughput DNA FASTQ demultiplexer")]
 pub(crate) struct Args {
     #[arg(
         long,
         required_unless_present = "evidence_pairs",
-        help = "R1 FASTQ；可按 lane/chunk 顺序重复传入。"
+        help = "R1 FASTQ files. Repeat in lane or chunk order."
     )]
     pub(crate) r1: Vec<PathBuf>,
 
     #[arg(
         long,
         required_unless_present = "evidence_pairs",
-        help = "R2 FASTQ；数量和顺序必须与 --r1 一一对应。"
+        help = "R2 FASTQ files. Match the number and order of --r1 inputs."
     )]
     pub(crate) r2: Vec<PathBuf>,
 
-    #[arg(long, help = "Droplet 配对暂存目录；该模式的重放与分子证据必需。")]
+    #[arg(long, help = "Directory for staged Droplet read pairs, used for replay and molecule evidence.")]
     pub(crate) droplet_spool: Option<PathBuf>,
 
     #[arg(long, requires_all = ["evidence_output", "droplet_spool"], conflicts_with_all = ["r1", "r2"])]
@@ -368,15 +368,15 @@ pub(crate) struct Args {
 
     #[arg(
         long = "barcode-map",
-        help = "Barcode_Map.csv；必需 DNA_Barcode、PlateID、Cell_Order。"
+        help = "Barcode_Map.csv with DNA_Barcode, PlateID, and Cell_Order columns."
     )]
     pub(crate) barcode_map: Option<PathBuf>,
 
-    #[arg(long = "dna-out-dir", help = "DNA demux FASTQ 输出根目录。")]
+    #[arg(long = "dna-out-dir", help = "Root output directory for demultiplexed DNA FASTQs.")]
     pub(crate) dna_out_dir: Option<PathBuf>,
 
 
-    #[arg(long = "json-report", help = "JSON report 输出路径。")]
+    #[arg(long = "json-report", help = "Path for the JSON report.")]
     pub(crate) json_report: Option<PathBuf>,
 
     #[arg(long = "sample-name", allow_hyphen_values = true, default_value = "")]
@@ -385,7 +385,7 @@ pub(crate) struct Args {
     #[arg(
         long = "min-matched-read-pairs",
         default_value_t = 1,
-        help = "保留 barcode bucket 所需的最少 matched read pairs。"
+        help = "Minimum matched read pairs required to retain a barcode bucket."
     )]
     pub(crate) min_matched_read_pairs: u64,
 
@@ -395,7 +395,7 @@ pub(crate) struct Args {
     #[arg(
         long = "dna-w-spacer-len",
         default_value_t = 0,
-        help = "DNA barcode 与 ME motif 之间固定 spacer 的碱基数。"
+        help = "Number of fixed spacer bases between the DNA barcode and ME motif."
     )]
     pub(crate) dna_w_spacer_len: usize,
 
@@ -403,7 +403,7 @@ pub(crate) struct Args {
         long = "mode",
         value_enum,
         default_value_t = DemuxMode::DnaOnly,
-        help = "dna-only 用于 Cabernet；dna-only-taps 使用普通四碱基 ME。"
+        help = "Use dna-only for Cabernet. Use dna-only-taps for the standard four-base ME motif."
     )]
     pub(crate) mode: DemuxMode,
 }

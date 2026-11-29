@@ -1,4 +1,4 @@
-//! Stage打包与最终配对输出共用的压缩实现；必须进入calling源码身份。
+//! Shared compression for Droplet staging and final paired output. Include it in the calling source fingerprint.
 use anyhow::{Context, Result};
 use libdeflate::{CompressionLvl, Compressor};
 use rayon::prelude::*;

@@ -1,4 +1,4 @@
-//! Stage spool与最终FASTQ共用的有界回写、句柄所有权及失败传播。
+//! Bounded writeback, handle ownership, and failure propagation for staging spools and final FASTQs.
 use crate::{Arc, Context, DemuxMode, JoinHandle, PathBuf, Result};
 use rayon::prelude::*;
 use std::collections::VecDeque;

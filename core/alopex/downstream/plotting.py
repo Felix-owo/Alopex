@@ -1,4 +1,4 @@
-"""准备好数据后的QC绘图、样式与标签；不读取sealed交付或提交科学缓存。"""
+"""Plot prepared QC data and format styles and labels. Callers manage sealed deliveries and scientific caches."""
 from __future__ import annotations
 
 import logging
@@ -96,7 +96,7 @@ class PlotParams:
 
 
 def setup_nature_style() -> None:
-    """应用全部 DNAme QC 图共用的绘图主题。"""
+    """Apply the shared plotting theme for DNA methylation QC."""
     _load_plot_dependencies()
     sns.set_theme(
         style="white",
@@ -161,7 +161,7 @@ def add_panel_letter(ax: matplotlib.axes.Axes, letter: str) -> None:
 
 
 def panel_label(index: int) -> str:
-    """生成不限数量的 Excel 式面板标签：A..Z、AA..AZ、BA…"""
+    """Generate as many Excel-style panel labels as needed, such as A through Z, AA through AZ, and BA onward."""
     if index < 0:
         raise ValueError("panel index must be non-negative")
     value = index + 1
@@ -326,7 +326,7 @@ def add_cloneid_omission_note(
     *,
     y: float,
 ) -> None:
-    """以统一样式标注 CloneID 显示名中被省略的公共部分。"""
+    """Use consistent notation for shared text omitted from CloneID display labels."""
 
     note = cloneid_omission_note(omitted)
     if note:
@@ -380,7 +380,7 @@ def plot_wgbs_qc_panel(
     out_path: Path = None,
     figsize: tuple = (16.5, 15.5),
 ):
-    """绘制各协议的 spike-in 对照与宿主甲基化 QC。"""
+    """Plot spike-in controls and host methylation QC for each protocol."""
     if df.empty:
         return
     _load_plot_dependencies()
@@ -585,7 +585,7 @@ def _final_qc_histogram_bins(values, use_log):
 
 
 def _format_final_qc_xaxis(ax, edges, scale):
-    """对数轴按原始计数的十进数量级定位并标为 1En；log1p 另保留零刻度。"""
+    """Place log ticks at powers of ten and format them as 1En. Keep a separate zero tick on log1p axes."""
     if scale == 'linear':
         ax.set_xscale('linear')
         ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=6))
@@ -618,7 +618,7 @@ def _format_final_qc_xaxis(ax, edges, scale):
             stride = math.ceil((len(ticks) - int(includes_zero)) / (7 - int(includes_zero)))
             ticks = visible_ticks(powers[::stride])
         if not len(ticks):
-            # 窄范围内可能没有整数数量级；用范围中点显示一个真实数值，不能伪标为 1En。
+            # A narrow range may contain no power of ten. Label the midpoint with its actual numeric value.
             ticks = inverse(np.array([np.mean(transformed_limits)]))
 
         def format_tick(value, _):
@@ -632,7 +632,7 @@ def _format_final_qc_xaxis(ax, edges, scale):
         ax.xaxis.set_major_formatter(ticker.FuncFormatter(format_tick))
         ax.xaxis.set_minor_locator(ticker.NullLocator())
         ax.xaxis.set_minor_formatter(ticker.NullFormatter())
-    # 留白按实际横轴的显示空间计算，使零值柱和最大值处的曲线都完整落在图内。
+    # Compute padding in display coordinates so bars at zero and lines at the upper endpoint are fully visible.
     transform = ax.xaxis.get_transform()
     limits = transform.transform(edges[[0, -1]])
     padding = 0.04 * (limits[1] - limits[0])
@@ -655,7 +655,7 @@ def _draw_final_qc_histogram(ax, counts, edges, scale, color, fill_alpha=0.32):
     ax.fill_between(curve_x, curve_y, color=color, alpha=fill_alpha, linewidth=0)
     ax.plot(curve_x, curve_y, color=color, linewidth=1.6)
     _format_final_qc_xaxis(ax, edges, scale)
-    # dataLim 包含此前叠加的全部组；最高柱也要留出顶部空间，不能只按平滑峰设范围。
+    # The data limits include every overlaid group. Leave space above the tallest bar and account for the smoothed peak.
     peak = max(1.0, ax.dataLim.ymax)
     ax.set_ylim(-0.03 * peak, 1.20 * peak)
     ax.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
@@ -671,10 +671,10 @@ def plot_final_qc_dashboard(
     out_path: Path = None,
     figsize: tuple = (16.5, 12),
 ):
-    """绘制所选指标：distribution 叠加各组，per_clone_samples 按组分面。
+    """Plot the requested metrics. The distribution mode overlays groups, and per_clone_samples facets by group.
 
-    distribution 支持单指标或有序列表；per_clone_samples 的多指标由 batch 逐项绘制。
-    位点数使用对数横轴，真实零值保留并使用 signed-log1p；不填补缺失值。
+    Distribution accepts one metric or an ordered list. The batch helper plots multiple per_clone_samples metrics individually.
+    Plot site counts on a log x-axis. Signed log1p retains observed zeros and leaves missing values missing.
     """
     if mode not in ('distribution', 'per_clone_samples'):
         raise ValueError("Unsupported mode. Use 'distribution' or 'per_clone_samples'.")
@@ -796,7 +796,7 @@ def plot_final_qc_dashboard(
                 if len(vals) == 0:
                     continue
                 counts, _ = np.histogram(vals, bins=bin_edges)
-                # 组数多时降低填充遮挡；分箱、计数和平滑算法与分面模式完全相同。
+                # Reduce fill occlusion when many groups are present. Binning, counts, and smoothing match the faceted mode.
                 _draw_final_qc_histogram(
                     ax, counts, bin_edges, scale, color_map.get(display_group, UNKNOWN_COLOR),
                     fill_alpha=0.32 * min(1.0, math.sqrt(2 / len(group_ids))),
@@ -923,16 +923,16 @@ def plot_plate_metric_map(
     clone_color_map: dict = None,
     out_path: Path = None,
 ):
-    """按 CloneID 分面，用同一数值范围绘制各孔实际观测到的 QC 指标。"""
+    """Facet by CloneID and plot the observed QC values for each well on a common scale."""
     def skip_plot(message):
         if out_path is not None:
             Path(out_path).unlink(missing_ok=True)
         print(message)
 
     if not df.empty and metric not in df.columns:
-        raise ValueError(f"QC 表中找不到孔板指标 {metric!r}")
+        raise ValueError(f"QC table has no column for plate metric {metric!r}")
     if df.empty or 'PlateID' not in df.columns or 'CloneID' not in df.columns:
-        skip_plot('当前没有可定位到孔板的细胞，跳过孔板图。')
+        skip_plot('Skipped the plate plot because no cells could be assigned to wells.')
         return
     _load_plot_dependencies()
 
@@ -942,7 +942,7 @@ def plot_plate_metric_map(
     plot_df['CloneID'] = plot_df['CloneID'].map(normalize_clone_id_value)
     plate_id = plot_df['PlateID'].astype('string').str.strip().str.upper()
     if plate_id.fillna('').eq('').all():
-        skip_plot('当前细胞无 PlateID，跳过孔板图。')
+        skip_plot('Skipped the plate plot because all cells are missing PlateID.')
         return
     valid_plate = plate_id.str.fullmatch(r'[A-H](?:[1-9]|1[0-2])', na=False)
     if (~valid_plate).any():
@@ -954,24 +954,24 @@ def plot_plate_metric_map(
             value_label = '<empty>' if pd.isna(value) or not str(value).strip() else str(value)
             examples.append(f'{sample}={value_label}')
         remainder = len(invalid) - len(examples)
-        suffix = f'; 另有 {remainder} 行' if remainder > 0 else ''
+        suffix = f' (+{remainder} more)' if remainder > 0 else ''
         print(
-            f"⚠️ 忽略 {len(invalid)} 行无效 PlateID（应为 A1-H12）："
+            f"Warning: Ignored {len(invalid)} rows with invalid PlateID values (expected A1-H12): "
             f"{'; '.join(examples)}{suffix}"
         )
     plot_df['PlateID'] = plate_id
     plot_df = plot_df.loc[valid_plate & plot_df['CloneID'].notna()].copy()
     if plot_df.empty:
-        skip_plot('没有同时具备有效 PlateID 和 CloneID 的细胞，跳过孔板图。')
+        skip_plot('Skipped the plate plot because no cells have both a valid PlateID and CloneID.')
         return
     try:
         values = pd.to_numeric(plot_df[metric], errors='raise')
     except (ValueError, TypeError) as exc:
-        raise ValueError(f"孔板指标 {metric!r} 含非数值记录") from exc
+        raise ValueError(f"Plate metric {metric!r} contains nonnumeric values") from exc
     plot_df['_plate_metric'] = values
     plot_df = plot_df.loc[np.isfinite(values)].copy()
     if plot_df.empty:
-        skip_plot(f'孔板指标 {metric!r} 没有有限观测值，跳过孔板图。')
+        skip_plot(f'Skipped the plate plot because metric {metric!r} has no finite values.')
         return
     plot_df['row_idx'] = plot_df['PlateID'].str[0].map(row_map)
     plot_df['col_idx'] = plot_df['PlateID'].str[1:].astype(int)
@@ -1078,7 +1078,7 @@ def plot_cpg_signal_composition(
     out_path: Path = None,
     simplify_sample_ids: bool = True,
 ):
-    """绘制 host、lambda、pUC19 与 mtDNA 的 CpG signal 比例。"""
+    """Plot the CpG signal fractions for host, lambda, pUC19, and mitochondrial DNA."""
     if df.empty or 'Sample_ID' not in df.columns or 'CloneID' not in df.columns:
         return
 
@@ -1208,7 +1208,7 @@ def plot_tss_profile(
     clone_color_map: dict = None,
     out_path: Path = None,
 ):
-    """绘制 TSS 甲基化比例与信号数，保留 CSV 身份和浮点精度；无可绘数据时清理旧图。"""
+    """Plot TSS methylation fractions and signal counts with the CSV identities and precision intact. Remove stale plots when there are no observations to display."""
     if isinstance(df_tss, (str, Path)):
         df_tss = pd.read_csv(
             df_tss, converters=dict.fromkeys(("Sample_ID", "CloneID"), str),
@@ -1453,11 +1453,11 @@ def plot_cpg_density(
     out_path: Path = None,
     min_slope_ratio_change: float = CPG_SLOPE_RATIO_MIN_CHANGE,
 ):
-    """展示逐样本 input pairs–unique CpG 散点及密度汇总，分别保存 PDF。
+    """Save separate PDFs for the per-sample input-pair versus unique-CpG scatterplot and its density summary.
 
-    散点保留有限的正 input pairs 与非负 unique sites；汇总仅在异常点
-    实质影响 slope ratio 时共同剔除，不改变散点中的原始计数。
-    每个 CloneID 的过原点拟合线与斜率标注复用 input-pair 汇总的同一次拟合。
+    Keep finite positive input-pair counts and nonnegative unique-site counts in the scatterplot.
+    Exclude outliers from the summary fits only when they materially affect the slope ratio. Preserve the original counts in the scatterplot.
+    Use the same input-pair fits for each CloneID's through-origin trend line and slope label.
     """
     if min_slope_ratio_change < 0:
         raise ValueError('Minimum slope-ratio change must be non-negative')
@@ -1771,7 +1771,7 @@ def plot_pca_batch_effect(
     clone_color_map: dict = None,
     out_path: Path = None,
 ):
-    """仅用指标完整的细胞绘制 QC PCA；保留观测零，注明缺失/非法值排除数。"""
+    """Plot QC PCA for cells with complete metrics. Keep observed zeros and report how many values were missing or invalid."""
     def skip(message: str) -> None:
         if out_path is not None:
             Path(out_path).unlink(missing_ok=True)
@@ -1797,7 +1797,7 @@ def plot_pca_batch_effect(
             skip(f'PCA skipped: fewer than 2 complete cells ({len(plot_df)}/{len(df)}; excluded {excluded}).')
             return
         plot_df['CloneID'] = plot_df['CloneID'].map(normalize_clone_id_value)
-        # 未定义的宿主甲基化率不等于真实0%；不能通过填零改变投影输入。
+        # Keep undefined host methylation rates missing so only observed zeros enter the PCA as zero.
         values = StandardScaler().fit_transform(numeric.loc[complete])
         if np.all(np.var(values, axis=0) <= np.finfo(float).eps):
             skip('No variation: PCA skipped.')
@@ -1851,7 +1851,7 @@ def plot_pca_batch_effect(
         plt.show()
         plt.close(fig)
     else:
-        skip('⚠️ 核心特征不足，无法进行 PCA。')
+        skip('Skipped PCA because there are too few features.')
 
 
 def plot_final_qc_dashboard_batch(
@@ -1865,7 +1865,7 @@ def plot_final_qc_dashboard_batch(
     mode: str = 'per_clone_samples',
     figsize: tuple = (16.5, 12),
 ):
-    """为指标列表生成一个或多个最终 QC 面板。"""
+    """Create final QC panels for the requested list of metrics."""
     metric_list = normalize_metric_list(metrics)
     if not metric_list:
         raise ValueError('No QC metric selected; specify a metric or a nonempty list.')
@@ -1901,48 +1901,153 @@ def plot_final_qc_dashboard_batch(
         )
 
 
-def plot_chromosome_diagnostics(frame, out_path=None, clone_color_map=None):
-    """逐CloneID/主染色体显示覆盖及甲基化；缺覆盖保持空白，不以零制造甲基化。"""
-    setup_nature_style()
-    data = frame.loc[frame['chromosome_class'].eq('host')].copy()
-    if data.empty:
-        if out_path is not None:
-            Path(out_path).unlink(missing_ok=True)
+def plot_reads_ncg_slopes(samples, *, category_key="clone_id", sample_num=30):
+    """Fit per-group nCG against pre-trim read pairs with the MethylTree intercept model."""
+    _load_plot_dependencies()
+    slopes = {}
+    for label, group in samples.groupby(category_key, sort=False, observed=True):
+        pairs = group[["reads", "nCG"]].dropna()
+        if sample_num is not None and len(pairs) > sample_num:
+            pairs = pairs.sample(sample_num, random_state=0)
+        if len(pairs) < 2 or pairs["reads"].nunique() < 2:
+            continue
+        slope, intercept = np.polyfit(pairs["reads"], pairs["nCG"], 1)
+        slopes[label] = slope
+        fig, ax = plt.subplots()
+        ax.scatter(pairs["reads"], pairs["nCG"], alpha=0.6)
+        x = np.array([pairs["reads"].min(), pairs["reads"].max()])
+        ax.plot(x, intercept + slope * x, color=Colors.MEDIAN)
+        correlation = pairs["reads"].corr(pairs["nCG"])
+        title = f"{label} (slope {slope:.4f}, r={correlation:.2f})"
+        ax.set(title=title, xlabel="Input read pairs", ylabel="Covered nuclear CpGs")
+        plt.show()
+        plt.close(fig)
+    result = pd.Series(slopes, dtype=float, name="nCG_per_input_pair").rename_axis(category_key)
+    if not result.empty:
+        fig, ax = plt.subplots()
+        result.plot.bar(ax=ax)
+        ax.set_ylabel("Slope (nCG per input pair)")
+        plt.show()
+        plt.close(fig)
+    return result
+
+
+def plot_methyltree_qc(df_sample, nCG_cutoff=100000, category_key="clone_id"):
+    """Show the coverage, mapping, methylation and spike-in plots from MethylTree QC."""
+    _load_plot_dependencies()
+    if df_sample.empty:
         return
-    data['CloneID'] = data['CloneID'].map(normalize_clone_id_value)
-    chroms = sorted(data.chrom.unique(), key=lambda name: (int(name[3:]) if name[3:].isdigit() else 100 if name == 'chrX' else 101))
-    groups = sorted(data.CloneID.dropna().unique().tolist())
-    label_map, omitted = make_cloneid_diff_labels(groups)
-    if clone_color_map is None:
-        clone_color_map = generate_clone_color_map(groups)
-    grouped = data.groupby(['CloneID', 'chrom'], sort=False)
-    coverage = grouped.observed_sites.median().unstack('chrom').reindex(index=groups, columns=chroms)
-    methylation = grouped.meth_frac.median().unstack('chrom').reindex(index=groups, columns=chroms)
-    valid = grouped.meth_frac.count().unstack('chrom').reindex(index=groups, columns=chroms).fillna(0)
-    fig, axes = plt.subplots(2, 1, figsize=(max(12, len(chroms) * .65), max(9, len(groups) * .7 + 5)), dpi=PlotParams.DPI)
-    coverage_cmap = mcolors.LinearSegmentedColormap.from_list('coverage', ['#EDF5F4', NATURE_BASE_PALETTE[0], '#498A86'])
-    methylation_cmap = mcolors.LinearSegmentedColormap.from_list('methylation', ['#F9EFF2', NATURE_BASE_PALETTE[1], '#C15473'])
-    sns.heatmap(np.log10(coverage + 1), cmap=coverage_cmap, vmin=0, ax=axes[0],
-                linewidths=.5, linecolor='white', cbar_kws={'label': 'log10(Median Sites + 1)'})
-    sns.heatmap(methylation, annot=valid.astype(int), fmt='d', cmap=methylation_cmap,
-                vmin=0, vmax=1, ax=axes[1], linewidths=.5, linecolor='white',
-                annot_kws={'fontsize': FontSizes.LEGEND}, cbar_kws={'label': 'Median Site Fraction'})
-    for i, (ax, title) in enumerate(zip(axes, ['Chromosome Coverage', 'Chromosome Methylation'], strict=True)):
-        format_ax(ax, title=title, xlabel='Chromosome', ylabel='CloneID')
-        ax.set_facecolor('#F2F4F7')
-        ax.set_yticklabels([label_map.get(group, group) for group in groups], rotation=0)
-        ax.set_xticklabels(chroms, rotation=45, ha='right')
-        for tick, group in zip(ax.get_yticklabels(), groups, strict=True):
-            tick.set_color(clone_color_map.get(group, UNKNOWN_COLOR))
-        add_panel_letter(ax, panel_label(i))
-        colorbar = ax.collections[0].colorbar
-        colorbar.ax.tick_params(labelsize=FontSizes.LEGEND, colors=Colors.TICK)
-        colorbar.set_label(colorbar.ax.get_ylabel(), fontsize=FontSizes.LABEL, color=Colors.LABEL)
-    fig.text(.5, .045, 'Medians across cells in each CloneID; numbers: cells with methylation coverage.\n'
-             'Zero sites are retained; grey cells: missing methylation.', ha='center', fontsize=10.2, color=Colors.ANNOT)
-    add_cloneid_omission_note(fig, omitted, y=.015)
-    plt.tight_layout(rect=[0, .075, 1, .98], h_pad=2.8)
-    if out_path is not None:
-        fig.savefig(out_path, bbox_inches='tight')
+
+    mapping = df_sample["Mapping_efficiency"]
+    mapping = mapping[np.isfinite(mapping)].sort_values().reset_index(drop=True)
+    if not mapping.empty:
+        fig, ax = plt.subplots(figsize=(5, 4))
+        ax.scatter(mapping.index, mapping, s=10)
+        ax.set(xlabel="Cell rank", ylabel="Mapping efficiency (%)")
+        fig.tight_layout()
+        plt.show()
+        plt.close(fig)
+
+    groups = list(df_sample.groupby(category_key, sort=False, observed=True))
+    if groups:
+        ncols = min(3, len(groups))
+        nrows = (len(groups) + ncols - 1) // ncols
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 3.5 * nrows), squeeze=False)
+        for i, ((group, rows), ax) in enumerate(zip(groups, axes.flat)):
+            sns.histplot(
+                data=rows, x="nCG", bins=50, log_scale=bool(rows["nCG"].gt(0).all()),
+                color=f"C{i % 10}", ax=ax,
+            )
+            ax.axvline(nCG_cutoff, color="red")
+            ax.set(xlabel="Unique nuclear CpG counts", title=f"{group}\nMean: {rows['nCG'].mean():,.0f}")
+        for ax in axes.flat[len(groups):]:
+            ax.set_visible(False)
+        fig.tight_layout()
+        plt.show()
+        plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(5, 4))
+    sns.histplot(
+        data=df_sample, x="nCG", hue=category_key, bins=50,
+        log_scale=bool(df_sample["nCG"].gt(0).all()), ax=ax,
+    )
+    ax.axvline(nCG_cutoff, color="red")
+    ax.set(xlabel="Unique nuclear CpG counts", title=f"All cells · Mean: {df_sample['nCG'].mean():,.0f}")
+    fig.tight_layout()
     plt.show()
     plt.close(fig)
+
+    hq = df_sample.loc[df_sample["HQ"]]
+    labels = {
+        "met_rate": "Host methylation fraction",
+        "lambda_rate": "Lambda methylation fraction",
+        "chrM_rate": "Mitochondrial methylation fraction",
+        "pUC19_rate": "pUC19 methylation fraction",
+        "CHG_rate": "CHG methylation fraction",
+        "CpG_rate": "CpG methylation fraction",
+        "lambda_nCG": "Covered lambda CpGs",
+        "pUC19_nCG": "Covered pUC19 CpGs",
+        "chr1_reads_ratio": "chr1 share of CpG coverage",
+        "lambda_pUC19_reads_ratio": "Lambda + pUC19 share of CpG coverage",
+    }
+    for metric in ("met_rate", "lambda_rate", "chrM_rate", "pUC19_rate", "CHG_rate"):
+        if metric not in hq:
+            continue
+        measured = hq.loc[np.isfinite(hq[metric])]
+        if measured.empty:
+            continue
+        fig, ax = plt.subplots(figsize=(5, 4))
+        sns.histplot(data=measured, x=metric, hue=category_key, ax=ax)
+        ax.set(xlabel=labels[metric],
+               title=f"HQ cells · Mean {measured[metric].mean():.3f}, median {measured[metric].median():.3f}")
+        fig.tight_layout()
+        plt.show()
+        plt.close(fig)
+
+    pairs = (
+        ("CHG_rate", "CpG_rate"), ("lambda_rate", "pUC19_rate"), ("lambda_rate", "CHG_rate"),
+        ("lambda_rate", "met_rate"), ("pUC19_rate", "met_rate"),
+        ("lambda_nCG", "lambda_rate"), ("pUC19_nCG", "pUC19_rate"),
+    )
+    spike_in = ("chr1_reads_ratio", "lambda_pUC19_reads_ratio")
+    for x, y in (*pairs, spike_in):
+        cells = df_sample if (x, y) == spike_in else hq
+        if x not in cells or y not in cells:
+            continue
+        measured = cells.loc[np.isfinite(cells[x]) & np.isfinite(cells[y])]
+        if measured.empty:
+            continue
+        fig, ax = plt.subplots(figsize=(5, 4))
+        sns.scatterplot(data=measured, x=x, y=y, hue=category_key, ax=ax)
+        ax.set(xlabel=labels[x], ylabel=labels[y])
+        if (x, y) != spike_in:
+            ax.set_title(f"HQ cells · Medians {measured[x].median():.3g}, {measured[y].median():.3g}")
+        fig.tight_layout()
+        plt.show()
+        plt.close(fig)
+
+
+def plot_tss_diagnostics(df_tss, df_sample, category_key="clone_id"):
+    """Plot up to five cell profiles and the distribution of per-cell TSS scores."""
+    _load_plot_dependencies()
+    if not df_tss.empty:
+        sample_key = "sample" if "sample" in df_tss else "Sample_ID"
+        samples = df_tss[sample_key].drop_duplicates().head(5)
+        for sample in samples:
+            profile = df_tss.loc[df_tss[sample_key].eq(sample)]
+            fig, ax = plt.subplots(figsize=(6, 4))
+            sns.scatterplot(data=profile, x="position_coarse", y="meth_frac", ax=ax)
+            ax.set(xlabel="Distance to TSS (bp)", ylabel="Methylation fraction", title=sample)
+            fig.tight_layout()
+            plt.show()
+            plt.close(fig)
+
+    if "TSS_score" in df_sample:
+        scored = df_sample.loc[np.isfinite(df_sample["TSS_score"])]
+        if not scored.empty:
+            fig, ax = plt.subplots(figsize=(6, 4))
+            sns.histplot(data=scored, x="TSS_score", hue=category_key, bins=50, ax=ax)
+            ax.set(xlabel="TSS score", title="Per-cell TSS scores")
+            fig.tight_layout()
+            plt.show()
+            plt.close(fig)

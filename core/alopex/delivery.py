@@ -1,4 +1,4 @@
-"""汇总、MultiQC、snapshot、sealed交付与发布后回收。"""
+"""Summarization, MultiQC, snapshots, sealed delivery, and post-publication cleanup."""
 from __future__ import annotations
 
 import stat
@@ -69,7 +69,6 @@ from .io import (
     _make_tree_read_only,
     _read_json,
     _remove_path,
-    _remove_stage,
     _safe_relative,
     _utc_now,
     atomic_write_bytes,
@@ -103,7 +102,7 @@ from .science import (
 )
 
 
-# 汇总与交付：逐细胞结果和报告
+# Summarization and delivery of per-cell results and reports
 
 def _write_pair_level_multiqc(rows: list[dict[str, object]], out_json: Path) -> None:
     data: dict[str, dict[str, object]] = {}
@@ -210,7 +209,7 @@ def _write_cutadapt_multiqc(rows: list[dict[str, object]], out_json: Path) -> No
 
 @dataclass(frozen=True)
 class FinalManifestOptions:
-    """保存已校验的汇总选项，不再次读取项目的可变配置。"""
+    """Retain validated summary options from one read of the project configuration."""
 
     backend: str
     cpg_coordinate_base: int
@@ -220,7 +219,7 @@ class FinalManifestOptions:
 
 @dataclass(frozen=True)
 class CellMetricJob:
-    """向汇总 worker 传递当前 cell 的身份、路径和选项；只包含可序列化数据。"""
+    """Pass a cell's identity, paths, and options to its summary worker as serializable data."""
 
     cell_id: str
     protocol: str
@@ -234,7 +233,7 @@ class CellMetricJob:
 
 @dataclass(frozen=True)
 class NativeCellMetrics:
-    """保留原生指标口径，并用独立 read-pair 计数连接公共汇总。"""
+    """Keep native metric definitions and join the shared summary using separate read-pair counts."""
 
     accepted_pairs: int
     rejected_pairs: int
@@ -243,7 +242,7 @@ class NativeCellMetrics:
     fields: dict[str, object]
 
     def manifest_fields(self) -> dict[str, object]:
-        """展开 pair 漏斗与原生指标，不把 read 或 UMI 指标换成 pair 口径。"""
+        """Expand the pair funnel and native metrics while preserving read and UMI units."""
         return {**self.fields, "backend_accepted_pairs": self.accepted_pairs,
                 "backend_rejected_pairs": self.rejected_pairs,
                 "duplicate_pairs": self.duplicate_pairs, "postdedup_pairs": self.postdedup_pairs}
@@ -262,10 +261,10 @@ def write_final_sample_manifest(
     cutadapt_qc_multiqc_json: str | None = None,
     workers: int = 1,
 ) -> None:
-    """把已提交的 demux 身份与已启用的 per-cell 结果产物连接成最终 manifest。
+    """Join committed demux identities with enabled per-cell artifacts into the final manifest.
 
-    编排五个纯阶段：选项解析 → 期望 route 规划 → 已提交代际合并 →
-    per-cell 指标核算 → 排序与落盘；阶段之间只通过显式参数传递数据。
+    Orchestrate five stages that parse options, plan expected routes, merge committed generations,
+    calculate per-cell metrics, and sort and write the results. Stages exchange data through explicit arguments.
     """
     intermediate = Path(intermediate_dir)
     demux_state = intermediate / "demux" / "state"
@@ -483,10 +482,10 @@ def _taps_cell_metrics(
         raise ValueError("TAPS pair funnel does not close")
     if sum(qc[k] for k in ("unmapped_pairs", "discordant_pairs", "quality_rejected_pairs")) != rejected:
         raise ValueError("TAPS rejection categories do not close")
-    # secondary 和 supplementary 可以重叠。保留的 pair 至少有一条非重复比对。
+    # Secondary and supplementary categories may overlap. Each retained pair has at least one nonduplicate alignment.
     nonprimary = qc["bam_records"] - qc["bam_primary_records"]
     secondary, supplementary = qc["bam_secondary_records"], qc["bam_supplementary_records"]
-    # 接受或 discordant 的 pair 至少一端已比对，quality_rejected 的两端均已比对。
+    # Accepted and discordant pairs have at least one mapped mate. Both mates are mapped for quality-rejected pairs.
     both_unmapped = 2 * qc["unmapped_pairs"]
     max_unmapped = both_unmapped + accepted + qc["discordant_pairs"] + nonprimary
     if (not max(secondary, supplementary) <= nonprimary <= secondary + supplementary
@@ -553,7 +552,7 @@ def _biscuit_cell_metrics(
     primary_mapped = 2 * (both - native["Dup_Both"]) + single - duplicate_single
     extra_mapped = mapping["optimally_aligned_reads"] + mapping["suboptimally_aligned_reads"] - primary_mapped
     extra_unmapped = mapping["unaligned_native_reads"] - 2 * pairs["unmapped_pairs"]
-    # 去重前的 primary 总数给出实际存在的未比对 mate 数。仅重复的单端模板可能带走其中一条。
+    # Pre-dedup primary totals show how many unmapped mates existed. Removing a duplicated single-end template can remove one of them.
     mates = native["Primary_Reads"] - 2 * (both + pairs["unmapped_pairs"]) - single
     min_mates = max(0, mates - duplicate_single)
     max_mates = min(mates, single - duplicate_single)
@@ -803,7 +802,7 @@ def _emit_final_tsv(
 
 
 def should_skip_biscuit_dup_report(report_path: str) -> str | None:
-    """返回 BISCUIT duplicate 报告不适合进入 MultiQC 的原因；安全时返回 None。"""
+    """Explain why a BISCUIT duplicate report is unsuitable for MultiQC, or return None if it can be included."""
     path = Path(report_path)
     try:
         text = path.read_text(errors="replace")
@@ -867,7 +866,7 @@ def _is_multiqc_source_candidate(path: Path) -> bool:
 
 
     parts = path.parts
-    # 细胞 ID 可含点号；不能把 ID 内部的点号当作报告的复合格式后缀而静默丢弃。
+    # Cell IDs may contain dots. Keep internal dots when removing compound report suffixes.
     if tuple(parts[-4:-2]) == ("biscuit", "qc") and path.suffix in {
         ".txt", ".json", ".tsv", ".csv"
     }:
@@ -887,9 +886,9 @@ def _iter_explicit_multiqc_files(inputs: Iterable[str | Path]) -> Iterable[Path]
 
 
 def prefetch_multiqc_native_libraries(prefix: Path) -> tuple[int, int]:
-    """有界预读当前 MultiQC 的解释器与 Polars 映像，缓解 Lustre 冷页映射等待。
+    """Prefetch bounded ranges of the current MultiQC interpreter and Polars image to reduce cold-page waits on Lustre.
 
-    不改环境或库的选择；预读失败仅告警，原生 MultiQC 的退出码仍决定规则成败。
+    Leave environment and library selection to the native process. Warn on prefetch failure and use the native MultiQC exit code.
     """
     seen: set[tuple[int, int]] = set()
     files, read_bytes = 0, 0
@@ -898,7 +897,7 @@ def prefetch_multiqc_native_libraries(prefix: Path) -> tuple[int, int]:
         "lib/python*/site-packages/polars/*.so",
         "lib/libpython*.so*",
         "lib/libpython*.dylib",
-        # 解释器也可能在加载 Polars 前阻塞；最后读取，使其在 exec 前保持热页。
+        # Interpreter startup can stall before loading Polars. Read the interpreter last to keep its pages warm until exec.
         "bin/python",
     ):
         for library in sorted(prefix.glob(pattern)):
@@ -915,12 +914,12 @@ def prefetch_multiqc_native_libraries(prefix: Path) -> tuple[int, int]:
                         read_bytes += len(block)
                 files += 1
             except OSError as exc:
-                logger.warning("MultiQC 原生库预读失败，继续由原生工具校验环境：%s: %s", library, exc)
+                logger.warning("Could not prefetch a MultiQC library. MultiQC will still check its environment: %s: %s", library, exc)
     return files, read_bytes
 
 
 def run_multiqc_report(file_list: Path, config_file: Path, output_dir: Path, comment: str) -> int:
-    """在独立 backend 进程内，仅以原生默认值及 Pipeline 显式配置生成报告。"""
+    """Run MultiQC in a separate backend process with native defaults and explicit pipeline configuration only."""
     import multiqc
     from multiqc.core.update_config import ClConfig
 
@@ -929,14 +928,14 @@ def run_multiqc_report(file_list: Path, config_file: Path, output_dir: Path, com
             or any(not isinstance(path, str) or not path for path in sources)):
         raise ValueError("MultiQC source list must be a nonempty JSON array of paths")
 
-    # 原生 CLI 无禁用隐式配置的选项；其递归合并还会保留外部改名、过滤和
-    # custom_data 设置。只隔离加载入口，不改 HOME、包文件或原生解析/退出行为。
+    # The native CLI implicitly loads and recursively merges user renaming, filtering, and custom_data settings.
+    # Isolate that configuration entry point while preserving HOME, installed files, and native parsing and exit behavior.
     find_user_files = multiqc.config.find_user_files
     multiqc.config.find_user_files = lambda: None
     try:
         result = multiqc.run(
-            # 原生逐行清单无法表示含换行的路径；positional API 又会做glob。
-            # JSON保留路径字符，逐个转义后交原生搜索，防止误纳入同名诱饵。
+            # The line-oriented list cannot represent newline characters, and positional inputs are subject to globbing.
+            # Preserve literal characters in JSON and escape each entry before native discovery to exclude same-name decoys.
             *(glob.escape(path) for path in sources),
             cfg=ClConfig(
                 config_files=[config_file.resolve(strict=True)],
@@ -945,8 +944,8 @@ def run_multiqc_report(file_list: Path, config_file: Path, output_dir: Path, com
             ),
             interactive=False,
         )
-        # 原生进程在其他模块成功时可返回 0，即使 BISCUIT 模块已抛错。
-        # 只有已送入报告的非空 MAPQ 分布才要求该模块出现。
+        # MultiQC may return 0 if other modules succeed, even after a BISCUIT exception.
+        # Require the BISCUIT module only when the report received a nonempty MAPQ distribution.
         if (result.sys_exit_code == 0 and any(path.endswith("_mapq_table.txt") for path in sources)
                 and "biscuit" not in multiqc.list_modules()):
             raise RuntimeError("MultiQC did not render the declared BISCUIT MAPQ data")
@@ -959,7 +958,7 @@ def write_multiqc_file_list(
     inputs: Iterable[str | Path],
     out_list: str,
 ) -> tuple[int, list[str]]:
-    """写出报告进程消费的唯一 JSON 源列表，保留路径字符及完整 DAG 依赖。"""
+    """Write the sole JSON source list consumed by the report, preserving literal paths and the complete DAG dependencies."""
     unique_sources: dict[str, Path] = {}
     skipped: list[str] = []
     for candidate in _iter_explicit_multiqc_files(inputs):
@@ -990,14 +989,14 @@ def write_multiqc_file_list(
 
 
 def select_multiqc_samples(samples: Iterable[str]) -> list[str]:
-    """按细胞 ID 的 SHA256 固定选取最多 1000 个细胞，不依赖输入顺序或 Python 随机种子。"""
+    """Select at most 1,000 cells by SHA-256 of cell ID, independently of input order and Python's random seed."""
     ranked = sorted(set(samples), key=lambda sample: (hashlib.sha256(sample.encode("utf-8")).digest(), sample))
     return sorted(ranked[:MULTIQC_MAX_CELLS])
 
 
 def _check_multiqc_native_reports(paths: Sequence[Path], selected_mates: Mapping[str, tuple[str, str]],
                                   protocol: str) -> dict[str, dict[str, tuple[int, int] | int]]:
-    """核对选中细胞的报告，返回逐 context 的读段观测数供 M-bias 对账。"""
+    """Validate selected cell reports and return per-context read observations for M-bias reconciliation."""
     suffixes = ("_PE_report.txt", ".deduplication_report.txt", "_splitting_report.txt")
     native = {}
     read_counts = {}
@@ -1053,7 +1052,7 @@ def _check_multiqc_native_reports(paths: Sequence[Path], selected_mates: Mapping
 
 def _multiqc_mbias_source(path: Path, out_dir: Path, protocol: str,
                           expected: Mapping[str, tuple[int, int] | int]) -> Path:
-    """验证双端逐周期计数，给 MultiQC 的缺失百分比保留独立的一列。"""
+    """Validate per-cycle counts for both ends and preserve a separate MultiQC column for missing percentages."""
     text = path.read_text(encoding="utf-8")
     blocks = text.strip("\n").split("\n\n")
     droplet = protocol in DD_PROTOCOLS
@@ -1076,7 +1075,7 @@ def _multiqc_mbias_source(path: Path, out_dir: Path, protocol: str,
                 cycle, m, u, n = map(_native_count, (pos, methyl, unmethyl, coverage))
             except ValueError as exc:
                 raise ValueError(f"Invalid M-bias data in {path}: {line!r}") from exc
-            # Droplet 仅写有观察的周期。Bismark 写完整的 1-based 序列，零覆盖百分比留空。
+            # Droplet writes only observed cycles. Bismark writes the full 1-based series with blank percentages for zero coverage.
             if cycle <= previous or (not droplet and cycle != previous + 1):
                 raise ValueError(f"Invalid M-bias cycle in {path}: {line!r}")
             display = format(100.0 * m / n, ".8f" if droplet else ".2f") if n else ""
@@ -1090,7 +1089,7 @@ def _multiqc_mbias_source(path: Path, out_dir: Path, protocol: str,
     observed = {context: sum(values) if droplet else tuple(values) for context, values in totals.items()}
     if len(sections) != 6 or observed != expected:
         raise ValueError(f"M-bias read observations disagree with the cell report: {path}")
-    # MultiQC 的空白分词会把末列的 coverage=0 读成甲基化 0%。显式 NaN 在图中写为 null。
+    # MultiQC's whitespace splitting could mistake final-column coverage 0 for 0% methylation. Encode explicit NaN as null in the plot.
     projection = re.sub(r"\t\t(0+)$", r"\tnan\t\1", text, flags=re.MULTILINE)
     if projection != text:
         path = out_dir / "mbias" / path.name
@@ -1102,18 +1101,18 @@ def prepare_sampled_multiqc_sources(
     inputs: Iterable[str | Path], selected_mates: Mapping[str, tuple[str, str]], total_cells: int,
     out_dir: Path, *, protocol: str,
 ) -> tuple[list[str], str]:
-    """统一展示子集及 Bismark 报告后缀；原生源须已按集合选定，不修改任何源文件。"""
+    """Align displayed subsets and Bismark report suffixes. Use the already selected source set and leave the source files intact."""
     selected = selected_mates.keys()
     sampled = total_cells > len(selected)
     paths = [Path(raw) for raw in inputs]
     read_counts = _check_multiqc_native_reports(paths, selected_mates, protocol)
     out_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(out_dir / "multiqc_config.json", {
+    report_config = {
         "fn_clean_trim": [],
-        # Cutadapt 对路径内任意连字符的 stdin 误判会退回共用 scratch basename。
-        # 显式使用本 Pipeline 的细胞报告名，且只去掉各模块的末尾工件后缀；
-        # MultiQC 默认的中间子串截断也会破坏合法细胞身份和 custom table 的关联。
-        # BISCUIT 会重复清名；每次从原报告名开始，避免再次截断 ID 自身的同名结尾。
+        # Cutadapt can mistake a hyphen anywhere in a path for stdin and fall back to a shared scratch basename.
+        # Use the pipeline's cell report names explicitly and remove only trailing artifact suffixes for each module.
+        # MultiQC's default substring trimming can also break the association between valid cell IDs and custom tables.
+        # BISCUIT applies repeated name cleaning. Start with the original report name each time so suffixes inside IDs remain intact.
         "use_filename_as_sample_name": ["cutadapt", "biscuit"],
         "section_comments": {"biscuit-mapping-overview":
             "BISCUIT counts each post-dedup alignment record with SAM flag 0x100 clear. "
@@ -1127,7 +1126,14 @@ def prepare_sampled_multiqc_sources(
             "type": "regex", "module": "biscuit",
             "pattern": r"_(?:" + "|".join(map(re.escape, MULTIQC_BISCUIT_SOURCE_SUFFIXES)) + r")$",
         }],
-    })
+    }
+    if policy := DD_CONSENSUS.get(protocol):
+        # Override the display text without modifying the validated consensus receipts.
+        report_config["custom_data"] = {f"alopex_droplet_{policy.tag}_consensus": {
+            "description": f"Per-cell consensus at each cytosine uses {policy.source} tags. "
+                           "M-bias counts read bases before consensus.",
+        }}
+    atomic_write_json(out_dir / "multiqc_config.json", report_config)
     sources = []
     for path in paths:
         if path.name.endswith(".M-bias.txt"):
@@ -1140,11 +1146,11 @@ def prepare_sampled_multiqc_sources(
             counts = _biscuit_mapq_counts(path, table)
             total = sum(counts.values())
             if total == 0:
-                # 原生 MultiQC 用记录总数计算比率，空细胞仍在 Alopex 的逐细胞表中。
+                # Native MultiQC derives rates from record totals. Empty cells remain in the Alopex per-cell table.
                 continue
             if total == counts["unmapped"] or "," in table:
-                # 原生绘图会将每个 MAPQ 桶除以 mapped 数，且只接受无千分位的整数。
-                # 临时展示表保留实际桶计数与样本名，科学输入始终是完整原表。
+                # The native plot divides each MAPQ bin by mapped count and accepts only integers without thousands separators.
+                # Keep the bin counts and names in the temporary display table. Scientific analysis uses the complete original table.
                 path = out_dir / "biscuit" / "qc" / path.parent.name / path.name
                 rows = [f"{key}\t{value}\n" for key, value in counts.items() if value]
                 atomic_write_bytes(path, ("BISCUITqc Mapping Quality Table\nMapQ\tCount\n" + "".join(rows)).encode())
@@ -1155,17 +1161,18 @@ def prepare_sampled_multiqc_sources(
                 payload["data"] = {sample: values for sample, values in data.items() if sample in selected}
                 payload["description"] = (
                     str(payload.get("description", ""))
-                    + " 细胞表仅展示本报告抽样集合；文库级 Run summary 仍为全库计数。"
+                    + " The cell table shows the sampled cells. The library-level Run summary counts the entire library."
                 )
                 projected = out_dir / (hashlib.sha256(str(path).encode("utf-8")).hexdigest() + "_mqc.json")
                 atomic_write_json(projected, payload)
                 path = projected
         sources.append(str(path))
     scope = (
-        f"MultiQC 逐细胞质控范围：{len(selected):,} / {total_cells:,} 个活跃 DNA 细胞。"
-        + ("超过 1,000 个细胞时，按细胞 ID 的 SHA256 固定抽样 1,000 个；各逐细胞模块使用同一集合。"
-           if sampled else "未抽样，保留全部细胞的质控输入。")
-        + "文库级解复用概要使用全库计数。完整科学结果和最终 sample manifest 保留全部细胞。"
+        f"MultiQC per-cell QC covers {len(selected):,} / {total_cells:,} active DNA cells. "
+        + ("Above 1,000 active cells, all per-cell modules use the same 1,000 cells selected by SHA256 of cell ID. "
+           if sampled else "QC includes every active cell. ")
+        + "The library-level demultiplexing summary counts the entire library. "
+          "The complete results and final sample manifest retain all cells."
     )
     return sources, scope
 
@@ -1173,7 +1180,7 @@ def prepare_sampled_multiqc_sources(
 def prepare_high_cph_multiqc_sources(
     inputs: Iterable[str | Path], out_json: Path, *, backend: str, protocol: str,
 ) -> list[str]:
-    """从保留的过滤摘要重建已清理的展示 JSON，避免报告重建回溯科学规则。"""
+    """Regenerate removed display JSON from retained filter summaries without rerunning scientific rules."""
     sources: list[str] = []
     aggregate: dict[str, object] = {
         "id": "dna_pipeline_high_cph_rebuilt", "section_name": "High-CpH Read Assessment",
@@ -1202,7 +1209,7 @@ def prepare_high_cph_multiqc_sources(
     return sources
 
 
-# 汇总与交付：运行快照和持锁发布
+# Summarization and delivery of snapshots under a publication lock
 
 SNAPSHOT_SCHEMA_VERSION = 11
 
@@ -1364,7 +1371,7 @@ def verify_run_snapshot_inputs(basis: Mapping) -> None:
 
 
 def _observe_snapshot_input(path: Path) -> tuple[bytes, dict[str, object]]:
-    """一次读取小型运行输入；科学解析和内容身份必须使用同一份字节。"""
+    """Read each small run input once and use those same bytes for parsing and content identity."""
     before = path.stat()
     content = path.read_bytes()
     after = path.stat()
@@ -1512,7 +1519,7 @@ def create_run_snapshot(
     rastair_env: str | Path,
     allow_external_config: bool = False,
 ) -> Path:
-    """按本次 run basis 创建或复用唯一不可变的启动 snapshot。"""
+    """Create or reuse the unique immutable launch snapshot for this run basis."""
     pipeline = Path(pipeline_root).expanduser().resolve()
     project = Path(project_dir).expanduser().resolve()
     config = Path(config_path).expanduser().resolve()
@@ -1571,11 +1578,11 @@ def create_run_snapshot(
         except OSError:
             if not manifest.is_file():
                 raise
-            _remove_stage(stage)
+            _remove_path(stage)
         load_run_snapshot(manifest)
         return manifest
     except Exception:
-        _remove_stage(stage)
+        _remove_path(stage)
         raise
 
 
@@ -1612,7 +1619,7 @@ def _validate_input_copy(snapshot_root: Path, record: object, expected: object, 
 
 
 def load_run_snapshot(path: str | Path) -> Mapping[str, object]:
-    """加载并校验该唯一不可变 snapshot 及其小型输入副本。"""
+    """Load and validate the immutable snapshot and small input copies."""
     manifest = Path(path).expanduser().resolve()
     payload = load_run_snapshot_basis(manifest)
     project = payload["basis"].get("project")
@@ -1659,7 +1666,7 @@ def _check_result_directories(root: Path, relative: Path, *, label: str) -> None
 
 
 def _staged_file_state(observed: os.stat_result, *, include_ctime: bool = False) -> dict[str, int]:
-    """ctime 用于暂存复验，不进入公开交付身份。"""
+    """Use ctime to recheck staging. Public delivery identity is content-based."""
     state = {"device": observed.st_dev, "inode": observed.st_ino,
              "size_bytes": observed.st_size, "mtime_ns": observed.st_mtime_ns}
     if include_ctime:
@@ -1668,7 +1675,7 @@ def _staged_file_state(observed: os.stat_result, *, include_ctime: bool = False)
 
 
 def output_file_state(observed: os.stat_result) -> tuple[int, ...]:
-    """供交付和下游复验同一个已核验的普通文件。"""
+    """Recheck one previously validated regular file for delivery or downstream use."""
     return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns
 
 
@@ -1678,7 +1685,7 @@ def _output_state_digest(record: Mapping[str, object], state: tuple[int, ...]) -
 
 @lru_cache(maxsize=8192)
 def _published_content_hash(path: Path, state: tuple[int, ...]) -> str:
-    """跨机器或文件状态变化后读实际字节，同一进程可复用已核验的状态。"""
+    """Reread the bytes after a change in machine or file state. One process can reuse a previously verified state."""
     if output_file_state(path.lstat()) != state:
         raise ValueError(f"published delivery output changed before hashing: {path}")
     digest = sha256_file(path)
@@ -1687,14 +1694,30 @@ def _published_content_hash(path: Path, state: tuple[int, ...]) -> str:
     return digest
 
 
-def _staged_output_inventory(results: Path) -> list[dict[str, object]]:
+def _staged_regular_file(path: Path) -> os.stat_result:
+    try:
+        observed = path.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"declared staged result is missing: {path}") from exc
+    if not stat.S_ISREG(observed.st_mode):
+        raise ValueError(f"staged result must be a regular file without symlinks: {path}")
+    return observed
+
+
+def _staged_output_inventory(results: Path, *, previous: Mapping[str, object]) -> list[dict[str, object]]:
+    old_outputs = previous.get("outputs")
+    hashes = {}
+    if isinstance(old_outputs, list):
+        hashes = {item["path"]: item.get("sha256") for item in old_outputs
+                  if isinstance(item, Mapping) and isinstance(item.get("path"), str)}
+    delivery = previous.get("delivery")
+    digests = delivery.get("output_state_sha256") if isinstance(delivery, Mapping) else None
+    public = results.parent.parent / "03_results"
     manifest = Path("QC_Results/sample_manifest.tsv")
     declared = {manifest, Path("QC_Results/multiqc_report.html")}
     _check_result_directories(results, manifest, label="staged delivery")
-    if (results / manifest).is_symlink():
-        raise ValueError(f"staged result may not be a symlink: {results / manifest}")
-    manifest_state = _staged_file_state((results / manifest).stat(), include_ctime=True)
     manifest_path = results / manifest
+    manifest_state = _staged_file_state(_staged_regular_file(manifest_path), include_ctime=True)
     with manifest_path.open(encoding="utf-8", newline="") as handle:
         rows = _iter_delimited_rows(handle, manifest_path, delimiter="\t")
         line, fields = next(rows, (1, []))
@@ -1734,29 +1757,39 @@ def _staged_output_inventory(results: Path) -> list[dict[str, object]]:
     for relative in sorted(declared):
         _check_result_directories(results, relative, label="staged delivery")
         path = results / relative
-        if path.is_symlink():
-            raise ValueError(f"staged result may not be a symlink: {path}")
-        if not path.is_file():
-            raise FileNotFoundError(f"declared staged result is missing: {path}")
-        state = _staged_file_state(path.stat(), include_ctime=True)
+        observed = _staged_regular_file(path)
+        state = _staged_file_state(observed, include_ctime=True)
         if relative == manifest and state != manifest_state:
             raise ValueError(f"staged manifest changed during inventory: {path}")
+        name = relative.as_posix()
         digest = sha256_file(path)
-        if _staged_file_state(path.stat(), include_ctime=True) != state:
+        if _staged_file_state(path.lstat(), include_ctime=True) != state:
             raise ValueError(f"staged output changed while hashing: {path}")
-        records.append(
-            {
-                "path": relative.as_posix(),
-                "size_bytes": state["size_bytes"],
-                "sha256": digest,
-                "stage_identity": state,
-            }
-        )
+        receipt = {"path": name, "size_bytes": state["size_bytes"], "sha256": digest, "stage_identity": state}
+        # A second link can represent already published bytes whose original digest must survive retries.
+        if observed.st_nlink > 1 and hashes.get(name) != digest:
+            _check_result_directories(public, relative, label="published delivery")
+            published = public / relative
+            try:
+                current = published.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if os.path.samestat(observed, current):
+                    state_verified = (isinstance(digests, Mapping)
+                                      and digests.get(name) == _output_state_digest(receipt, output_file_state(current)))
+                    if not state_verified:
+                        problem = ("shares changed published content" if name in hashes
+                                   else "is shared with publication without a verified hash")
+                        raise ValueError(
+                            f"staged output {problem}: {published}. Restore the verified bytes and receipt or rerun its producer."
+                        )
+        records.append(receipt)
     return records
 
 
 class _StagedOutputChanged(ValueError):
-    """当前暂存文件与已记录的 ready 身份不符。"""
+    """The current staged files differ from the recorded ready identity."""
 
 
 def _validate_inventory(
@@ -1805,10 +1838,10 @@ def _validate_inventory(
                 sha256_file(path) != raw["sha256"]
                 or _staged_file_state(path.lstat(), include_ctime=True) != actual
             )):
-                # 保留已知的原哈希。仅重建 ready 会把未验证的修改当作原产物。
+                # Retain the known original digests. Rebuilding the ready marker alone could approve unverified modifications.
                 raise ValueError(f"staged output content changed: {path}; restore verified output or rerun its producer")
             if {key: value for key, value in state.items() if key != "ctime_ns"} != _staged_file_state(observed):
-                # 先核完整清单。其他文件若已损坏，必须保留 ready 中的原哈希。
+                # Verify the complete inventory first and retain the original digests in the ready record for any other damaged files.
                 restored_path = path
             record["stage_identity"] = actual
         else:
@@ -1826,40 +1859,19 @@ def _validate_inventory(
     return validated
 
 
-def _check_shared_published_outputs(project: Path, ready: Path, outputs: list[dict[str, object]]) -> None:
-    """公开路径仍与暂存共享 inode 时，完整或中断交付的凭证仍能核对原字节。"""
+def _previous_delivery_receipt(project: Path, ready: Path) -> Mapping[str, object]:
+    """Read the completed inventory or the retained receipt from interrupted publication."""
     try:
         previous = load_run_manifest(project, validate_outputs=False)
     except (FileNotFoundError, ValueError):
-        previous = {}
-    if previous.get("status") != "complete":
-        try:
-            previous = load_delivery_ready(ready, validate_staged=False)
-        except (FileNotFoundError, ValueError):
-            return
-    if not isinstance(previous.get("outputs"), list):
-        return
-    hashes = {item["path"]: item.get("sha256") for item in previous["outputs"]
-              if isinstance(item, Mapping) and isinstance(item.get("path"), str)}
-    delivery = previous.get("delivery")
-    digests = delivery.get("output_state_sha256") if isinstance(delivery, Mapping) else None
-    for record in outputs:
-        name = record["path"]
-        if name not in hashes or hashes[name] == record["sha256"]:
-            continue
-        public = project / "03_results" / name
-        try:
-            published = public.lstat()
-        except FileNotFoundError:
-            continue
-        state = record["stage_identity"]
-        if (published.st_dev, published.st_ino) == (state["device"], state["inode"]):
-            # 内容栏损坏时，仍可用原凭证中的独立状态摘要核对这次实际读出的哈希。
-            if (isinstance(digests, Mapping)
-                    and digests.get(name) == _output_state_digest(record, output_file_state(published))):
-                continue
-            raise ValueError(f"staged output shares changed published content: {public}; "
-                             "restore the verified bytes or rerun its producer before publishing")
+        pass
+    else:
+        if previous.get("status") == "complete":
+            return previous
+    try:
+        return load_delivery_ready(ready, validate_staged=False)
+    except (FileNotFoundError, ValueError):
+        return {}
 
 
 def write_delivery_ready(
@@ -1868,10 +1880,10 @@ def write_delivery_ready(
     staged_results_dir: str | Path,
     run_snapshot_path: str | Path,
 ) -> Path:
-    """按最终 sample manifest 声明的 CpG/SNP 与固定 QC 产物生成一次 inventory。
+    """Build one inventory from the CpG and SNP files and fixed QC artifacts declared in the final sample manifest.
 
-    未声明的 stable stage 文件不进入本次发布；只保存 sealed inventory 与 run snapshot 的绑定，
-    结构上固定的路径（稳定 stage、公开目录）不落盘。
+    Publish only declared staging files. Record the binding between sealed inventory and run snapshot,
+    with fixed staging and public paths implied by the project layout.
     """
     output = Path(out_json).expanduser().resolve()
     stage_input = Path(staged_results_dir).expanduser().absolute()
@@ -1900,8 +1912,7 @@ def write_delivery_ready(
     if snapshot.get("snapshot_id") != delivery_id:
         raise ValueError("delivery generation must use the run snapshot id")
 
-    outputs = _staged_output_inventory(stage_results)
-    _check_shared_published_outputs(project, output, outputs)
+    outputs = _staged_output_inventory(stage_results, previous=_previous_delivery_receipt(project, output))
     payload: dict[str, object] = {
         "schema_version": DELIVERY_READY_SCHEMA_VERSION,
         "delivery_id": delivery_id,
@@ -1918,6 +1929,8 @@ def load_delivery_ready(
     path: str | Path, *, validate_staged: bool = True
 ) -> dict[str, object]:
     manifest = Path(path).expanduser().resolve()
+    if not stat.S_ISREG(manifest.stat().st_mode):
+        raise ValueError(f"Delivery-ready receipt must be a regular file: {manifest}")
     payload = _read_json(manifest, "delivery-ready")
     if payload.get("schema_version") != DELIVERY_READY_SCHEMA_VERSION:
         raise ValueError(f"unsupported delivery-ready schema: {manifest}")
@@ -1939,9 +1952,16 @@ def _manifest_path(project: Path) -> Path:
     return project / "03_results" / "run_manifest.json"
 
 
-def run_manifest_state(path: Path) -> tuple[int, ...]:
-    """有效文件链接同时绑定入口和目标，目标须为普通交付文件。"""
+def _run_manifest_entry(path: Path) -> os.stat_result:
     entry = path.lstat()
+    if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)):
+        raise ValueError(f"Delivery manifest must be a regular file or symlink: {path}")
+    return entry
+
+
+def run_manifest_state(path: Path) -> tuple[int, ...]:
+    """Bind both the entry and target of a valid file symlink. The target must be a regular delivery file."""
+    entry = _run_manifest_entry(path)
     if stat.S_ISLNK(entry.st_mode):
         target = path.stat()
         state = output_file_state(entry) + output_file_state(target)
@@ -1953,13 +1973,25 @@ def run_manifest_state(path: Path) -> tuple[int, ...]:
     return state
 
 
-def verified_published_output_states(project: Path, manifest: Mapping) -> dict[str, tuple[int, ...]]:
-    """逐项核交付内容，返回实际核过的状态供读取者绑定至提交。"""
+def verified_published_output_states(
+    project: Path, manifest: Mapping, *, paths: Collection[str] | None = None,
+) -> dict[str, tuple[int, ...]]:
+    """Verify all or the selected delivery items and return their observed file states."""
     delivery = manifest.get("delivery")
     digests = delivery.get("output_state_sha256") if isinstance(delivery, Mapping) else None
-    records = _validate_inventory(project / "03_results", manifest.get("outputs"), label="published delivery",
+    outputs = manifest.get("outputs")
+    if paths is not None and isinstance(outputs, list):
+        outputs = [
+            record for record in outputs
+            if not isinstance(record, Mapping) or not isinstance(record.get("path"), str)
+            or record["path"] in paths
+        ]
+    records = _validate_inventory(project / "03_results", outputs, label="published delivery",
                                   output_state_digests=digests if isinstance(digests, Mapping) else None)
-    return {Path(record["path"]).as_posix(): record["verified_state"] for record in records}
+    states = {Path(record["path"]).as_posix(): record["verified_state"] for record in records}
+    if paths is not None and (missing := set(paths) - states.keys()):
+        raise ValueError(f"Published delivery does not list: {', '.join(sorted(missing))}")
+    return states
 
 
 def load_run_manifest(
@@ -1993,7 +2025,7 @@ _PUBLIC_DIRNAME = "03_results"
 
 
 def read_sealed_final_manifest(path: Path, record: Mapping[str, object]) -> csv.DictReader:
-    """解析实际核过交付哈希的字节，避免对同一路径的第二次读取混入其他代际。"""
+    """Parse the same bytes used to verify the delivery hash so a second read cannot mix generations."""
     content = path.read_bytes()
     if sha256_bytes(content) != record["sha256"]:
         raise ValueError(f"Published final sample manifest SHA-256 disagrees with the sealed delivery: {path}")
@@ -2001,7 +2033,7 @@ def read_sealed_final_manifest(path: Path, record: Mapping[str, object]) -> csv.
 
 
 def _publish_hardlink(stage: Path, public: Path, relative: Path) -> bool:
-    """安装后返回 True。已是同一文件时保留文件状态，供暂存凭证复验。"""
+    """Return True after installation. For an existing identical file, retain its state for staging receipt verification."""
     source = stage / relative
     destination = public / relative
     try:
@@ -2013,11 +2045,12 @@ def _publish_hardlink(stage: Path, public: Path, relative: Path) -> bool:
             return False
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = project_temporary_parent(destination) / f".{destination.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    os.link(source, tmp)
     try:
-        os.link(source, tmp)
         os.replace(tmp, destination)
-    finally:
+    except BaseException:
         tmp.unlink(missing_ok=True)
+        raise
     return True
 
 
@@ -2025,8 +2058,8 @@ def _prune_stale_public_files(public: Path, allowed: set[str]) -> None:
     def scan_failed(error: OSError) -> None:
         raise error
 
-    # rglob会忽略扫描错误；必须完整清退旧文件后才能提交新delivery完成标记。
-    # walk不跟随目录链接，链接在filenames中，仅unlink本身。
+    # rglob may hide scan errors. Finish removing obsolete files before committing the new delivery marker.
+    # Walk without following directory symlinks and unlink only the symlink entries themselves.
     for directory, _subdirectories, filenames in public.walk(top_down=False, on_error=scan_failed):
         for name in filenames:
             path = directory / name
@@ -2080,15 +2113,15 @@ def _run_manifest_payload(ready: Mapping[str, object], snapshot: Mapping[str, ob
 
 
 def publish_delivery(ready_path: str | Path) -> Path:
-    """发布一笔 sealed 结果树到真实目录 03_results/。
+    """Publish a sealed result tree into the real 03_results/ directory.
 
-    事务语义是 invalidate-first / commit-last：任何公开文件发生变化之前先删除
-    旧 run_manifest.json，安装并校验全部公开文件之后才写回新 marker——marker 的
-    存在即代表一代完整交付，中断只会留下无 marker 的待重发状态，不会留下
-    「混合代结果 + complete marker」。交付内容全部来自 stable stage 的硬链接，
-    逐文件原子落地（os.replace）；发布中断不损坏 stable stage，重新运行
-    launcher 会直接重走本流程。生产调用必须位于 Snakemake 持有项目锁的
-    onsuccess 回调内，锁在发布与 BAM/demux 清理完成后释放。
+    Invalidate first and commit last. Remove the old run_manifest.json before changing public files,
+    and publish the new marker only after installing and verifying every declared file.
+    The marker certifies one complete generation. Interrupted publication leaves the marker absent,
+    and leaves the staging source intact. Hardlink every published file from stable staging,
+    then install each destination atomically with os.replace. A launcher retry repeats publication.
+    Production publication runs inside Snakemake's onsuccess callback with the project lock held.
+    The lock releases after publication and BAM and demux cleanup.
     """
     ready_manifest = Path(ready_path).expanduser().resolve()
     ready = load_delivery_ready(ready_manifest, validate_staged=False)
@@ -2100,7 +2133,7 @@ def publish_delivery(ready_path: str | Path) -> Path:
         try:
             return _validate_inventory(stage, records, label="staged delivery", staged=True, newly_linked=newly_linked)
         except _StagedOutputChanged:
-            # onsuccess 失败不会将已完成的 ready 规则标为未完成。只撤销已失效的凭证。
+            # An onsuccess failure leaves the completed ready rule intact. Invalidate only receipts that are no longer valid.
             ready_manifest.unlink(missing_ok=True)
             raise
 
@@ -2116,7 +2149,11 @@ def publish_delivery(ready_path: str | Path) -> Path:
         _check_result_directories(public, Path(record["path"]), label="published delivery")
 
     marker = _manifest_path(project)
-    _remove_path(marker)
+    try:
+        _run_manifest_entry(marker)
+        marker.unlink()
+    except FileNotFoundError:
+        pass
 
     public.mkdir(parents=True, exist_ok=True)
 
@@ -2129,7 +2166,7 @@ def publish_delivery(ready_path: str | Path) -> Path:
             newly_linked.add(relative.as_posix())
 
     _prune_stale_public_files(public, allowed)
-    # 新硬链接本身会改变 ctime，可能遮住同时的写入。用 ready 的内容哈希核验后再签发公开凭证。
+    # Creating a hardlink changes ctime and can hide a concurrent write. Verify content against ready before issuing a public receipt.
     outputs = validate_staged(outputs, newly_linked=newly_linked)
     digests = {}
     for record in outputs:
@@ -2189,7 +2226,7 @@ def _retained_bam_paths(
 
 
 def clean_demux_scratch_after_publish(project_dir: str | Path) -> None:
-    """在已完成发布后先清除 demux 提交边界；失败时保留 FASTQ，拒绝经目录符号链接清理。"""
+    """After publication, remove the demux commit boundary before deleting its FASTQs. Preserve files on failure and reject directory-symlink cleanup."""
     project = Path(project_dir).expanduser().resolve()
     scratch = project / "02_work" / "demux"
     try:
@@ -2234,18 +2271,22 @@ def project_status(
     project_dir: str | Path,
     current_snapshot: str | Path | None = None,
 ) -> dict[str, object]:
-    """检查 resumable/public 项目状态，不因 provenance identity 强制重算。
+    """Inspect resumable and public project states without making provenance identity trigger recomputation.
 
-    provenance snapshot 只是审计记录，不决定既有 Snakemake 工作可否复用；
-    复用权威是 Snakemake 自身的 DAG、input、params、code、软件环境与 incomplete-output 逻辑。
-    complete_current 比较 launcher 本次 snapshot 的内容地址并检查声明的保留 BAM/索引，不重算 basis。
+    The provenance snapshot records the run for audit.
+    Snakemake determines reuse from its DAG, inputs, parameters, code, environment, and incomplete-output state.
+    For complete_current, compare this launch snapshot's content address and check declared retained BAMs and indexes without recomputing the basis.
     """
     project = Path(project_dir).expanduser().resolve()
     public_manifest = _manifest_path(project)
-    if public_manifest.is_file():
+    try:
+        _run_manifest_entry(public_manifest)
+    except FileNotFoundError:
+        pass
+    else:
         try:
             manifest = load_run_manifest(public_manifest)
-        except (FileNotFoundError, ValueError, OSError) as exc:
+        except (FileNotFoundError, ValueError) as exc:
             return {
                 "status": "resumable",
                 "reason": f"public manifest will be replaced: {exc}",

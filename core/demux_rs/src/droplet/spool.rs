@@ -1,4 +1,4 @@
-//! Stage写出的共享格式与严格解码；replay和分子evidence消费同一校验。
+//! Serialize the shared staging format and validate it during replay and molecule evidence scans.
 use crate::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -47,7 +47,7 @@ pub(super) struct RawRecord<'a> {
     pub(super) r2: &'a [u8],
 }
 
-// CRC 只证明压缩字节完整；重放和分子证据还须核对内部 FASTQ 结构与身份。
+// CRC verifies compressed bytes. Replay and molecule evidence also validate FASTQ structure and read identity.
 pub(super) fn spool_fastq(data: &[u8]) -> Result<(&[u8], &[u8])> {
     let mut lines = data.split(|b| *b == b'\n');
     let id = lines.next().context("missing spool FASTQ header")?;

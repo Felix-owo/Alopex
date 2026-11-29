@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 
-# 运行环境与尝试日志
+# Runtime environment and per-attempt logs
 if [[ -n "${DNA_PIPELINE_ROOT:-}" ]]; then
     export PYTHONPATH="$DNA_PIPELINE_ROOT/core${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-# Droplet 全开 writer 的 FD 预算必须来自本次规则进程，不能依赖登录 shell/Slurm 的软限制。
-# 硬限制无法提升时仍由 Rust 安全限幅；日志明确记录生效上限，不改变科学结果。
+# Calculate the Droplet writer's file descriptor budget in the rule process using its effective limits.
+# Rust caps the writer safely if the hard limit cannot rise. Log the effective limit and preserve analysis results.
 dna_pipeline_prepare_demux_fds() {
     local before hard after
     before="$(ulimit -Sn)" || return $?
@@ -20,7 +20,7 @@ dna_pipeline_prepare_demux_fds() {
     printf 'INFO: demux_nofile soft_before=%s soft_effective=%s hard=%s\n' "$before" "$after" "$hard"
 }
 
-# 每次尝试建立编号日志硬链接；新一轮首次尝试清理上一轮归档，重试保留本轮证据。
+# Hardlink each attempt to a numbered log. The first attempt discards the prior run's archives, and retries retain this run's records.
 dna_pipeline_init_attempt_logs() {
     local attempt="$1"
     shift
@@ -52,7 +52,7 @@ dna_pipeline_init_attempt_logs() {
     done
 }
 
-# GNU/BSD stat 都只查询所在文件系统，不遍历目录；无法识别时如实记录 unknown。
+# GNU and BSD stat can inspect a path's filesystem without enumerating it. Report unknown if detection fails.
 dna_pipeline_scratch_filesystem() {
     local filesystem
     if filesystem="$(stat -f -c %T -- "$1" 2>/dev/null)"; then
@@ -64,8 +64,8 @@ dna_pipeline_scratch_filesystem() {
     fi
 }
 
-# 所有科学阶段的 scratch 固定在当前项目 05_tmp；不接受节点盘或外部 TMPDIR 覆盖。
-# 空间检查保留 10% 余量，不代表跨作业容量预留；不足时拒绝执行，不改选其他磁盘。
+# Put scratch for all scientific stages under the current project's 05_tmp.
+# Keep 10% free in the space check. This is a point-in-time check. Fail in place if free space is insufficient.
 dna_pipeline_allocate_scratch() {
     local namespace="$1" group="$2" cell="$3" disk_mb="$4" project_root="${5:-}"
     local candidate required_kb available_kb filesystem scratch_parent scratch_suffix token
@@ -89,7 +89,7 @@ dna_pipeline_allocate_scratch() {
         return 2
     }
     mkdir -p -- "$candidate" || return $?
-    # 哨兵保留项目路径合法的末尾换行；所有后续分配与清理绑定同一物理根。
+    # The sentinel keeps trailing newlines in valid project paths. Bind allocation and cleanup to the same physical root.
     candidate="$(cd -P -- "$candidate" && printf '%s.' "$PWD")" || return $?
     candidate="${candidate%.}"
     filesystem="$(dna_pipeline_scratch_filesystem "$candidate")" || return $?
@@ -128,7 +128,7 @@ dna_pipeline_allocate_scratch() {
     export DNA_PIPELINE_SCRATCH_BASE DNA_PIPELINE_SCRATCH_DIR TMPDIR
 }
 
-# 轻量工作/提交临时项；无需重复启动Python或Conda，保持每次独占创建。
+# Create each small work or commit temporary path exclusively without restarting Python or Conda.
 dna_pipeline_temporary() {
     local destination="$1" kind="${2:-file}" parent candidate device destination_device
     candidate="${DNA_PIPELINE_PROJECT_DIR:?}/05_tmp"
@@ -150,12 +150,12 @@ dna_pipeline_temporary() {
     fi
 }
 
-# 安装 EXIT trap：job 以任何方式退出（含失败）时自动清理 scratch。
+# Install an EXIT trap to clean scratch on success or failure.
 dna_pipeline_install_scratch_cleanup() {
     trap dna_pipeline_cleanup_scratch_on_exit EXIT
 }
 
-# 删除当前 scratch 目录；路径逃逸本 namespace 时拒绝执行并报错。
+# Remove this job's scratch directory only within its verified namespace.
 dna_pipeline_cleanup_scratch() {
     local base="${DNA_PIPELINE_SCRATCH_BASE:-}"
     local scratch="${DNA_PIPELINE_SCRATCH_DIR:-}"
@@ -175,7 +175,7 @@ dna_pipeline_cleanup_scratch() {
     for token in "$namespace" "$group" "$leaf"; do
         [[ -n "$token" && "$token" != . && "$token" != .. && "$token" != *[!A-Za-z0-9_.-]* ]] || return 2
     done
-    # 清理前重验实际父目录，避免分配后路径被符号链接替换而删除外部内容。
+    # Check the real parent before cleanup so a symlink replacement cannot redirect deletion.
     parent="$scratch"
     while [[ "$parent" != / ]]; do
         [[ ! -L "$parent" && ( ! -e "$parent" || -d "$parent" ) ]] || {
@@ -192,7 +192,7 @@ dna_pipeline_cleanup_scratch() {
     )
 }
 
-# trap 清理入口：保留原始退出码，执行 scratch 清理后按原码退出。
+# Clean scratch on exit and preserve the original exit code.
 dna_pipeline_cleanup_scratch_on_exit() {
     local exit_status=$?
     trap - EXIT
@@ -200,13 +200,13 @@ dna_pipeline_cleanup_scratch_on_exit() {
     exit "$exit_status"
 }
 
-# 成功路径的显式释放：取消 EXIT trap 并立即清理 scratch。
+# On success, remove the EXIT trap and release scratch immediately.
 dna_pipeline_release_scratch() {
     trap - EXIT
     dna_pipeline_cleanup_scratch
 }
 
-# 向调用方重定向的日志输出 hostname、SLURM job 与 scratch 路径/挂载及容量信息。
+# Report the host, Slurm job, scratch path, mount, and capacity in the caller's redirected log.
 dna_pipeline_log_scratch() {
     printf 'INFO: hostname=%s slurm_job_id=%s\n' "$(hostname)" "${SLURM_JOB_ID:-NA}"
     printf 'INFO: scratch_path=%s scratch_mount=%s\n' \
@@ -218,8 +218,8 @@ dna_pipeline_log_scratch() {
     df -h "$DNA_PIPELINE_SCRATCH_BASE"
 }
 
-# 工具输出定位
-# --recursive 递归搜索；--exclude-glob 可多次给出，命中文件名即从候选中剔除。
+# Tool output discovery
+# Use --recursive for recursive search. Repeat --exclude-glob to exclude matches by filename.
 dna_pipeline_find_single_output() {
     local directory="$1"
     shift
@@ -244,7 +244,7 @@ dna_pipeline_find_single_output() {
     (( recursive == 1 )) || depth=(-maxdepth 1)
     for pattern in "${patterns[@]}"; do
         scan_status=2
-        # 空路径不可能是find结果；NUL尾记录传回退出码，避免异步扫描失败被while吞掉。
+        # find cannot return an empty path. Use a trailing NUL record to propagate enumeration failures out of the read loop.
         while IFS= read -r -d '' path; do
             if [[ -z "$path" ]]; then
                 IFS= read -r -d '' scan_status || scan_status=2
@@ -291,8 +291,8 @@ dna_pipeline_find_single_output() {
 }
 
 
-# 科学处理：稳定统计与格式转换
-# 把 mapped/variant 计数序列化为 final manifest 直接消费的稳定 pileup stats JSON。
+# Scientific output statistics and format conversion
+# Write stable pileup statistics JSON from mapped and variant counts for the final manifest.
 dna_pipeline_write_pileup_stats() {
     local output="$1" sample="$2" mapped="$3" variants="$4" empty=false
     [[ "$mapped" =~ ^[0-9]+$ && "$variants" =~ ^[0-9]+$ ]] || {
@@ -305,7 +305,7 @@ dna_pipeline_write_pileup_stats() {
         "$sample" "$mapped" "$variants" "$empty" > "$output"
 }
 
-# JSON 由 cutadapt 自身写出并以退出码保证；发布侧 atomic-publish 再做 JSON 解析校验。
+# Cutadapt writes JSON itself and reports success by exit status. atomic-publish parses the JSON again before publication.
 dna_pipeline_run_cutadapt() {
     local cutadapt="$1" gzip_bin="$2" threads="$3" quality="$4" min_length="$5"
     local adapter_r1="$6" adapter_r2="$7" r1_in="$8" r2_in="$9"
@@ -319,7 +319,7 @@ dna_pipeline_run_cutadapt() {
     "$gzip_bin" -t "$r1_out" "$r2_out" >> "$log_file" 2>&1
 }
 
-# 运行 high-CpH 分类：零读 BAM 直接产出空集合，否则 biscuit bsconv -p 流式进入解析器；使用显式 backend Python，原生命令失败不能冒充零读。
+# For a BAM with zero reads, emit an empty high-CpH set. Otherwise stream biscuit bsconv -p to the selected backend Python and propagate native errors.
 dna_pipeline_run_bsconv_classification() {
     local samtools="$1" biscuit="$2" ref="$3" bam="$4" log_file="$5" python="${6:?}"
     shift 6
@@ -340,7 +340,7 @@ dna_pipeline_run_bsconv_classification() {
     fi
 }
 
-# coverage 用 1-based 闭区间，BED 用 0-based 半开区间。先确认单个位点，再转换公开坐标。
+# Coverage uses one-based closed intervals and BED uses zero-based half-open intervals. Validate the single-site record before converting public coordinates.
 dna_pipeline_emit_canonical_cpg() {
     local zstd="${1:?}" base="${2:?}" format="${3:?}" out_tmp="${4:?}" source="${5:?}"
     {

@@ -1,4 +1,4 @@
-"""逐染色体、TSS profile及逐细胞筛选解释；不以缺失补零或改变细胞集合。"""
+"""Chromosome counts, TSS profiles, and per-cell filtering explanations. Preserve cell membership and missing values."""
 from __future__ import annotations
 
 import sys
@@ -14,7 +14,7 @@ FILTER_INFO = "QC_Filter_Reasons.csv"
 
 
 def tss_intervals(path, reference, host_contigs):
-    """完整校验原始 gene/bin 成员，再按实际主核参考构建数字索引。"""
+    """Validate the original gene and bin memberships before indexing intervals on the primary nuclear reference."""
     columns = {0: "chrom", 1: "start", 2: "end", 6: "gene", 8: "offset"}
     try:
         frame = pd.concat(matrix.bed_blocks(path, columns, {"start": np.int64, "end": np.int64,
@@ -38,7 +38,7 @@ def tss_intervals(path, reference, host_contigs):
         raise ValueError(f"TSS BED assigns multiple intervals to the same gene/offset: {path}")
     keys = ["chrom", "start", "end"]
     frame = frame.loc[frame.chrom.isin(host_contigs) & (frame.start < limits), [*keys, "offset"]]
-    # 首次出现顺序即区间行号；同一区间的每个 gene/bin 成员仍各贡献一次。
+    # Assign interval row IDs by first appearance. Each gene and bin membership contributes separately.
     bins = frame.groupby(keys, sort=False).ngroup().to_numpy(dtype=np.int64)
     regions = frame.loc[~pd.Index(bins).duplicated(), keys].reset_index(drop=True)
     codes, offsets = pd.factorize(frame.offset, sort=True)
@@ -60,7 +60,7 @@ def tss_profile_row(reader, row, sid, clone, tss_index):
     count = np.asarray(weights.sum(axis=0)).ravel()
     present = count > 0
     means = np.asarray(frac @ weights).ravel()[present] / count[present]
-    # 多个基因可重复使用同一位点。仅当上界可能溢出时才用任意精度核算各 offset。
+    # Several genes can share one site. Use arbitrary precision per offset when the upper bound could overflow.
     if int(methyl.max()) * int(count.max()) <= np.iinfo(np.int64).max:
         methyl_sum = np.asarray(methyl @ weights).ravel()[present]
     else:
@@ -80,7 +80,7 @@ def tss_profile_frame(parts):
 
 
 def chromosome_row(reference, offsets, row, sid, classes):
-    """按实际 contig 核计数，未覆盖主染色体及 controls 保留 NaN 率。"""
+    """Count observations by reference contig. Use NaN rates for uncovered primary chromosomes and controls."""
     boundaries = np.searchsorted(row.indices, offsets)
     for j, (chrom, group) in enumerate(zip(reference.reference_seq_name, classes, strict=True)):
         lo, hi = boundaries[j], boundaries[j + 1]
@@ -96,7 +96,7 @@ def chromosome_row(reference, offsets, row, sid, classes):
 
 def filter_reasons(frame, *, mapping_threshold=None, lambda_max=10.0, puc19_min=90.0,
                    cpg_min=500000, gini_max=0.5):
-    """逐项解释原HQ门槛；未知值明确归为missing，观测零按实际阈值判定。"""
+    """Report each historical HQ criterion, flag missing values, and compare observed zeros with the configured threshold."""
     for value in (lambda_max, puc19_min, cpg_min, gini_max):
         if not np.isfinite(value):
             raise ValueError("QC thresholds must be finite")

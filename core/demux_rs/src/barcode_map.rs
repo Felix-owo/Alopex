@@ -10,8 +10,8 @@ enum FieldState {
     AfterQuote,
 }
 
-// csv crate 容许引号提前结束或直到 EOF 都未闭合。只校验字段边界，
-// 实际解码和行宽检查仍由 csv 完成；状态跨读取缓冲区保留。
+// The csv crate can accept prematurely terminated quotes or quotes left open at EOF. Check field boundaries here.
+// The crate still decodes records and checks field counts. Retain state across read buffers.
 struct BarcodeCsv<R> {
     input: R,
     state: FieldState,

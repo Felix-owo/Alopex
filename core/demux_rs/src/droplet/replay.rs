@@ -1,4 +1,4 @@
-//! 按原block/record顺序重放最终名单并提交配对输出；不参与calling。
+//! Replay the final cell list in original block and record order and commit the paired output.
 use super::spool::*;
 use crate::compression::compress_plain_buffer;
 use crate::*;

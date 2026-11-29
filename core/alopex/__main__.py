@@ -1,4 +1,4 @@
-"""Alopex内部命令的参数解析、分派与退出处理。"""
+"""Parse arguments, dispatch internal Alopex commands, and handle exit status."""
 from __future__ import annotations
 
 import argparse
@@ -97,60 +97,60 @@ from .science import (
 )
 
 
-# 内部 CLI
+# Internal CLI
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m alopex", description="Alopex 核心模块内部 CLI。")
+    parser = argparse.ArgumentParser(prog="python -m alopex", description="Internal command-line interface for Alopex.")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    present = commands.add_parser("present-command", help="观测本次用户入口；原始输出完整落日志，退出由子命令决定。")
+    present = commands.add_parser("present-command", help="Run and monitor a command, log its full output, and return its exit status.")
     present.add_argument("--mode", choices=("doctor", "doctor-conda", "doctor-reference", "doctor-demux", "doctor-download", "pipeline"), required=True)
     present.add_argument("--title", required=True)
     present.add_argument("--log-dir", type=Path, required=True)
     present.add_argument("--project", type=Path)
     present.add_argument("argv", nargs=argparse.REMAINDER)
 
-    multiqc_report = commands.add_parser("multiqc-report", help="生成配置隔离的 Pipeline MultiQC 报告。")
-    multiqc_report.add_argument("--file-list", type=Path, required=True, help="Pipeline 生成的 JSON 源路径清单。")
+    multiqc_report = commands.add_parser("multiqc-report", help="Generate a pipeline MultiQC report using isolated configuration.")
+    multiqc_report.add_argument("--file-list", type=Path, required=True, help="Pipeline-generated JSON list of source paths.")
     multiqc_report.add_argument("--config", type=Path, required=True)
     multiqc_report.add_argument("--output-dir", type=Path, required=True)
     multiqc_report.add_argument("--comment", default="")
 
 
-    init = commands.add_parser("init-project", help="初始化项目骨架（目录/模板/launcher symlink）。")
-    init.add_argument("path", nargs="?", default=".", help="项目目录；默认当前目录。")
-    init.add_argument("--pipeline-root", required=True, help="Pipeline 安装根，用于模板与 symlink。")
-    discover_config = commands.add_parser("discover-project-config", help="向上定位项目配置，访问失败不回退父项目。")
+    init = commands.add_parser("init-project", help="Create the project directory structure, templates, and launcher symlink.")
+    init.add_argument("path", nargs="?", default=".", help="Project directory. Defaults to the current directory.")
+    init.add_argument("--pipeline-root", required=True, help="Pipeline installation root for templates and the launcher symlink.")
+    discover_config = commands.add_parser("discover-project-config", help="Search parent directories for the project configuration. Report access errors immediately.")
     discover_config.add_argument("start", type=Path)
-    scalars = commands.add_parser("config-scalars", help="把平台路由所需的 config 标量输出为可 eval 的 shell 赋值。")
+    scalars = commands.add_parser("config-scalars", help="Emit the configuration values for platform routing as shell assignments ready for eval.")
     scalars.add_argument("--config", required=True)
-    progress = commands.add_parser("controller-progress", help="增量读取 controller 日志进度，不写状态文件。")
+    progress = commands.add_parser("controller-progress", help="Read new progress entries from the controller log without writing state files.")
     progress.add_argument("--log", required=True)
     progress.add_argument("--offset", type=int, default=0)
-    synthesize = commands.add_parser("synthesize-config", help="合成 test 模式 effective config。")
+    synthesize = commands.add_parser("synthesize-config", help="Generate the effective configuration for test mode.")
     for field in ('--source', '--destination', '--route'):
         synthesize.add_argument(field, required=True)
-    refresh = commands.add_parser("refresh-manifest", help="根据 01_raw/ 刷新 sample manifest。")
-    refresh.add_argument("--project", help="项目根目录；默认使用当前目录。")
-    refresh.add_argument("--configfile", help="显式指定项目 config；仅接受 <project>/00_config/config.yaml。")
-    refresh.add_argument("--dry-run", action="store_true", help="只预览候选 manifest，不写入文件。")
-    read_lock = commands.add_parser("with-raw-input-lock", help="持共享原始输入锁执行正式 launcher。")
+    refresh = commands.add_parser("refresh-manifest", help="Refresh the sample manifest from 01_raw/.")
+    refresh.add_argument("--project", help="Project root. Defaults to the current directory.")
+    refresh.add_argument("--configfile", help="Project configuration path. Must be <project>/00_config/config.yaml.")
+    refresh.add_argument("--dry-run", action="store_true", help="Preview the proposed manifest without writing it.")
+    read_lock = commands.add_parser("with-raw-input-lock", help="Run the production launcher under a shared raw-input lock.")
     read_lock.add_argument("project", type=Path)
     read_lock.add_argument("launcher")
 
 
-    create = commands.add_parser("snapshot-create", help="创建/复用内容寻址 run snapshot。")
+    create = commands.add_parser("snapshot-create", help="Create or reuse a content-addressed run snapshot.")
     for field in ('--pipeline-root', '--project', '--config', '--control-env', '--biscuit-env',
                       '--bismark-env', '--rastair-env'):
         create.add_argument(field, required=True)
     create.add_argument("--allow-external-config", action="store_true")
-    status = commands.add_parser("project-status", help="输出项目交付状态 JSON。")
+    status = commands.add_parser("project-status", help="Print delivery status for the project as JSON.")
     status.add_argument("--project", required=True)
     status.add_argument("--current-snapshot")
-    ready = commands.add_parser("delivery-ready", help="写出 delivery_ready 发布事务标记。")
+    ready = commands.add_parser("delivery-ready", help="Write the delivery_ready marker for the publication transaction.")
     for field in ('--ready', '--staged-results', '--run-snapshot'):
         ready.add_argument(field, required=True)
-    atomic = commands.add_parser("atomic-publish", help="scratch 文件组校验后原子发布。")
+    atomic = commands.add_parser("atomic-publish", help="Validate and atomically publish a set of files from scratch.")
     atomic.add_argument("--file", action="append", nargs=2, metavar=("SOURCE", "DESTINATION"),
                         required=True, dest="files")
     atomic.add_argument("--commit-last", default="")
@@ -158,78 +158,78 @@ def build_arg_parser() -> argparse.ArgumentParser:
     atomic.add_argument("--samtools", default="samtools")
 
 
-    pileup = commands.add_parser("biscuit-vcf", help="校验并输出当前细胞的完整 BISCUIT VCF。")
-    biscuit_cpg = commands.add_parser("biscuit-cpg", help="从原生 SP/CV 输出 BISCUIT CpG 整数计数。")
-    mapq = commands.add_parser("check-biscuit-mapq", help="在提交 QC 前核验原生 MAPQ 表。")
+    pileup = commands.add_parser("biscuit-vcf", help="Validate and write the complete BISCUIT VCF for the cell.")
+    biscuit_cpg = commands.add_parser("biscuit-cpg", help="Write integer BISCUIT CpG counts from native SP and CV values.")
+    mapq = commands.add_parser("check-biscuit-mapq", help="Validate the native MAPQ table before publishing QC.")
     mapq.add_argument("table", type=Path)
     for command_parser in (pileup, biscuit_cpg):
         command_parser.add_argument("--vcf", required=True)
         command_parser.add_argument("--stats", required=True)
         command_parser.add_argument("--sample", required=True)
 
-    taps_insert = commands.add_parser("taps-bwa-insert-model", help="推断 TAPS BWA 插入分布并保留长片段。")
+    taps_insert = commands.add_parser("taps-bwa-insert-model", help="Infer the TAPS BWA insert-size distribution while retaining long fragments.")
     for field in ("r1", "r2", "bwa", "prefix", "scratch"):
         taps_insert.add_argument("--" + field, required=True)
     taps_insert.add_argument("--threads", type=int, required=True)
 
-    taps_qc = commands.add_parser("taps-alignment-qc", help="核算 TAPS BAM 保留与调用集合。")
+    taps_qc = commands.add_parser("taps-alignment-qc", help="Count retained and callable alignments in the TAPS BAM.")
     for field in ("bam", "samtools", "scratch", "sample", "output"):
         taps_qc.add_argument("--" + field, required=True)
-    taps_cpg = commands.add_parser("rastair-cpg", help="转换原生 Rastair 计数并记录对照 QC。")
+    taps_cpg = commands.add_parser("rastair-cpg", help="Convert native Rastair counts and record control QC.")
     for field in ("bed", "reference", "alignment-qc", "output-qc", "bam", "samtools", "scratch", "vcf", "output-snp", "sample", "species"):
         taps_cpg.add_argument("--" + field, required=True)
 
-    write_initial = commands.add_parser("write-cell-manifest", help="写出初始 cell manifest。")
+    write_initial = commands.add_parser("write-cell-manifest", help="Write the initial cell manifest.")
     for field in ('project_manifest', 'barcode_map', 'out_tsv'):
         write_initial.add_argument(field)
     write_initial.add_argument("--species", required=True)
     write_initial.add_argument("--protocol", required=True)
     write_initial.add_argument("--project-sample-id")
     write_initial.add_argument("--called-cells", action="append", type=lambda value: value.split(":", 1), default=[])
-    umi = commands.add_parser("call-droplet-cpg", help="按胞嘧啶位点与 UMI 调用分子共识。")
+    umi = commands.add_parser("call-droplet-cpg", help="Call molecular consensus by cytosine site and UMI.")
     for field in ("bam", "reference", "coverage", "qc", "mbias", "scratch", "samtools", "sample"):
         umi.add_argument("--" + field, required=True)
     umi.add_argument("--protocol", choices=DD_PROTOCOLS, required=True)
     umi.add_argument("--threads", type=int, default=1)
-    calling = commands.add_parser("call-droplet-cells", help="按双峰谷底调用 Droplet 细胞。")
+    calling = commands.add_parser("call-droplet-cells", help="Call Droplet cells using the trough between the two modes.")
     for field in ("counts", "output", "metrics"):
         calling.add_argument("--" + field, required=True)
     calling.add_argument("--demux-binary", required=True)
     calling.add_argument("--protocol", choices=DD_PROTOCOLS, required=True)
     calling.add_argument("--threads", type=int, default=1)
     calling.add_argument("--spool", required=True)
-    stage_droplet = commands.add_parser("stage-droplet-reads", help="配对解析并提交原始条码暂存与完整计数。")
+    stage_droplet = commands.add_parser("stage-droplet-reads", help="Parse paired reads, stage raw barcodes, and commit complete counts.")
     for mate in ("r1", "r2"):
         stage_droplet.add_argument("--" + mate, action="append", required=True)
     for field in ("spool", "counts", "structure", "binary", "decoder-python"):
         stage_droplet.add_argument("--" + field, required=True)
     stage_droplet.add_argument("--protocol", choices=DD_PROTOCOLS, required=True)
     stage_droplet.add_argument("--threads", type=int, required=True)
-    write_metadata = commands.add_parser("write-demux-metadata", help="demux 事务内写出 MQC 与 manifest。")
+    write_metadata = commands.add_parser("write-demux-metadata", help="Write MultiQC data and the manifest within the demux transaction.")
     for arg in ("report_path", "mqc_path", "manifest_path", "dna_dir",
                 "pipeline_mode", "route_id", "downstream_dna", "raw_sample", "cell_manifest_path"):
         write_metadata.add_argument(arg)
     write_metadata.add_argument("--calling-metrics", default="")
     write_metadata.add_argument("--structure-metrics", default="")
-    write_completion = commands.add_parser("write-demux-completion", help="demux 事务内写出 completion 提交记录。")
+    write_completion = commands.add_parser("write-demux-completion", help="Write the completion record within the demux transaction.")
     write_completion.add_argument("out_json")
     for field in ('--run-id', '--project-sample-id', '--manifest', '--report', '--mqc',
                       '--dna-dir', '--cell-manifest'):
         write_completion.add_argument(field, required=True)
-    write_final = commands.add_parser("write-sample-manifest", help="写出最终 sample manifest。")
+    write_final = commands.add_parser("write-sample-manifest", help="Write the final sample manifest.")
     for arg in ("initial_manifest", "intermediate_dir", "staged_results_dir",
                 "published_results_dir", "out_tsv", "pair_qc_json", "cutadapt_qc_json"):
         write_final.add_argument(arg)
     write_final.add_argument("--bismark", required=True)
     write_final.add_argument("--workers", required=True, type=int)
     write_final.add_argument("--options-json", required=True)
-    write_dupsifter = commands.add_parser("write-dupsifter-qc", help="写出 Dupsifter MultiQC 内容。")
+    write_dupsifter = commands.add_parser("write-dupsifter-qc", help="Write Dupsifter data for MultiQC.")
     write_dupsifter.add_argument("stat_path")
     write_dupsifter.add_argument("out_json")
     write_dupsifter.add_argument("--sample", required=True)
-    write_dupsifter.add_argument("--metadata", required=True, help="Dupsifter 作业 metadata JSON。")
+    write_dupsifter.add_argument("--metadata", required=True, help="Path to the Dupsifter job metadata JSON.")
     write_dupsifter.add_argument("--cutadapt-report", required=True, type=Path)
-    extract = commands.add_parser("extract-bsconv", help="bsconv TSV 高 CpH 分类提取。")
+    extract = commands.add_parser("extract-bsconv", help="Extract the high-CpH read classification from the bsconv TSV.")
     extract.add_argument("--bsconv-tsv", required=True, type=Path)
     extract.add_argument("--threshold", required=True, type=float)
     extract.add_argument("--high-read-names", required=True, type=Path)
@@ -243,21 +243,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     extract.add_argument("--protocol", choices=("cabernet",), required=True)
     extract.add_argument("--high-cph-role", choices=("cdna_contamination",),
                          required=True)
-    split = commands.add_parser("split-bismark-pairs", help="Bismark BAM 配对路由与计数。")
+    split = commands.add_parser("split-bismark-pairs", help="Route and count Bismark BAM read pairs.")
     split.add_argument("--excluded-contigs-json", required=True)
     for field in ('--input-bam', '--bio', '--excluded'):
         split.add_argument(field, type=Path, required=True)
-    disk = commands.add_parser("droplet-output-disk-mb", help="估算 Droplet 完整文件输出 scratch。")
+    disk = commands.add_parser("droplet-output-disk-mb", help="Estimate the scratch space needed for the complete Droplet output.")
     disk.add_argument("--spool", required=True, type=Path)
-    copy_fastq = commands.add_parser("copy-demux-fastq", help="将完整 FASTQ 从作业 scratch 复制到持久暂存。")
+    copy_fastq = commands.add_parser("copy-demux-fastq", help="Copy complete FASTQ files from job scratch to persistent staging.")
     copy_fastq.add_argument("source", type=Path)
     copy_fastq.add_argument("destination", type=Path)
     copy_fastq.add_argument("--workers", type=int, default=1)
-    demux_identity = commands.add_parser("demux-identity", help="计算源码指纹或校验 demux_rs 编译期身份。")
+    demux_identity = commands.add_parser("demux-identity", help="Compute the source fingerprint or check the identity compiled into demux_rs.")
     demux_identity.add_argument("operation", choices=("revision", "verify-binary"))
     demux_identity.add_argument("path")
     demux_identity.add_argument("expected_revision", nargs="?")
-    summary = commands.add_parser("write-filter-summary", help="写出 Bismark filter summary（schema v3）。")
+    summary = commands.add_parser("write-filter-summary", help="Write the Bismark filter summary (schema v3).")
     summary.add_argument("--sample", required=True)
     for field in ('--candidate-pairs', '--removed-pairs', '--excluded-pairs'):
         summary.add_argument(field, type=int, required=True)
@@ -271,66 +271,66 @@ def build_arg_parser() -> argparse.ArgumentParser:
     summary.add_argument("--multiqc-path", type=Path, required=True)
 
 
-    bench_validate = commands.add_parser("benchmark-validate", help="校验 Doctor fixture SHA256 与读数守恒。")
+    bench_validate = commands.add_parser("benchmark-validate", help="Verify the Doctor fixture's SHA256 checksums and read-count conservation.")
     bench_validate.add_argument("--root", required=True)
     bench_validate.add_argument("--manifest", required=True)
-    bench_stage = commands.add_parser("benchmark-stage", help="合成沙箱路线 config。")
+    bench_stage = commands.add_parser("benchmark-stage", help="Generate the configuration for a workflow in the sandbox.")
     for field in ('--project', '--reference', '--route'):
         bench_stage.add_argument(field, required=True)
-    bench_verify = commands.add_parser("benchmark-verify", help="校验 sealed 输出守恒。")
+    bench_verify = commands.add_parser("benchmark-verify", help="Check count conservation in the sealed outputs.")
     for field in ('--project', '--manifest', '--route'):
         bench_verify.add_argument(field, required=True)
-    env_record = commands.add_parser("env-record", help="为一个新 prefix 记录环境身份。")
+    env_record = commands.add_parser("env-record", help="Record the environment identity for a new prefix.")
     env_record.add_argument("prefix")
-    env_record.add_argument("--envs", required=True, help="五角色 envs.yaml 路径。")
+    env_record.add_argument("--envs", required=True, help="Path to envs.yaml defining all five roles.")
     env_record.add_argument("--role", required=True)
-    env_spec = commands.add_parser("env-spec", help="抽取角色 section 为独立 conda spec 文件。")
+    env_spec = commands.add_parser("env-spec", help="Extract one environment role as a standalone Conda specification.")
     for field in ('--envs', '--role', '--destination'):
         env_spec.add_argument(field, required=True)
-    env_finalize = commands.add_parser("env-finalize", help="写出 release manifest。")
+    env_finalize = commands.add_parser("env-finalize", help="Write the release manifest.")
     for field in ('release', 'release_id', 'expected_subdir'):
         env_finalize.add_argument(field)
-    env_publish = commands.add_parser("env-publish", help="原子切换 conda/current。")
+    env_publish = commands.add_parser("env-publish", help="Atomically switch conda/current.")
     env_publish.add_argument("current")
     env_publish.add_argument("target")
-    env_validate = commands.add_parser("env-validate", help="只读校验 current release。")
+    env_validate = commands.add_parser("env-validate", help="Validate the current release without writing.")
     env_validate.add_argument("current")
     env_validate.add_argument("expected_subdir")
     env_validate.add_argument("--envs", required=True)
-    env_validate.add_argument("--installed", action="store_true", help="只读核对实际包版本与平台，不导入目标科学模块。")
-    env_reusable = commands.add_parser("env-reusable", help="判断既有 prefix 可否复用。")
+    env_validate.add_argument("--installed", action="store_true", help="Check installed package versions and the platform without importing scientific modules.")
+    env_reusable = commands.add_parser("env-reusable", help="Check whether an existing environment prefix can be reused.")
     env_reusable.add_argument("prefix")
     env_reusable.add_argument("--envs", required=True)
     env_reusable.add_argument("--role", required=True)
 
 
-    fai_check = commands.add_parser("fai-check", help="FAI 契约校验。")
+    fai_check = commands.add_parser("fai-check", help="Validate the FAI against the reference requirements.")
     fai_check.add_argument("--mode", choices=("source", "assembled"), required=True)
     fai_check.add_argument("--label", required=True)
     fai_check.add_argument("--fai", type=Path, required=True)
     fai_check.add_argument("--fasta", type=Path, required=True)
-    rebuild_fai = commands.add_parser("rebuild-source-fai", help="在 Doctor 的私有暂存目录建立并校验 source FAI。")
+    rebuild_fai = commands.add_parser("rebuild-source-fai", help="Build and validate the source FAI in Doctor's private staging directory.")
     rebuild_fai.add_argument("--label", required=True)
     rebuild_fai.add_argument("--fasta", type=Path, required=True)
     rebuild_fai.add_argument("--samtools", required=True)
-    suffixes = commands.add_parser("index-suffixes", help="列出 BISCUIT index 后缀清单。")
+    suffixes = commands.add_parser("index-suffixes", help="List BISCUIT index suffixes.")
     suffixes.add_argument("--transient", action="store_true")
-    indexes = commands.add_parser("index-paths", help="列出选中 backend/模式的完整 index 文件家族。")
+    indexes = commands.add_parser("index-paths", help="List all index files for the selected backend and mode.")
     indexes.add_argument("--reference", required=True)
     indexes.add_argument("--backend", choices=("biscuit", "bismark", "rastair"), required=True)
     indexes.add_argument("--bismark-local-alignment", action="store_true")
     indexes.add_argument("--bismark-root")
-    build_downstream = commands.add_parser("build-downstream", help="构建下游 TSS/single-CpG reference。")
+    build_downstream = commands.add_parser("build-downstream", help="Build the TSS and single-CpG references for downstream analysis.")
     build_downstream.add_argument("--species", required=True, choices=sorted(MANAGED_SPECIES))
     for field in ('--fasta', '--annotation-gtf', '--tss-bed', '--single-cpg-bed'):
         build_downstream.add_argument(field, required=True)
-    spikein = commands.add_parser("append-spikein", help="把 lambda/pUC19 追加到 assembled FASTA。")
+    spikein = commands.add_parser("append-spikein", help="Append lambda and pUC19 to the assembled FASTA.")
     for field in ('--lambda-fasta', '--puc19-fasta', '--target-fasta'):
         spikein.add_argument(field, type=Path, required=True)
-    mask_par = commands.add_parser("mask-analysis-reference", help="等长屏蔽候选 FASTA 的官方 analysis-set 区间。")
+    mask_par = commands.add_parser("mask-analysis-reference", help="Mask official analysis-set intervals in the candidate FASTA without changing sequence length.")
     mask_par.add_argument("--species", choices=sorted(_ANALYSIS_MASK_INTERVALS), required=True)
     mask_par.add_argument("--fasta", type=Path, required=True)
-    binding = commands.add_parser("reference-binding", help="Doctor reference 组件的构建输入与内容绑定。")
+    binding = commands.add_parser("reference-binding", help="Manage content bindings for Doctor reference output files and their build inputs.")
     binding.add_argument("action", choices=("begin", "seal", "check", "relocate", "import"))
     binding.add_argument("--reference", type=Path, required=True)
     binding.add_argument("--kind", choices=("fasta", "biscuit", "rastair", "bismark-local", "bismark-combined", "downstream"), default="fasta")
@@ -340,7 +340,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     binding.add_argument("--species", choices=sorted(MANAGED_SPECIES))
     binding.add_argument("--tss-bed", type=Path)
     binding.add_argument("--single-cpg-bed", type=Path)
-    contigs = commands.add_parser("reference-contigs", help="输出固定assembly的比对contig顺序。")
+    contigs = commands.add_parser("reference-contigs", help="Print the alignment contigs in order for the pinned assembly.")
     contigs.add_argument("--species", required=True, choices=sorted(MANAGED_SPECIES))
     return parser
 
@@ -594,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "fai-check":
             return 0 if fai_contract_check(args.mode, args.label, args.fai, args.fasta) else 1
         elif command == "rebuild-source-fai":
-            # subprocess.run 会回收原生命令，TemporaryDirectory 随信号退出清理当次候选。
+            # subprocess.run reaps the native command. TemporaryDirectory removes this candidate on signal exit.
             def interrupted(signum, _frame):
                 raise SystemExit(128 + signum)
 

@@ -1,4 +1,4 @@
-"""仅观测本次运行的输出、进程和队列；不参与科学计算、调度或完成判定。"""
+"""Observe this run's output, processes, and queue. Workflow and child processes control computation, scheduling, and completion."""
 from __future__ import annotations
 
 from collections import Counter, deque
@@ -27,7 +27,7 @@ SNAKEMAKE_JOB_ID = r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\d+)"
 
 
 def observe_slurm_group_completion(workflow) -> None:
-    """补记已完成 Slurm 分组的 UUID，和插件的分组提交日志对应。"""
+    """Record a completed Slurm group's UUID alongside the plugin's group submission log."""
     if getattr(getattr(workflow, 'executor_plugin', None), 'cli_prefix', None) != 'slurm':
         return
     executor = getattr(workflow.scheduler, '_executor', None)
@@ -41,7 +41,7 @@ def observe_slurm_group_completion(workflow) -> None:
             if job.is_group():
                 print(f'[Alopex group finished] {job.jobid}', flush=True)
         except Exception:
-            pass  # 展示事件缺席不改变调度器处理结果。
+            pass  # The scheduler's result is authoritative even when a display event is absent.
         return result
 
     executor.handle_job_success = report
@@ -53,7 +53,7 @@ def duration(seconds: float) -> str:
 
 
 class LogCursor:
-    """增量读取普通行与原生回车进度，限制单次读取和未完成行的内存。"""
+    """Read new lines and carriage-return progress updates with bounded reads and partial-line storage."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -95,8 +95,8 @@ class RunView:
     budget: int | None = None
     started: float = field(default_factory=time.monotonic)
     start_text: str = field(default_factory=lambda: datetime.now().astimezone().isoformat(timespec="seconds"))
-    status: str = "运行中"
-    phase: str = "启动与准备"
+    status: str = "Running"
+    phase: str = "Startup and preparation"
     stage: int = 0
     total: int = 0
     phase_started: float = field(default_factory=time.monotonic)
@@ -130,60 +130,77 @@ class RunView:
     awaiting_summary_path: bool = False
 
     def consume(self, line: str) -> bool:
-        """只识别既有文本与明确展示事件；未知原生输出始终保留在完整日志。"""
+        """Parse known text and explicit display events. Retain unrecognized native output in the complete log."""
         line = line.strip()
         if not line:
             return False
         self.diagnostics.append(line[-1200:])
         message = re.sub(r"^\[[^]]+\]\s+(?:INFO|DEBUG|WARNING|ERROR)\s+", "", line)
         significant = False
-        for key, token in (('platform','Platform:'),('allocation','检测到当前 Slurm 作业'),
-                           ('submission','SLURM job:'),('queue_end','state=COMPLETED exit=0:0'),
-                           ('download','下载缺失的 Rust 依赖')):
-            if token in message:
+        # Keep recognizing progress markers from logs produced by earlier releases.
+        for key, markers in (
+            ('platform', ('Platform:', '平台：')),
+            ('allocation', ('Detected an active Slurm job', '检测到当前 Slurm 作业')),
+            ('submission', ('SLURM job:',)),
+            ('queue_end', ('state=COMPLETED exit=0:0',)),
+            ('download', ('download missing Rust dependencies', '下载缺失的 Rust 依赖')),
+        ):
+            if any(marker in message for marker in markers):
                 self.facts[key] = message
                 significant = True
         submitted = re.match(r'SLURM job:\s*(\d+)', message)
         if submitted:
-            self.jobs[submitted[1]] = '构建'
-        if self.mode.startswith('doctor-') and re.match(r'(?:创建/更新 |复用未变化的 |在临时目录(?:构建|组装)|构建计划：|下载|编译|control smoke test|其它 Conda 环境创建)', message):
+            self.jobs[submitted[1]] = 'Build'
+        if self.mode.startswith('doctor-') and message.startswith((
+            'Creating or updating ', 'Reusing unchanged ', 'Building in a temporary directory',
+            'Assembling in a temporary directory', 'Build plan:', 'Downloading ', 'Compiling ',
+            'Control smoke test', 'Creating the remaining Conda environments',
+            'Remaining Conda environments passed',
+            '创建/更新 ', '复用未变化的 ', '在临时目录构建', '在临时目录组装', '构建计划：',
+            '下载', '编译', 'control smoke test', '其它 Conda 环境创建',
+        )):
             self.phase = message.split('：',1)[0].split(':',1)[0][:100]
             self.phase_started = time.monotonic()
             self.detail.append(message)
             significant = True
-        match = re.search(r"阶段 (\d+)/(\d+)：(.*)|^Step (\d+)/(\d+) START: (.*)", message)
+        match = re.search(
+            r"(?:^Stage |阶段 )(\d+)/(\d+)(?:: |：)(.*)|^Step (\d+)/(\d+) START: (.*)", message,
+        )
         if match:
             a, b, text = match.groups()[:3] if match[1] else match.groups()[3:]
             self.stage, self.total, self.phase = int(a), int(b), text
             self.phase_started = time.monotonic()
-            self.phases[self.stage] = [self.phase, "运行中", "—"]
+            self.phases[self.stage] = [self.phase, "Running", "—"]
             significant = True
-        done = re.search(r"阶段完成；耗时：(\d+(?:\.\d+)?)s|^Step \d+/\d+ OK: .*?\((\d+)s", message)
+        done = re.search(
+            r"(?:^Stage complete\. Elapsed: |阶段完成；耗时：)(\d+(?:\.\d+)?)s"
+            r"|^Step \d+/\d+ OK: .*?\((\d+)s", message,
+        )
         if done and self.stage in self.phases:
-            self.phases[self.stage][1:] = ["完成", duration(float(done[1] or done[2]))]
+            self.phases[self.stage][1:] = ["Complete", duration(float(done[1] or done[2]))]
             significant = True
         if message.startswith("提交 QC 表"):
-            self.phase, self.phase_started = "最终提交与关闭句柄", time.monotonic()
+            self.phase, self.phase_started = "Final commit and closing file handles", time.monotonic()
             significant = True
-        if "QC 已完成；" in message:
-            self.worker_success = True  # 仍须等待子进程退出（含 finally 关闭句柄）。
-        if message.startswith("QC 输入："):
+        if message.startswith("QC complete.") or "QC 已完成；" in message:
+            self.worker_success = True  # Wait for the child to exit, including handle cleanup in finally.
+        if message.startswith(("QC input:", "QC 输入：")):
             self.cells = message
-        if message.startswith("已复用当前完整 QC"):
-            self.caches["CpG"] = "已复用"
-        if "单次解码，汇总" in message:
-            self.caches["CpG"] = "本次计算"
-        if "复用已核验缓存" in message:
-            self.caches['CpG'] = '已复用'
+        if message.startswith(("Reused current complete QC", "已复用当前完整 QC")):
+            self.caches["CpG"] = "Reused"
+        if "Decode once, summarize" in message or "单次解码，汇总" in message:
+            self.caches["CpG"] = "Computed"
+        if "Reused validated cached CpG results" in message or "复用已核验缓存" in message:
+            self.caches['CpG'] = 'Reused'
         elif '正在从 CpG 表流式提取统计信息' in message:
-            self.caches['CpG'] = '本次计算'
+            self.caches['CpG'] = 'Computed'
         for name in ('Gini', 'TSS'):
             if f'命中 {name}' in message:
-                self.caches[name] = '已复用'
+                self.caches[name] = 'Reused'
             elif f'开始计算 {name}' in message:
-                self.caches[name] = '本次计算'
+                self.caches[name] = 'Computed'
         if '本次跳过 TSS' in message:
-            self.caches['TSS'] = '已跳过'
+            self.caches['TSS'] = 'Skipped'
         if "Protocol:" in message:
             self.metadata = message
             significant = True
@@ -198,8 +215,8 @@ class RunView:
         rule = re.match(r'(?:local)?rule ([\w.-]+):', message)
         if rule:
             self.pending_rule, self.pending_job = rule[1], ''
-            if self.mode == 'pipeline' and self.phase == '启动与准备':
-                self.phase = '工作流调度与执行'
+            if self.mode == 'pipeline' and self.phase == 'Startup and preparation':
+                self.phase = 'Workflow scheduling and execution'
                 self.phase_started = time.monotonic()
         local_job = re.match(r'jobid: (\d+)', message)
         if local_job:
@@ -211,7 +228,7 @@ class RunView:
         if message.startswith("Controller log:"):
             self.awaiting_controller_path = True
         if self.awaiting_controller_path and self.project is not None:
-            # 项目根已通过argv传入；路径可含换行，只有controller文件名是稳定ASCII。
+            # The project root comes from argv and can contain newlines. Only the controller filename is guaranteed ASCII.
             name = re.search(r'(?:^|/)([A-Za-z0-9_.-]+\.log)$',message)
             if name:
                 self.result_log = self.project/'04_logs/controller'/name[1]
@@ -234,16 +251,16 @@ class RunView:
             significant = True
         if "[REPAIR]" in message:
             self.repaired = True
-        if message.startswith("临时沙箱："):
-            self.cleanup = message.partition("：")[2].strip()
+        if message.startswith(("Temporary sandbox:", "临时沙箱：")):
+            self.cleanup = re.split(r"[:：]", message, maxsplit=1)[1].strip()
         native_progress = re.match(r"(\d+) of (\d+) steps \((\d+)%\)", message)
         if native_progress:
-            self.progress = f"当前 DAG 已完成 {native_progress[1]}/{native_progress[2]} 个任务"
+            self.progress = f"{native_progress[1]}/{native_progress[2]} workflow tasks complete"
             significant = True
         job = re.search(rf"Job ({SNAKEMAKE_JOB_ID}) has been submitted with SLURM jobid (\d+(?:_\d+)?)", message)
         if job:
             self.jobs[job[2]] = job[1]
-        # Slurm arrays 由官方插件逐元素输出 external_jobid，不能扩成用户全部作业。
+        # Use the external_jobid for each array element emitted by the Slurm plugin. Poll only this run's jobs.
         array_job = re.search(rf"external_jobid=(\d+_\d+),\s*snakemake_jobid=({SNAKEMAKE_JOB_ID})(?=\W|$)", message)
         if array_job:
             self.jobs[array_job[1]] = array_job[2]
@@ -253,7 +270,7 @@ class RunView:
             self.job_context.pop(task, None)
             if self.pending_job == task:
                 self.pending_job = ''
-            # 采用 controller 的完成事件。squeue 中缺席的任务仍保留给后续观测。
+            # Use the controller's completion event. Keep jobs missing from squeue for subsequent checks.
             self.jobs = {job: local for job, local in self.jobs.items() if local != task}
             self.queue_rows = [row for row in self.queue_rows if row['id'] in self.jobs]
         doctor_job = re.match(r"\[Alopex job\] (\d+) (.*)", message)
@@ -261,7 +278,9 @@ class RunView:
             self.jobs[doctor_job[1]] = doctor_job[2]
         if "TSS 按 CloneID" in message or message.startswith("CloneID="):
             self.sampling.append(message)
-        elif any(word in message for word in ("缓存", "SingleCpG", "开始计算", "跳过 TSS")):
+        elif any(word in message for word in (
+            "SingleCpG", "Reused validated cached CpG results", "缓存", "开始计算", "跳过 TSS",
+        )):
             self.detail.append(message)
         if "WARNING" in line or message.startswith("WARNING:"):
             if message in self.warnings or len(self.warnings) < 100:
@@ -273,88 +292,88 @@ class RunView:
         return significant
 
     def finish(self, code: int, interrupted: bool = False) -> None:
-        self.status = "已中断" if interrupted else ("READY" if self.mode == "doctor" else "已完成") if code == 0 else "失败"
+        self.status = "Interrupted" if interrupted else ("READY" if self.mode == "doctor" else "Complete") if code == 0 else "Failed"
         if code:
-            self.failure = self.failure or f"子进程退出码 {code}；查看完整日志中的错误上下文"
+            self.failure = self.failure or f"Child process exited with code {code}. See the full log for context."
         if self.stage in self.phases and code:
             self.phases[self.stage][1] = self.status
 
     def lines(self) -> list[str]:
         elapsed = duration(time.monotonic() - self.started)
-        finished = self.status != "运行中"
-        rows = [f"{self.title}  ·  {self.status}", f"开始  {self.start_text}"]
+        finished = self.status != "Running"
+        rows = [f"{self.title}  ·  {self.status}", f"Started  {self.start_text}"]
         if self.project:
-            rows.append(f"项目  {self.project.name}")
+            rows.append(f"Project  {self.project.name}")
         if not finished:
             phase = f"{self.stage}/{self.total} · " if self.total else ""
-            rows += [f"当前  {phase}{self.phase}", f"耗时  总计 {elapsed} · 本阶段 {duration(time.monotonic() - self.phase_started)}"]
+            rows += [f"Current stage  {phase}{self.phase}", f"Elapsed  {elapsed} total · {duration(time.monotonic() - self.phase_started)} in this stage"]
         else:
-            rows += [f"总耗时  {elapsed}"]
+            rows += [f"Total elapsed  {elapsed}"]
             if self.resources.get('peak') is not None:
-                label={'root_only':'主进程 RSS', 'partial_tree':'可读进程 RSS 合计'}.get(self.resources.get('scope'), '进程 RSS 合计')
-                rows.append(f"资源  {label}的采样峰值 {self.resources['peak']/2**30:.2f} GiB")
+                label={'root_only':'Main-process RSS', 'partial_tree':'Readable-process RSS total'}.get(self.resources.get('scope'), 'Process-tree RSS total')
+                rows.append(f"Resources  Peak sampled {label}: {self.resources['peak']/2**30:.2f} GiB")
         if self.metadata:
             rows.append(self.metadata)
         rows.extend(self.facts.values())
         if self.cells:
             rows.append(self.cells)
         if self.caches:
-            rows.append('缓存  ' + ' · '.join(f'{name} {state}' for name,state in self.caches.items()))
+            rows.append('Cache  ' + ' · '.join(f'{name} {state}' for name,state in self.caches.items()))
         if self.progress:
-            rows.append("进度  " + self.progress + " · 剩余时间暂无法估计")
+            rows.append("Progress  " + self.progress + " · time remaining unavailable")
         if self.mode.startswith("doctor"):
             for name, item in list(self.routes.items())[:3]:
-                label = {"running": "运行中", "passed": "执行完成，待校验", "failed": "失败", "verified": "已通过"}[item['state']]
-                rows.append(f"路线  {name} · {label} {item['note']}")
+                label = {"running": "Running", "passed": "Run complete, verification pending", "failed": "Failed", "verified": "Verified"}[item['state']]
+                rows.append(f"Route  {name} · {label} {item['note']}")
             if finished and self.status == "READY":
-                rows.append(f"检查  {self.stage}/{self.total} 阶段通过" if self.total else "检查完成")
-                rows.append("修复  " + ("已修复并复验" if self.repaired else "无需修复"))
+                rows.append(f"Checks  {self.stage}/{self.total} stages passed" if self.total else "Checks complete")
+                rows.append("Repair  " + ("Repaired and verified" if self.repaired else "No repair needed"))
             if self.cleanup:
-                rows.append("清理  " + self.cleanup)
+                rows.append("Cleanup  " + self.cleanup)
         if not finished:
             r = self.resources
-            cpu = f"{r['cpu']:.1f} 核" if r.get('cpu') is not None else "待采集／不可用"
-            budget = f" / 预算 {self.budget} 核" if self.budget else ""
-            rows.append(f"本机  CPU {cpu}{budget}")
+            cpu = f"{r['cpu']:.1f} cores" if r.get('cpu') is not None else "Awaiting sample or unavailable"
+            budget = f" / {self.budget} core budget" if self.budget else ""
+            rows.append(f"Local  CPU {cpu}{budget}")
             if r.get('scope') == 'root_only':
-                rows.append('采样范围  仅主进程；子树枚举不可用')
+                rows.append('Sampling scope  Main process only. Process-tree enumeration unavailable.')
             elif r.get('scope') == 'partial_tree':
-                rows.append('采样范围  部分进程不可读；CPU/RSS 仅为可读进程合计')
+                rows.append('Sampling scope  Some processes are unreadable. CPU and RSS totals cover readable processes only.')
             if r.get('rss') is not None:
-                label={'root_only':'主进程 RSS', 'partial_tree':'可读进程 RSS 合计'}.get(r.get('scope'), '进程 RSS 合计')
-                rows.append(f"内存  {label} {r['rss']/2**30:.2f} GiB · 采样峰值 {r['peak']/2**30:.2f} GiB")
+                label={'root_only':'Main-process RSS', 'partial_tree':'Readable-process RSS total'}.get(r.get('scope'), 'Process-tree RSS total')
+                rows.append(f"Memory  {label} {r['rss']/2**30:.2f} GiB · sampled peak {r['peak']/2**30:.2f} GiB")
             else:
-                rows.append("内存  进程 RSS 合计不可用")
-            count=r.get('children') if r.get('children') is not None else '不可用'
-            rows.append(f"进程  主 PID {r.get('pid', '—')} · 子进程 {count} · 活动：{r.get('active', '—')}")
+                rows.append("Memory  Process RSS total unavailable")
+            count=r.get('children') if r.get('children') is not None else 'Unavailable'
+            rows.append(f"Processes  Main PID {r.get('pid', '—')} · children {count} · active: {r.get('active', '—')}")
             if self.jobs:
                 running = [j for j in self.queue_rows if j['state'] in {'RUNNING', 'COMPLETING'}]
                 pending = [j for j in self.queue_rows if j['state'] == 'PENDING']
-                counts = f'运行 {len(running)} · 排队 {len(pending)}' if self.queue_available else '运行／排队数量不可用'
-                rows.append(f"Slurm  {counts} · {self.queue_note or '等待队列观测'}")
+                counts = f'{len(running)} running · {len(pending)} queued' if self.queue_available else 'Job counts unavailable'
+                rows.append(f"Slurm  {counts} · {self.queue_note or 'Waiting for a queue sample'}")
                 if self.queue_available:
-                    memory = f"{sum(j['memory_mib'] for j in running)/1024:.1f} GiB" if all(j['memory_mib'] is not None for j in running) else '内存不可用'
-                    rows.append(f"申请  运行作业 {sum(j['cpus'] for j in running)} 核 / {memory}")
-                rows.append("远程实测  CPU/RSS 不可用（不以申请值代替）")
+                    memory = f"{sum(j['memory_mib'] for j in running)/1024:.1f} GiB" if all(j['memory_mib'] is not None for j in running) else 'Memory unavailable'
+                    rows.append(f"Requested by running jobs  {sum(j['cpus'] for j in running)} CPU cores / {memory}")
+                rows.append("Remote measurements  CPU and RSS unavailable")
                 for item in self.queue_rows[:3]:
-                    context = self.job_context.get(self.jobs.get(item['id']), ['阶段未提供','样本未提供'])
+                    context = self.job_context.get(self.jobs.get(item['id']), ['Stage unavailable', 'Sample unavailable'])
                     rows.append(f"Job {item['id']} · {' / '.join(context)} · {item['state']} · {item['runtime']} · {item['node']} · {item['reason']}")
         for warning, count in list(self.warnings.items())[:3]:
-            rows.append(f"注意  {warning}" + (f"（重复 {count} 次）" if count > 1 else ""))
-        if self.failure and self.status in {"失败", "已中断"}:
-            rows += [f"原因  {self.failure}", "下一步  打开完整日志，检查首条错误及对应输入。"]
-        if finished and self.status == "已完成" and self.project:
+            rows.append(f"Warning  {warning}" + (f" ({count} occurrences)" if count > 1 else ""))
+        if self.failure and self.status in {"Failed", "Interrupted"}:
+            rows += [f"Cause  {self.failure}", "Next step  Open the full log and check the first error and its inputs."]
+        if finished and self.status == "Complete" and self.project:
             if self.mode == "qc":
-                rows.append(f"输出  {self.project}/06_downstream/DNAme_QC_Information.csv")
+                rows.append(f"Output  {self.project}/06_downstream/DNAme_QC_Information.csv")
             else:
-                rows += [f"结果  {self.project}/03_results/", f"报告  {self.project}/03_results/QC_Results/multiqc_report.html"]
-        rows.append(f"日志  {self.detail_log or self.result_log or self.log_path}")
-        # 控制字符只在展示时转义，完整日志与实际传给OS的路径保持原字节语义。
+                rows += [f"Results  {self.project}/03_results/", f"Report  {self.project}/03_results/QC_Results/multiqc_report.html"]
+        rows.append(f"Log  {self.detail_log or self.result_log or self.log_path}")
+        # Escape control characters for display while preserving the raw log and the bytes in paths passed to the OS.
         return [json.dumps(row,ensure_ascii=False) if any(ord(c)<32 or ord(c)==127 for c in row) else row for row in rows]
 
 
 class ProcessSampler:
-    """采样活跃进程；RSS 求和包含共享页，不用于预算或精确峰值判定。"""
+    """Sample active processes. Aggregate RSS includes shared pages and is unsuitable for budgets or exact peaks."""
 
     def __init__(self, pid: int):
         self.pid, self.previous = pid, {}
@@ -368,14 +387,14 @@ class ProcessSampler:
             root = psutil.Process(self.pid)
             created = root.create_time()
             if self.root_created is not None and created != self.root_created:
-                return dict(pid=self.pid, cpu=None, rss=None, active="原进程已退出")
+                return dict(pid=self.pid, cpu=None, rss=None, active="Original process exited")
             self.root_created = created
             try:
                 children = root.children(recursive=True)
                 tree_available = True
             except (psutil.Error, OSError):
                 children, tree_available = [], False
-            # 监控目标就是当前展示进程启动的子进程，不能把自有子树一起排除。
+            # Include the subprocess tree started by the current display process in monitoring.
             excluded = {os.getpid()}
             found, current, usage, known, rss, active = [], {}, 0.0, 0, 0, []
             incomplete = False
@@ -411,8 +430,8 @@ class ProcessSampler:
                         children=len(children) if found and tree_available else None,
                         active=", ".join(p[2] for p in sorted(active, reverse=True)[:3]))
         except Exception:
-            # 可观测性失败不能成为新的科学执行 gate。
-            return dict(pid=self.pid, cpu=None, rss=None, active="不可用")
+            # Keep scientific execution independent of observation failures.
+            return dict(pid=self.pid, cpu=None, rss=None, active="Unavailable")
 
 
 def memory_mib(value: str, cpus: int, nodes: int) -> float:
@@ -454,14 +473,14 @@ class SlurmSampler:
                     cpus=cpu_count,memory_mib=requested_memory))
             view.queue_rows = rows
             view.queue_available = True
-            view.queue_note = "队列采样 " + datetime.now().astimezone().strftime('%H:%M:%S')
+            view.queue_note = "Queue sampled at " + datetime.now().astimezone().strftime('%H:%M:%S')
         except (OSError, ValueError, subprocess.SubprocessError):
             self.next_poll = now + 120
-            view.queue_note = "队列查询不可用；保留上次观测，不判定任务完成"
+            view.queue_note = "Queue query unavailable. Keeping the last observation and waiting for completion evidence."
 
 
 class Renderer:
-    """一个输出区域；渲染失败切换普通文本，绝不全局接管 stdout/stderr。"""
+    """Use one display region. Fall back to plain text if rendering fails and leave the global output streams with their owners."""
 
     def __init__(self, view: RunView, notebook: bool = False, stream: TextIO | None = None):
         self.view, self.stream = view, stream or sys.stdout
@@ -491,9 +510,9 @@ class Renderer:
             return f'<details{" open" if opened else ""}><summary>{title}</summary><pre style="white-space:pre-wrap">{html.escape(text)}</pre></details>'
         phases = [' · '.join([str(k), *value]) for k,value in view.phases.items()]
         return ('<div style="border:1px solid #8888;border-radius:8px;padding:12px;line-height:1.65">'
-            +visible+details('阶段明细与缓存使用情况', [*phases,*view.detail])
-            +details('TSS 抽样明细（完整记录见日志）',view.sampling)
-            +details('错误详情' if view.status=='失败' else '日志与诊断（最近40条）',view.diagnostics,view.status=='失败')+'</div>')
+            +visible+details('Stage details and cache use', [*phases,*view.detail])
+            +details('TSS sampling details (see the full log)',view.sampling)
+            +details('Error details' if view.status=='Failed' else 'Log and diagnostics (last 40 lines)',view.diagnostics,view.status=='Failed')+'</div>')
 
     def update(self, significant: bool = False, final: bool = False) -> None:
         now = time.monotonic()
@@ -511,15 +530,15 @@ class Renderer:
                      tuple(self.view.facts.items()),tuple(sorted((r['id'],r['state'],r['reason']) for r in self.view.queue_rows)))
                 if not final and key == self.last_plain and now-self.last_time < 300:
                     return
-                # 普通日志只写变化和心跳，不逐秒重放面板/路径。
+                # In noninteractive logs, emit changes and heartbeats only.
                 if self.last_plain is None or final:
                     text='\n'.join(self.view.lines())
                 else:
-                    text=f'[{datetime.now().astimezone().strftime("%H:%M:%S%z")}] {self.view.status} · {self.view.phase} · 已用 {duration(now-self.view.started)}'
+                    text=f'[{datetime.now().astimezone().strftime("%H:%M:%S%z")}] {self.view.status} · {self.view.phase} · Elapsed {duration(now-self.view.started)}'
                     if self.view.progress:
                         text+=' · '+self.view.progress
                     if self.view.warnings:
-                        text+=' · 注意：'+next(reversed(self.view.warnings))
+                        text+=' · Warning: '+next(reversed(self.view.warnings))
                     if self.view.facts:
                         text+=' · '+list(self.view.facts.values())[-1]
                 print(text,file=self.stream,flush=True)
@@ -529,7 +548,7 @@ class Renderer:
             self._stop_live()
             self.handle=None
             try:
-                print(f'显示已退化为普通文本；完整日志：{self.view.log_path}',file=self.stream,flush=True)
+                print(f'Falling back to plain text. Full log: {self.view.log_path}',file=self.stream,flush=True)
             except Exception:
                 pass
 
@@ -551,7 +570,7 @@ class _Interrupted(BaseException):
 
 
 def _stop_command(process: subprocess.Popen, signum: int) -> None:
-    """只信号本次新建的进程组；等待原入口的清理，超时后回收该组。"""
+    """Signal only the new process group. Allow the original entry point to clean up, then reap the group after the timeout."""
     try:
         os.killpg(process.pid, signum)
     except ProcessLookupError:
@@ -560,7 +579,7 @@ def _stop_command(process: subprocess.Popen, signum: int) -> None:
         process.wait(timeout=20)
     except subprocess.TimeoutExpired:
         pass
-    # 父命令完成清理或超时后，回收仍在本组运行的后代；wait只等待直接子进程。
+    # Reap remaining group descendants after the parent command cleans up or times out. wait covers the direct child only.
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -571,7 +590,7 @@ def _stop_command(process: subprocess.Popen, signum: int) -> None:
 def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
                   project: Path | None = None, budget: int | None = None,
                   env: dict | None = None, notebook: bool = False) -> int:
-    """父进程观测独立子进程；输出直接落盘，无未消费 PIPE 或科学文件扫描。"""
+    """Observe a separate child from the parent. Write output directly to disk and avoid scientific file scans."""
     environment=dict(os.environ if env is None else env)
     environment[CHILD_ENV]='1'
     environment['PYTHONUNBUFFERED']='1'
@@ -583,7 +602,7 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
         log_stream=log_path.open('xb')
     except OSError as exc:
         try:
-            print(f'无法创建展示日志，使用原生输出：{exc}',file=sys.stderr,flush=True)
+            print(f'Cannot create the display log. Using native output: {exc}',file=sys.stderr,flush=True)
         except Exception:
             pass
     view=RunView(mode,title,log_path,project,budget) if log_stream is not None else None
@@ -596,7 +615,7 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
         nonlocal interrupted_by
         if interrupted_by is None:
             interrupted_by=signum
-            # 启动期间先记录信号。子进程句柄归属明确后才能转发和回收。
+            # Record signals during launch. Forward signals and reap only after the caller owns the child handle.
             if process is not None:
                 raise _Interrupted(signum)
 
@@ -616,7 +635,7 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
             if notebook and saved:
                 signal.signal(signal.SIGINT,saved[signal.SIGINT])
                 saved.clear()
-            # 日志不可用时保留原生流，执行与中断仍走同一进程组所有权边界。
+            # Keep native streams if logging is unavailable. Execution and interruption retain the same process-group ownership.
             if log is None:
                 code=process.wait()
                 return 128-code if code < 0 else code
@@ -627,19 +646,19 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
             while True:
                 code=process.poll()
                 changed=False
-                # 单轮读取有界；结束时仍排空已经落盘的全部日志。
+                # Read bounded chunks on each iteration and drain all readable logged output at completion.
                 for cursor in list(cursors.values()):
                     for line in cursor.read(final=code is not None):
-                        # Doctor验证调用把stdout重定向到detail；summary文件才包含完整状态。
+                        # Doctor redirects validation stdout to the detail log. Read the summary file for complete stage status.
                         if (mode == 'doctor' and view.summary_log is not None and cursor.path == log_path
                                 and not re.match(r'^(?:ERROR:|Traceback|\w+Error:)',line)):
                             continue
                         try:
                             changed=view.consume(line) or changed
                         except Exception:
-                            pass  # 展示解析不改变子进程结果；原始文本仍完整落盘。
+                            pass  # Leave the child's result authoritative and record the complete original text.
                     if cursor.read_failed:
-                        view.warnings['部分日志暂不可读；保留原日志及子命令退出码'] = 1
+                        view.warnings['Some log files are temporarily unreadable. The original logs and child exit code are preserved.'] = 1
                 for source in (view.result_log, view.summary_log):
                     if source is not None and source not in cursors:
                         cursors[source]=LogCursor(source)
@@ -647,7 +666,7 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
                 if now-last_sample >= 2:
                     resources=sampler.sample(now)
                     if resources.get('rss') is None:
-                        # 历史峰值仍有效，但失去观测后不能把旧CPU/RSS冒充当前值。
+                        # Retain historical peaks but drop current CPU and RSS when observations become unavailable.
                         resources['peak']=view.resources.get('peak')
                         resources['scope']=view.resources.get('scope')
                     view.resources=resources
@@ -656,7 +675,7 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
                 renderer.update(significant=changed)
                 if code is not None:
                     try:
-                        # 诊断文件失去读取权限不能让已退出的命令永久等待排空。
+                        # Allow exited commands to finish even when diagnostic files become unreadable.
                         drained=all(c.offset >= c.path.stat().st_size for c in cursors.values()
                                     if not c.read_failed and c.path.exists())
                     except OSError:
@@ -669,7 +688,7 @@ def run_displayed(command: list[str], *, mode: str, title: str, log_dir: Path,
             view.finish(code)
             if code:
                 try:
-                    print(f'ERROR: 子命令失败（rc={code}）；日志：{log_path}',file=sys.stderr,flush=True)
+                    print(f'ERROR: Child command failed (exit code {code}). Full log: {log_path}',file=sys.stderr,flush=True)
                     print('\n'.join(list(view.diagnostics)[-8:]),file=sys.stderr,flush=True)
                 except Exception:
                     pass

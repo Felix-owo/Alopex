@@ -1,1 +1,1 @@
-"""Alopex下游计算与绘图；调用方直接导入所属模块。"""
+"""Alopex downstream analysis and plotting. Import functions from their respective modules."""
