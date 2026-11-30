@@ -410,80 +410,39 @@ enum BarcodeMatch<'a> {
 type DistMap = AHashMap<Vec<u8>, MatchCandidate>;
 
 struct BarcodeIndex {
-    full: DistMap,
-    shifted: DistMap,
+    candidates: DistMap,
     barcode_len: usize,
 }
 
 impl BarcodeIndex {
-
-    fn from_barcodes(
-        barcodes: impl IntoIterator<Item = String>,
+    fn from_barcodes<'a>(
+        barcodes: impl IntoIterator<Item = &'a str>,
         barcode_len: usize,
+        mode: DemuxMode,
     ) -> Self {
-        let mut full = DistMap::new();
-        let mut shifted = DistMap::new();
-        let bases = b"ACGT";
-
-        for barcode in barcodes {
-            let seq = barcode.trim().to_ascii_uppercase().into_bytes();
-            if seq.len() < barcode_len {
-                continue;
+        let mut candidates = DistMap::new();
+        for id in barcodes {
+            let key = id.as_bytes();
+            Self::insert_candidate(&mut candidates, key.to_vec(), id, 0);
+            for (pos, &original) in key.iter().enumerate() {
+                for &base in b"ACGT" {
+                    if base != original {
+                        let mut substitution = key.to_vec();
+                        substitution[pos] = base;
+                        Self::insert_candidate(&mut candidates, substitution, id, 1);
+                    }
+                }
             }
-            let id = String::from_utf8_lossy(&seq).to_string();
-            let key = seq[..barcode_len].to_vec();
-
-            Self::insert_candidate(&mut full, key.clone(), &id, 0);
-            Self::gen_one_substitution_candidates(&key, bases, |candidate, dist| {
-                Self::insert_candidate(&mut full, candidate, &id, dist);
-            });
-
-            if barcode_len > 1 {
-                let shifted_key = seq[1..barcode_len].to_vec();
-                Self::insert_candidate(&mut shifted, shifted_key, &id, 0);
+            // Only plate layouts admit loss of the first barcode base. Each index holds one full length.
+            if !mode.is_droplet() {
+                Self::insert_candidate(&mut candidates, key[1..].to_vec(), id, 0);
             }
         }
-
-        Self {
-            full,
-            shifted,
-            barcode_len,
-        }
+        Self { candidates, barcode_len }
     }
 
-    fn len(&self) -> usize {
-        self.barcode_len
-    }
-
-    fn match_cascade(&self, seq: &[u8]) -> BarcodeMatch<'_> {
-        if seq
-            .iter()
-            .any(|base| !matches!(*base, b'A' | b'C' | b'G' | b'T'))
-        {
-            return BarcodeMatch::None;
-        }
-        let direct = Self::match_candidate(self.full.get(seq));
-        if direct != BarcodeMatch::None {
-            return direct;
-        }
-        if seq.len() + 1 == self.barcode_len {
-            return Self::match_candidate(self.shifted.get(seq));
-        }
-        BarcodeMatch::None
-    }
-
-    fn match_simple(&self, seq: &[u8]) -> BarcodeMatch<'_> {
-        if seq
-            .iter()
-            .any(|base| !matches!(*base, b'A' | b'C' | b'G' | b'T'))
-        {
-            return BarcodeMatch::None;
-        }
-        Self::match_candidate(self.full.get(seq))
-    }
-
-    fn match_candidate(candidate: Option<&MatchCandidate>) -> BarcodeMatch<'_> {
-        match candidate {
+    fn lookup(&self, seq: &[u8]) -> BarcodeMatch<'_> {
+        match self.candidates.get(seq) {
             Some(MatchCandidate::Unique { id, .. }) => BarcodeMatch::Unique { id: id.as_str() },
             Some(MatchCandidate::Ambiguous { .. }) => BarcodeMatch::Ambiguous,
             None => BarcodeMatch::None,
@@ -529,22 +488,6 @@ impl BarcodeIndex {
             }
         }
     }
-
-    fn gen_one_substitution_candidates<F>(seq: &[u8], bases: &[u8], mut insert: F)
-    where
-        F: FnMut(Vec<u8>, u8),
-    {
-        for pos in 0..seq.len() {
-            for &base in bases {
-                if base == seq[pos] {
-                    continue;
-                }
-                let mut candidate = seq.to_vec();
-                candidate[pos] = base;
-                insert(candidate, 1);
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,7 +502,6 @@ enum TerminalFate {
 struct ProcResult<'a> {
     trim_start: usize,
     category: &'a str,
-    is_valid: bool,
     fate: TerminalFate,
 }
 
@@ -568,7 +510,6 @@ impl<'a> ProcResult<'a> {
         Self {
             trim_start: 0,
             category: "unmatched",
-            is_valid: false,
             fate: TerminalFate::Unmatched,
         }
     }
@@ -580,19 +521,13 @@ impl<'a> ProcResult<'a> {
         }
     }
 
-    fn assigned(
-        assigned_barcode: &'a str,
-        trim_start: usize,
-    ) -> Self {
+    fn assigned(assigned_barcode: &'a str, trim_start: usize) -> Self {
         Self {
             trim_start,
             category: assigned_barcode,
-            is_valid: true,
             fate: TerminalFate::DnaAssigned,
         }
     }
-
-
 }
 
 fn main() {
@@ -654,8 +589,7 @@ fn run() -> Result<()> {
     );
 
     let cell_rows = load_barcode_map(&config.barcode_map, config.mode)?;
-    let dna_bc_lengths = resolve_barcode_lengths(&cell_rows)?;
-    validate_effective_barcode_prefixes(&cell_rows, &dna_bc_lengths)?;
+    let dna_bc_lengths = resolve_barcode_lengths(&cell_rows);
     prepare_output_roots(&config, droplet_spool.as_deref(), &cell_rows)?;
     let dna_bc_lengths_label = dna_bc_lengths
         .iter()
@@ -666,17 +600,15 @@ fn run() -> Result<()> {
         dna_bc_lengths_label, config.dna_w_spacer_len);
     log::info!("Using demultiplexing mode: {:?}", config.mode);
 
-    let mixed_dna_lengths = dna_bc_lengths.len() > 1;
     let dna_indices = Arc::new(
         dna_bc_lengths
             .iter()
             .map(|&dna_bc_len| {
                 let dna_barcodes = cell_rows
                     .iter()
-                    .filter(move |row| !mixed_dna_lengths || row.dna_barcode.len() == dna_bc_len)
-                    .map(|row| row.dna_barcode.clone());
-                let mut index =
-                    BarcodeIndex::from_barcodes(dna_barcodes, dna_bc_len);
+                    .filter(move |row| row.dna_barcode.len() == dna_bc_len)
+                    .map(|row| row.dna_barcode.as_str());
+                let mut index = BarcodeIndex::from_barcodes(dna_barcodes, dna_bc_len, config.mode);
                 if config.mode.is_droplet() {
                     droplet::protect_design(&mut index)?;
                 }
@@ -879,17 +811,12 @@ fn process_chunk(
             dna_w_spacer_len,
         );
         acc.fates.record(result.fate);
-        if result.fate == TerminalFate::Short {
+        if result.fate != TerminalFate::DnaAssigned {
+            acc.bucket_mut(BucketKey::Unmatched).count += 1;
             continue;
         }
-        let key = bucket_key_for_result(&result);
-        let is_matched_bucket = key.is_matched();
-        let bucket = acc.bucket_mut(key);
+        let bucket = acc.bucket_mut(BucketKey::Dna(result.category.to_string()));
         bucket.count += 1;
-
-        if !is_matched_bucket {
-            continue;
-        }
 
         write_fastq_record(
             &mut bucket.r1_raw,
@@ -898,7 +825,6 @@ fn process_chunk(
             &input.r1_quals[r1_start..r1_end],
             result.trim_start,
             None,
-            result.is_valid,
         )?;
         write_fastq_record(
             &mut bucket.r2_raw,
@@ -907,18 +833,9 @@ fn process_chunk(
             &input.r2_quals[r2_start..r2_end],
             0,
             None,
-            false,
         )?;
     }
     Ok(())
-}
-
-fn bucket_key_for_result(result: &ProcResult<'_>) -> BucketKey {
-    if result.is_valid {
-        BucketKey::Dna(result.category.to_string())
-    } else {
-        BucketKey::Unmatched
-    }
 }
 
 fn init_tables() {
@@ -1061,20 +978,21 @@ mod tests {
     fn droplet_correction_rejects_equal_neighbors_but_keeps_exact() {
         let a = "AAAAAAAAAAAAAAAAA".to_string();
         let b = "TGAAAAAAAAAAAAAAA".to_string();
-        let index = BarcodeIndex::from_barcodes([a.clone(), b], 17);
+        let index = BarcodeIndex::from_barcodes([a.as_str(), b.as_str()], 17, DemuxMode::DdMet3);
         assert_eq!(
-            index.match_simple(a.as_bytes()),
+            index.lookup(a.as_bytes()),
             BarcodeMatch::Unique { id: &a }
         );
         assert_eq!(
-            index.match_simple(b"TAAAAAAAAAAAAAAAA"),
+            index.lookup(b"TAAAAAAAAAAAAAAAA"),
             BarcodeMatch::Ambiguous
         );
         assert_eq!(
-            index.match_simple(b"CAAAAAAAAAAAAAAAA"),
+            index.lookup(b"CAAAAAAAAAAAAAAAA"),
             BarcodeMatch::Unique { id: &a }
         );
-        assert_eq!(index.match_simple(b"NAAAAAAAAAAAAAAAA"), BarcodeMatch::None);
+        assert_eq!(index.lookup(b"NAAAAAAAAAAAAAAAA"), BarcodeMatch::None);
+        assert_eq!(index.lookup(&a.as_bytes()[1..]), BarcodeMatch::None);
     }
 
     #[test]
@@ -1085,25 +1003,25 @@ mod tests {
         assert_eq!(design.len(), 829_440);
         assert!(design.contains(a.as_bytes()) && design.contains(b.as_bytes()));
         assert!(!design.contains(b"AAAAAAAAAAAAAAAAA".as_slice()));
-        let mut index = BarcodeIndex::from_barcodes([a.clone(), b.clone()], 17);
+        let mut index = BarcodeIndex::from_barcodes([a.as_str(), b.as_str()], 17, DemuxMode::DdMet5);
         droplet::protect_design(&mut index).unwrap();
         assert_eq!(
-            index.match_simple(a.as_bytes()),
+            index.lookup(a.as_bytes()),
             BarcodeMatch::Unique { id: &a }
         );
         assert_eq!(
-            index.match_simple(b.as_bytes()),
+            index.lookup(b.as_bytes()),
             BarcodeMatch::Unique { id: &b }
         );
         assert_eq!(
-            index.match_simple(b"AAAGAAGAAGAATAGAA"),
+            index.lookup(b"AAAGAAGAAGAATAGAA"),
             BarcodeMatch::Ambiguous
         );
         assert_eq!(
-            index.match_simple(b"CAAGAAGAAGAATAGAG"),
+            index.lookup(b"CAAGAAGAAGAATAGAG"),
             BarcodeMatch::Unique { id: &a }
         );
-        assert_eq!(index.match_simple(b"AAAGAAGAAGAATGAGT"), BarcodeMatch::None);
+        assert_eq!(index.lookup(b"AAAGAAGAAGAATGAGT"), BarcodeMatch::None);
     }
 
     use super::*;
@@ -1307,7 +1225,6 @@ mod tests {
                 b"IIII",
                 0,
                 Some(b"UMI"),
-                false,
             )
             .unwrap();
             names.push(output.split(|byte| *byte == b'\n').next().unwrap().to_vec());
@@ -1363,7 +1280,6 @@ mod tests {
                     b"IIII",
                     0,
                     Some(b"ACGTACGTACGT"),
-                    false,
                 )
                 .expect("valid UMI FASTQ");
                 assert_eq!(
@@ -1388,8 +1304,7 @@ mod tests {
             row("ACGTACGT", "1"),
             row("ACGTACGTAA", "2"),
         ];
-        let dna = infer_barcode_lengths(&rows, "DNA", |item| item.dna_barcode.as_str())
-            .expect("DNA layout supports registered 8/10bp barcodes");
+        let dna = resolve_barcode_lengths(&rows);
         assert_eq!(dna, vec![10, 8]);
     }
 
@@ -1400,19 +1315,18 @@ mod tests {
             row("ACGTACGT", "1"),
             row("TGCATGCAAA", "2"),
         ];
-        let lengths = infer_barcode_lengths(&rows, "DNA", |item| item.dna_barcode.as_str())
-            .expect("mixed DNA lengths should be supported");
+        let lengths = resolve_barcode_lengths(&rows);
         assert_eq!(lengths, vec![10, 8]);
 
-        let mixed = lengths.len() > 1;
         let indices = lengths
             .iter()
             .map(|&len| {
                 BarcodeIndex::from_barcodes(
                     rows.iter()
-                        .filter(move |item| !mixed || item.dna_barcode.len() == len)
-                        .map(|item| item.dna_barcode.clone()),
+                        .filter(move |item| item.dna_barcode.len() == len)
+                        .map(|item| item.dna_barcode.as_str()),
                     len,
+                    DemuxMode::DnaOnly,
                 )
             })
             .collect::<Vec<_>>();
@@ -1430,7 +1344,6 @@ mod tests {
                 dna_lut,
                         0,
             );
-            assert!(result.is_valid, "barcode {:?} should match", barcode);
             assert_eq!(result.fate, TerminalFate::DnaAssigned);
             assert_eq!(result.category, std::str::from_utf8(barcode).unwrap());
         }
@@ -1441,7 +1354,7 @@ mod tests {
         init_tables();
         let lut = DNA_NATIVE_TABLE.get().unwrap();
         assert_ne!(lut[b'G' as usize], lut[b'A' as usize]);
-        let index = BarcodeIndex::from_barcodes(vec!["ACGTACGT".to_string()], 8);
+        let index = BarcodeIndex::from_barcodes(["ACGTACGT"], 8, DemuxMode::DnaOnly);
         let indices = vec![index];
         let mut read = b"ACGTACGT".to_vec();
         read.extend_from_slice(ME_SEQ);
@@ -1453,7 +1366,6 @@ mod tests {
             lut,
             0,
         );
-        assert!(result.is_valid);
         assert_eq!(result.fate, TerminalFate::DnaAssigned);
         assert_eq!(result.trim_start, 8 + ME_SEQ.len() + LEN_GAP_AFTER_ME);
         let mut converted = read.clone();
@@ -1468,13 +1380,13 @@ mod tests {
             lut,
             0,
         );
-        assert!(!result.is_valid);
+        assert_ne!(result.fate, TerminalFate::DnaAssigned);
     }
 
     #[test]
     fn dna_indel_fallback_trims_at_actual_anchor_end() {
         init_tables();
-        let index = BarcodeIndex::from_barcodes(["ACGTACGT".to_string()], 8);
+        let index = BarcodeIndex::from_barcodes(["ACGTACGT"], 8, DemuxMode::DnaOnly);
         for lut in [
             DNA_NATIVE_TABLE.get().unwrap(),
             DNA_BISULFITE_TABLE.get().unwrap(),
@@ -1488,7 +1400,7 @@ mod tests {
                 }
                 let read = [b"ACGTACGT".as_slice(), &anchor, b"NNNNNNNNN", b"GACTACGT"].concat();
                 let assigned = process_read(&read, std::slice::from_ref(&index), lut, 0);
-                assert!(assigned.is_valid);
+                assert_eq!(assigned.fate, TerminalFate::DnaAssigned);
                 assert_eq!(
                     &read[assigned.trim_start..],
                     b"GACTACGT",
@@ -1501,7 +1413,7 @@ mod tests {
     #[test]
     fn plate_me_requires_a_unique_insert_boundary_at_a_supported_barcode() {
         init_tables();
-        let index = BarcodeIndex::from_barcodes(["TTACCGAC".to_owned()], 8);
+        let index = BarcodeIndex::from_barcodes(["TTACCGAC"], 8, DemuxMode::DnaOnly);
         for lut in [DNA_NATIVE_TABLE.get().unwrap(), DNA_BISULFITE_TABLE.get().unwrap()] {
             for spacer in [b"".as_slice(), b"TTT".as_slice()] {
                 // A later exact ME belongs to the insert. The on-layout ME has a two-base deletion.
@@ -1509,7 +1421,7 @@ mod tests {
                 anchor.drain(7..9);
                 let read = [b"TTACCGAC", spacer, &anchor, b"NNNNNNNNN", ME_SEQ].concat();
                 let hit = process_read(&read, std::slice::from_ref(&index), lut, spacer.len());
-                assert!(hit.is_valid);
+                assert_eq!(hit.fate, TerminalFate::DnaAssigned);
                 assert_eq!(&read[hit.trim_start..], ME_SEQ);
             }
             // An internal deletion near the end can also pass the fixed-length mismatch test.
@@ -1517,7 +1429,7 @@ mod tests {
             anchor.remove(16);
             let read = [b"TTACCGAC".as_slice(), &anchor, b"NNNNNNNNN", b"TCAA"].concat();
             let hit = process_read(&read, std::slice::from_ref(&index), lut, 0);
-            assert!(hit.is_valid);
+            assert_eq!(hit.fate, TerminalFate::DnaAssigned);
             assert_eq!(&read[hit.trim_start..], b"TCAA");
 
             // The final ME base could be substituted or deleted. Either choice costs one edit.
@@ -1535,14 +1447,14 @@ mod tests {
             ("GTCATCGT", "CGTCTTCGTA", "CGTCTTCGTA", TerminalFate::DnaAssigned),
             ("ACGTACGT", "GTACGTACGT", "TACGTACGT", TerminalFate::Ambiguous),
         ] {
-            let short_index = BarcodeIndex::from_barcodes([short.to_owned()], 8);
-            let long_index = BarcodeIndex::from_barcodes([long.to_owned()], 10);
+            let short_index = BarcodeIndex::from_barcodes([short], 8, DemuxMode::DnaOnly);
+            let long_index = BarcodeIndex::from_barcodes([long], 10, DemuxMode::DnaOnly);
             let mut indices = [short_index, long_index];
             let read = [observed.as_bytes(), ME_SEQ, b"NNNNNNNNN", b"TCAA"].concat();
             for _ in 0..2 {
                 let result = process_read(&read, &indices, lut, 0);
                 assert_eq!(result.fate, expected);
-                if result.is_valid {
+                if result.fate == TerminalFate::DnaAssigned {
                     assert_eq!(result.category, long);
                     assert_eq!(&read[result.trim_start..], b"TCAA");
                 }
@@ -1554,14 +1466,11 @@ mod tests {
     #[test]
     fn exact_barcode_overrides_ambiguous_one_mismatch_candidate() {
         let index = BarcodeIndex::from_barcodes(
-            vec![
-                "AAAAAAAA".to_string(),
-                "AAAAAAAC".to_string(),
-                "AAAAAAAG".to_string(),
-            ],
+            ["AAAAAAAA", "AAAAAAAC", "AAAAAAAG"],
             8,
+            DemuxMode::DnaOnly,
         );
-        match index.match_simple(b"AAAAAAAG") {
+        match index.lookup(b"AAAAAAAG") {
             BarcodeMatch::Unique { id } => {
                 assert_eq!(id, "AAAAAAAG");
             }
@@ -1572,15 +1481,15 @@ mod tests {
 
     #[test]
     fn observed_n_is_not_imputed_by_one_substitution_matching() {
-        let index = BarcodeIndex::from_barcodes(vec!["ACGTACGT".to_string()], 8);
-        assert_eq!(index.match_simple(b"ACGTACGN"), BarcodeMatch::None);
+        let index = BarcodeIndex::from_barcodes(["ACGTACGT"], 8, DemuxMode::DnaOnly);
+        assert_eq!(index.lookup(b"ACGTACGN"), BarcodeMatch::None);
     }
 
 
     #[test]
     fn dna_layout_requires_at_least_one_insert_base_after_gap() {
         init_tables();
-        let index = BarcodeIndex::from_barcodes(vec!["ACGTACGT".to_string()], 8);
+        let index = BarcodeIndex::from_barcodes(["ACGTACGT"], 8, DemuxMode::DnaOnly);
         let lut = DNA_BISULFITE_TABLE.get().expect("DNA LUT");
 
         let mut no_insert = Vec::new();
@@ -1589,13 +1498,11 @@ mod tests {
         no_insert.extend_from_slice(&vec![b'N'; LEN_GAP_AFTER_ME]);
         let rejected =
             process_read(&no_insert, std::slice::from_ref(&index), lut, 0);
-        assert!(!rejected.is_valid);
         assert_eq!(rejected.fate, TerminalFate::Unmatched);
 
         no_insert.push(b'G');
         let assigned =
             process_read(&no_insert, std::slice::from_ref(&index), lut, 0);
-        assert!(assigned.is_valid);
         assert_eq!(assigned.fate, TerminalFate::DnaAssigned);
     }
 }

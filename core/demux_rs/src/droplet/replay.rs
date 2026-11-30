@@ -3,7 +3,6 @@ use super::spool::*;
 use crate::compression::compress_plain_buffer;
 use crate::*;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
 fn compress_parallel(acc: &mut AccumulationBuffer, threads: usize) -> Result<()> {
@@ -84,7 +83,7 @@ fn consumed_spool_cache_ranges_wait_for_complete_batches_and_full_pages() {
 fn prepare_replay_block(
     block: &Block,
     mode: DemuxMode,
-    readers: &[std::sync::Mutex<File>],
+    readers: &[File],
     indices: &Arc<Vec<BarcodeIndex>>,
     barcode_ids: &AHashMap<&str, usize>,
     barcode_list: &[String],
@@ -97,40 +96,13 @@ fn prepare_replay_block(
         .par_iter()
         .enumerate()
         .map(|(shard, segment)| {
-            let raw = {
-                if segment.bytes == 0 {
-                    anyhow::ensure!(segment.raw_bytes == 0, "empty compressed segment");
-                    Vec::new()
-                } else {
-                    anyhow::ensure!(
-                        segment.raw_bytes <= 1024 * 1024 * 1024
-                            && segment.bytes <= 1024 * 1024 * 1024,
-                        "oversized segment"
-                    );
-                    let mut gz = vec![0u8; segment.bytes as usize];
-                    {
-                        let mut file = readers[shard]
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("poisoned spool reader"))?;
-                        file.seek(SeekFrom::Start(segment.offset))?;
-                        file.read_exact(&mut gz)?;
-                    }
-                    let mut raw = vec![0u8; segment.raw_bytes as usize];
-                    let n = libdeflate::Decompressor::new().gzip_decompress(&gz, &mut raw)?;
-                    anyhow::ensure!(n == raw.len(), "decompressed size mismatch");
-                    raw
-                }
-            };
+            let raw = decode(&readers[shard], segment)?;
             let mut selected = Vec::new();
             let mut fates = FateCounts::default();
-            let mut seen = 0u64;
-            walk(&raw, mode, |record| {
-                anyhow::ensure!(
-                    u64::from(record.ordinal) < block.pairs,
-                    "ordinal outside block"
-                );
-                seen += 1;
-                match indices[0].match_simple(record.barcode) {
+            let mut ordinals = Vec::new();
+            walk(&raw, mode, shard, block, |record| {
+                ordinals.push(record.ordinal);
+                match indices[0].lookup(record.barcode) {
                     BarcodeMatch::Unique { id } if !record.short_r2 => {
                         fates.dna_assigned += 1;
                         let first = record.r1.as_ptr() as usize - raw.as_ptr() as usize;
@@ -151,7 +123,7 @@ fn prepare_replay_block(
                 }
                 Ok(())
             })?;
-            Ok((selected, fates, seen, raw))
+            Ok((selected, fates, ordinals, raw))
         })
         .collect();
     let selected = selected?;
@@ -162,23 +134,21 @@ fn prepare_replay_block(
     acc.fates.unmatched = block.base_unmatched;
     acc.fates.short = block.base_short;
     let mut records = Vec::new();
-    let mut seen = block.base_ambiguous + block.base_unmatched + block.base_short;
+    let mut ordinals = Vec::new();
     let mut raw_shards = Vec::new();
-    for (mut selected, fates, n, raw) in selected {
+    for (mut selected, fates, mut shard_ordinals, raw) in selected {
         acc.fates.add_assign(fates);
-        seen += n;
+        ordinals.append(&mut shard_ordinals);
         records.append(&mut selected);
         raw_shards.push(raw);
     }
     anyhow::ensure!(
-        seen == block.pairs && acc.fates.input_read_pairs() == block.pairs,
+        acc.fates.input_read_pairs() == block.pairs,
         "replay pair conservation"
     );
+    ordinals.sort_unstable();
+    anyhow::ensure!(ordinals.windows(2).all(|w| w[0] != w[1]), "duplicate spool ordinal");
     records.sort_unstable_by_key(|r| r.0);
-    anyhow::ensure!(
-        records.windows(2).all(|w| w[0].0 < w[1].0),
-        "duplicate selected ordinal"
-    );
     let mut groups: Vec<Vec<_>> = (0..barcode_list.len()).map(|_| Vec::new()).collect();
     for record in records {
         groups[record.1].push(record);
@@ -228,7 +198,7 @@ pub(crate) fn run(
         "replay input mismatch"
     );
     let readers = (0..manifest.shards)
-        .map(|shard| File::open(spool.join(format!("{shard:04}.pack"))).map(std::sync::Mutex::new))
+        .map(|shard| File::open(spool.join(format!("{shard:04}.pack"))))
         .collect::<std::io::Result<Vec<_>>>()?;
     let max_raw = blocks
         .iter()
@@ -291,12 +261,10 @@ pub(crate) fn run(
                     if let Some((offset, length)) =
                         consumed_spool_range(released[shard], end, last.id + 1 == manifest.blocks)
                     {
-                        if let Ok(file) = readers[shard].lock() {
-                            cache_calls += 1;
-                            cache_requested += length;
-                            if !release_consumed_spool(&file, offset, length) {
-                                cache_failed += 1;
-                            }
+                        cache_calls += 1;
+                        cache_requested += length;
+                        if !release_consumed_spool(&readers[shard], offset, length) {
+                            cache_failed += 1;
                         }
                         released[shard] = offset + length;
                     }
@@ -324,12 +292,13 @@ pub(crate) fn run(
     })();
     drop(tx);
     let _ = tx_completion.send(processing.is_ok());
-    let written = writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("replay writer panic"));
-    let drained = drain.join().map_err(|_| anyhow::anyhow!("recycle panic"));
-    written??;
+    let written = join_thread(writer, "replay writer").and_then(|result| result);
+    let drained = join_thread(drain, "replay recycle");
+    if let (Err(read), Err(write)) = (&processing, &written) {
+        anyhow::bail!("Droplet replay failed: {read:#}. Writer: {write:#}");
+    }
     processing?;
+    written?;
     drained?;
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&private_report)?)?;
     anyhow::ensure!(

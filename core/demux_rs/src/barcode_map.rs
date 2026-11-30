@@ -286,77 +286,9 @@ pub(super) fn validate_unique_barcode(
     Ok(())
 }
 
-pub(super) fn resolve_barcode_lengths(rows: &[CellRow]) -> Result<Vec<usize>> {
-    infer_barcode_lengths(rows, "DNA", |row| row.dna_barcode.as_str())
-}
-
-pub(super) fn infer_barcode_lengths<F>(
-    rows: &[CellRow],
-    label: &str,
-    get_barcode: F,
-) -> Result<Vec<usize>>
-where
-    F: Fn(&CellRow) -> &str,
-{
-    let mut lengths = rows
-        .iter()
-        .map(|row| get_barcode(row).len())
-        .collect::<Vec<_>>();
+pub(super) fn resolve_barcode_lengths(rows: &[CellRow]) -> Vec<usize> {
+    let mut lengths: Vec<_> = rows.iter().map(|row| row.dna_barcode.len()).collect();
     lengths.sort_unstable_by(|a, b| b.cmp(a));
     lengths.dedup();
-    match lengths.as_slice() {
-        [] => anyhow::bail!("Barcode_Map.csv has no {} barcode rows", label),
-        [0] => anyhow::bail!("{} barcode length cannot be 0", label),
-        _ if lengths.contains(&0) => anyhow::bail!("{} barcode length cannot be 0", label),
-        _ => Ok(lengths),
-    }
-}
-
-
-pub(super) fn validate_effective_barcode_prefixes(
-    rows: &[CellRow],
-    dna_lengths: &[usize],
-) -> Result<()> {
-    let mixed_dna_lengths = dna_lengths.len() > 1;
-    for &dna_len in dna_lengths {
-        validate_effective_prefixes_for_modality(
-            rows,
-            dna_len,
-            mixed_dna_lengths.then_some(dna_len),
-            |row| row.dna_barcode.as_str(),
-        )?;
-    }
-    Ok(())
-}
-
-pub(super) fn validate_effective_prefixes_for_modality<F>(
-    rows: &[CellRow],
-    barcode_len: usize,
-    actual_len_filter: Option<usize>,
-    get_barcode: F,
-) -> Result<()>
-where
-    F: Fn(&CellRow) -> &str,
-{
-    let mut seen: AHashMap<String, String> = AHashMap::new();
-    for row in rows {
-        let barcode = get_barcode(row);
-        if actual_len_filter.is_some_and(|actual_len| barcode.len() != actual_len) {
-            continue;
-        }
-        let raw_prefix = barcode[..barcode_len].to_string();
-        if let Some(existing) = seen.insert(raw_prefix.clone(), barcode.to_string()) {
-            if existing != barcode {
-                anyhow::bail!(
-                    "{} raw barcode prefix collision at length {}: '{}' and '{}' both use effective prefix '{}'. Increase barcode length or fix Barcode_Map.csv.",
-                    "DNA",
-                    barcode_len,
-                    existing,
-                    barcode,
-                    raw_prefix
-                );
-            }
-        }
-    }
-    Ok(())
+    lengths
 }

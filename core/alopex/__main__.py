@@ -82,17 +82,20 @@ from .runtime import (
     read_controller_progress,
 )
 from .science import (
-    _count_bam_pairs,
     call_droplet_cpg,
+    check_indexed_bam,
+    index_bam_for_report,
     emit_biscuit_cpg,
     emit_rastair_cpg,
     biscuit_pileup_lines,
+    mask_bismark_extraction_overlap,
     run_bismark_pair_split,
+    run_bismark_filter_summary,
     _read_biscuit_native_mapping,
     run_bsconv_extraction,
     taps_bwa_insert_model,
     write_dupsifter_mqc,
-    write_filter_summary,
+    write_biscuit_pileup_stats,
     write_taps_alignment_qc,
 )
 
@@ -158,10 +161,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     atomic.add_argument("--samtools", default="samtools")
 
 
+    stats = commands.add_parser("biscuit-pileup-stats", help="Record the identity and row count of the decompressed native VCF from stdin.")
+    stats.add_argument("--output", type=Path, required=True)
+    stats.add_argument("--sample", required=True)
+    stats.add_argument("--mapped-reads", type=int, required=True)
     pileup = commands.add_parser("biscuit-vcf", help="Validate and write the complete BISCUIT VCF for the cell.")
     biscuit_cpg = commands.add_parser("biscuit-cpg", help="Write integer BISCUIT CpG counts from native SP and CV values.")
     mapq = commands.add_parser("check-biscuit-mapq", help="Validate the native MAPQ table before publishing QC.")
     mapq.add_argument("table", type=Path)
+    index_bam = commands.add_parser("index-bam", help="Build the staged BAM index and bind it to the producer report.")
+    index_bam.add_argument("--samtools", required=True)
+    index_bam.add_argument("--extra-threads", type=int, default=0)
+    check_bam = commands.add_parser("check-indexed-bam", help="Verify a BAM and its BAI against their producer report.")
+    for command_parser in (index_bam, check_bam):
+        command_parser.add_argument("--bam", type=Path, required=True)
+        command_parser.add_argument("--report", type=Path, required=True)
     for command_parser in (pileup, biscuit_cpg):
         command_parser.add_argument("--vcf", required=True)
         command_parser.add_argument("--stats", required=True)
@@ -175,6 +189,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     taps_qc = commands.add_parser("taps-alignment-qc", help="Count retained and callable alignments in the TAPS BAM.")
     for field in ("bam", "samtools", "scratch", "sample", "output"):
         taps_qc.add_argument("--" + field, required=True)
+    taps_qc.add_argument("--build-index-threads", type=int, help="Build the BAI in job scratch with this many extra threads.")
     taps_cpg = commands.add_parser("rastair-cpg", help="Convert native Rastair counts and record control QC.")
     for field in ("bed", "reference", "alignment-qc", "output-qc", "bam", "samtools", "scratch", "vcf", "output-snp", "sample", "species"):
         taps_cpg.add_argument("--" + field, required=True)
@@ -247,6 +262,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     split.add_argument("--excluded-contigs-json", required=True)
     for field in ('--input-bam', '--bio', '--excluded'):
         split.add_argument(field, type=Path, required=True)
+    overlap = commands.add_parser("mask-bismark-overlap", help="Mask R2 methylation calls inside the physical R1 span for plate extraction.")
+    overlap.add_argument("source", type=Path)
+    overlap.add_argument("output", type=Path)
     disk = commands.add_parser("droplet-output-disk-mb", help="Estimate the scratch space needed for the complete Droplet output.")
     disk.add_argument("--spool", required=True, type=Path)
     copy_fastq = commands.add_parser("copy-demux-fastq", help="Copy complete FASTQ files from job scratch to persistent staging.")
@@ -438,6 +456,12 @@ def main(argv: list[str] | None = None) -> int:
 
         elif command == "check-biscuit-mapq":
             _read_biscuit_native_mapping(args.table)
+        elif command == "index-bam":
+            index_bam_for_report(args.bam, args.samtools, args.extra_threads, args.report)
+        elif command == "check-indexed-bam":
+            check_indexed_bam(args.bam, json.loads(args.report.read_bytes()))
+        elif command == "biscuit-pileup-stats":
+            write_biscuit_pileup_stats(sys.stdin.buffer, args.output, args.sample, args.mapped_reads)
         elif command == "biscuit-vcf":
             sys.stdout.buffer.writelines(biscuit_pileup_lines(args.vcf, args.stats, args.sample))
         elif command == "biscuit-cpg":
@@ -487,7 +511,8 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "taps-bwa-insert-model":
             print(taps_bwa_insert_model(args.r1, args.r2, args.bwa, args.prefix, args.scratch, args.threads))
         elif command == "taps-alignment-qc":
-            write_taps_alignment_qc(args.bam, args.samtools, args.scratch, args.sample, args.output)
+            write_taps_alignment_qc(args.bam, args.samtools, args.scratch, args.sample, args.output,
+                                    index_threads=args.build_index_threads)
         elif command == "rastair-cpg":
             emit_rastair_cpg(args.bed, args.reference, args.alignment_qc, args.output_qc, sys.stdout,
                              bam=args.bam, samtools=args.samtools, scratch=args.scratch,
@@ -501,6 +526,8 @@ def main(argv: list[str] | None = None) -> int:
             run_bsconv_extraction(args)
         elif command == "split-bismark-pairs":
             return run_bismark_pair_split(args)
+        elif command == "mask-bismark-overlap":
+            mask_bismark_extraction_overlap(args.source, args.output)
         elif command == "droplet-output-disk-mb":
             print(droplet_output_disk_mb(args.spool))
         elif command == "copy-demux-fastq":
@@ -515,19 +542,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("demux-identity verify-binary requires the expected revision")
                 verify_demux_binary_revision(args.path, args.expected_revision)
         elif command == "write-filter-summary":
-            write_filter_summary(
-                sample=args.sample,
-                candidate_pairs=args.candidate_pairs,
-                removed_pairs=args.removed_pairs,
-                excluded_pairs=args.excluded_pairs,
-                retained_pairs=_count_bam_pairs(args.processed_bam, args.samtools),
-                percentage=args.percentage,
-                minimum_count=args.minimum_count,
-                protocol=args.protocol,
-                high_cph_role=args.high_cph_role,
-                summary=args.summary_path,
-                multiqc=args.multiqc_path,
-            )
+            run_bismark_filter_summary(args)
 
         elif command == "benchmark-validate":
             validate_benchmark(Path(args.root), Path(args.manifest))

@@ -393,7 +393,6 @@ fn stage_batch(id: u64, input: InputChunk, shards: usize, mode: DemuxMode) -> Re
                 let out = &mut raw[shard(layout.barcode, shards)];
                 append_u32(out, i)?;
                 out.extend_from_slice(layout.barcode);
-                out.push(u8::from(r2.len() <= 9));
                 let key = if mode == DemuxMode::DdMet5 { droplet::molecule_key(&layout, seq) } else { None };
                 out.push(u8::from(key.is_some()));
                 out.extend_from_slice(&key.unwrap_or(0).to_le_bytes());
@@ -407,10 +406,9 @@ fn stage_batch(id: u64, input: InputChunk, shards: usize, mode: DemuxMode) -> Re
                     qual,
                     layout.trim_start,
                     Some(layout.umi),
-                    true,
                 )?;
                 let second = out.len();
-                write_fastq_record(out, id2, r2, q2, 9, Some(layout.umi), true)?;
+                write_fastq_record(out, id2, r2, q2, 9, Some(layout.umi))?;
                 let n1 = u32::try_from(second - first)?;
                 let n2 = u32::try_from(out.len() - second)?;
                 out[length_at..length_at + 4].copy_from_slice(&n1.to_le_bytes());
@@ -854,7 +852,7 @@ pub(crate) fn run() -> Result<()> {
         serde_json::json!({"compute_threads":compute_threads,"inflight_chunks":capacity,"inline_count_bytes":std::mem::size_of::<CompactCount>(),"count_table_shards":64,"batch_pairs":args.batch_pairs,"rank_key_bytes":std::mem::size_of::<([u8;17],u64)>(),"pairs":total,"blocks":next,"wall_seconds":start.elapsed().as_secs_f64(),"worker_parse_seconds_sum":worker_parse,"worker_compress_seconds_sum":worker_compress,"main_count_merge_seconds":merge_seconds,"main_spool_queue_wait_seconds":write_seconds,"main_receive_wait_seconds":receive_seconds,"final_counts_seconds":at.elapsed().as_secs_f64()})
     );
     let manifest = Manifest {
-        version: 2,
+        version: SPOOL_VERSION,
         mode: mode.as_str().to_owned(),
         shards,
         blocks: next,

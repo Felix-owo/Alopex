@@ -1,7 +1,11 @@
 //! Serialize the shared staging format and validate it during replay and molecule evidence scans.
 use crate::*;
+use libdeflate_sys as native;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::FileExt;
+
+pub(super) const SPOOL_VERSION: u32 = 3;
 
 #[derive(Serialize, serde::Deserialize, Clone)]
 pub(super) struct Segment {
@@ -47,7 +51,7 @@ pub(super) struct RawRecord<'a> {
     pub(super) r2: &'a [u8],
 }
 
-// CRC verifies compressed bytes. Replay and molecule evidence also validate FASTQ structure and read identity.
+// The gzip CRC covers decompressed bytes. Both spool consumers also check FASTQ structure and read identity.
 pub(super) fn spool_fastq(data: &[u8]) -> Result<(&[u8], &[u8])> {
     let mut lines = data.split(|b| *b == b'\n');
     let id = lines.next().context("missing spool FASTQ header")?;
@@ -59,7 +63,6 @@ pub(super) fn spool_fastq(data: &[u8]) -> Result<(&[u8], &[u8])> {
             && id.len() > 1
             && !id.iter().any(is_read_id_whitespace)
             && plus == b"+"
-            && !seq.is_empty()
             && lines.next() == Some(b"".as_slice())
             && lines.next().is_none(),
         "invalid spool FASTQ structure"
@@ -71,31 +74,38 @@ pub(super) fn spool_fastq(data: &[u8]) -> Result<(&[u8], &[u8])> {
 pub(super) fn walk(
     data: &[u8],
     mode: DemuxMode,
+    shard_id: usize,
+    block: &Block,
     mut consume: impl FnMut(RawRecord<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut at = 0usize;
+    let mut previous = None;
     while at < data.len() {
-        anyhow::ensure!(data.len() - at >= 47, "truncated record header");
+        anyhow::ensure!(data.len() - at >= 46, "truncated record header");
         let ordinal = u32::from_le_bytes(data[at..at + 4].try_into()?);
+        anyhow::ensure!(
+            u64::from(ordinal) < block.pairs && previous.is_none_or(|p| p < ordinal),
+            "invalid record order within spool shard"
+        );
+        previous = Some(ordinal);
         let barcode = &data[at + 4..at + 21];
         anyhow::ensure!(
-            barcode.iter().all(|b| b"ACGT".contains(b)),
-            "invalid spool barcode"
+            barcode.iter().all(|b| b"ACGT".contains(b)) && shard(barcode, block.segments.len()) == shard_id,
+            "invalid spool barcode or shard"
         );
         anyhow::ensure!(
-            data[at + 21] <= 1 && data[at + 22] <= 1,
+            data[at + 21] <= 1,
             "invalid spool boolean flag"
         );
-        let short_r2 = data[at + 21] != 0;
-        let encoded = u128::from_le_bytes(data[at + 23..at + 39].try_into()?);
-        let key = (data[at + 22] != 0).then_some(encoded);
+        let encoded = u128::from_le_bytes(data[at + 22..at + 38].try_into()?);
+        let key = (data[at + 21] != 0).then_some(encoded);
         anyhow::ensure!(
             key.is_some() || encoded == 0,
             "invalid absent spool molecule key"
         );
-        let n1 = u32::from_le_bytes(data[at + 39..at + 43].try_into()?) as usize;
-        let n2 = u32::from_le_bytes(data[at + 43..at + 47].try_into()?) as usize;
-        at += 47;
+        let n1 = u32::from_le_bytes(data[at + 38..at + 42].try_into()?) as usize;
+        let n2 = u32::from_le_bytes(data[at + 42..at + 46].try_into()?) as usize;
+        at += 46;
         let end = at
             .checked_add(n1)
             .and_then(|x| x.checked_add(n2))
@@ -104,7 +114,8 @@ pub(super) fn walk(
         let r1 = &data[at..at + n1];
         let r2 = &data[at + n1..end];
         let (id1, seq1) = spool_fastq(r1)?;
-        let (id2, _) = spool_fastq(r2)?;
+        let (id2, seq2) = spool_fastq(r2)?;
+        anyhow::ensure!(!seq1.is_empty(), "missing spool R1 insert");
         anyhow::ensure!(id1 == id2, "spool mate QNAME mismatch");
         let umi_start = id1
             .iter()
@@ -125,7 +136,7 @@ pub(super) fn walk(
         consume(RawRecord {
             ordinal,
             barcode,
-            short_r2,
+            short_r2: seq2.is_empty(),
             key,
             r1,
             r2,
@@ -136,32 +147,43 @@ pub(super) fn walk(
 }
 pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(spool.join("manifest.json"))?)?;
-    anyhow::ensure!(
-        manifest.version == 2 && manifest.shards > 0,
-        "unsupported spool"
-    );
+    anyhow::ensure!(manifest.version == SPOOL_VERSION, "unsupported spool format; restage the original paired FASTQs");
+    anyhow::ensure!(manifest.shards > 0, "spool has no shards");
     let mut out = Vec::new();
+    let mut total = 0u64;
     for line in BufReader::new(File::open(spool.join("index.jsonl"))?).lines() {
         let block: Block = serde_json::from_str(&line?)?;
         anyhow::ensure!(
             block.id == out.len() as u64 && block.segments.len() == manifest.shards,
             "invalid block sequence"
         );
+        total = total.checked_add(block.pairs).context("spool pair count overflow")?;
+        let rejected = block.base_short.checked_add(block.base_unmatched)
+            .and_then(|n| n.checked_add(block.base_ambiguous));
+        anyhow::ensure!(
+            block.pairs <= u64::from(u32::MAX) + 1 && rejected.is_some_and(|n| n <= block.pairs),
+            "invalid spool block pair counts"
+        );
         out.push(block);
     }
     anyhow::ensure!(
-        out.len() as u64 == manifest.blocks
-            && out.iter().map(|b| b.pairs).sum::<u64>() == manifest.pairs,
+        out.len() as u64 == manifest.blocks && total == manifest.pairs,
         "invalid spool totals"
     );
     for shard in 0..manifest.shards {
-        let mut offset = 0;
+        let mut offset = 0u64;
         for block in &out {
+            let segment = &block.segments[shard];
             anyhow::ensure!(
-                block.segments[shard].offset == offset,
+                segment.offset == offset,
                 "noncontiguous shard"
             );
-            offset += block.segments[shard].bytes;
+            anyhow::ensure!(
+                (segment.bytes == 0) == (segment.raw_bytes == 0)
+                    && segment.bytes <= 1 << 30 && segment.raw_bytes <= 1 << 30,
+                "invalid spool segment length"
+            );
+            offset = offset.checked_add(segment.bytes).context("spool offset overflow")?;
         }
         anyhow::ensure!(
             std::fs::metadata(spool.join(format!("{shard:04}.pack")))?.len() == offset,
@@ -170,21 +192,29 @@ pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
     }
     Ok((manifest, out))
 }
-pub(super) fn decode(spool: &Path, shard: usize, segment: &Segment) -> Result<Vec<u8>> {
+pub(super) fn decode(file: &File, segment: &Segment) -> Result<Vec<u8>> {
     if segment.bytes == 0 {
-        anyhow::ensure!(segment.raw_bytes == 0, "empty compressed segment");
         return Ok(Vec::new());
     }
-    anyhow::ensure!(
-        segment.raw_bytes <= 1024 * 1024 * 1024 && segment.bytes <= 1024 * 1024 * 1024,
-        "oversized segment"
-    );
-    let mut f = File::open(spool.join(format!("{shard:04}.pack")))?;
-    f.seek(SeekFrom::Start(segment.offset))?;
     let mut gz = vec![0u8; segment.bytes as usize];
-    f.read_exact(&mut gz)?;
+    file.read_exact_at(&mut gz, segment.offset)?;
     let mut raw = vec![0u8; segment.raw_bytes as usize];
-    let n = libdeflate::Decompressor::new().gzip_decompress(&gz, &mut raw)?;
-    anyhow::ensure!(n == raw.len(), "decompressed size mismatch");
+    let (mut consumed, mut written) = (0, 0);
+    // SAFETY: the decoder belongs to this call. Both buffers live through the native
+    // call, have the supplied lengths, and do not overlap. Free it before checking the result.
+    let status = unsafe {
+        let decoder = native::libdeflate_alloc_decompressor();
+        anyhow::ensure!(!decoder.is_null(), "cannot allocate spool gzip decoder");
+        let status = native::libdeflate_gzip_decompress_ex(
+            decoder, gz.as_ptr().cast(), gz.len(), raw.as_mut_ptr().cast(), raw.len(),
+            &mut consumed, &mut written,
+        );
+        native::libdeflate_free_decompressor(decoder);
+        status
+    };
+    anyhow::ensure!(
+        status == native::libdeflate_result_LIBDEFLATE_SUCCESS && consumed == gz.len() && written == raw.len(),
+        "gzip member does not match the indexed spool segment"
+    );
     Ok(raw)
 }

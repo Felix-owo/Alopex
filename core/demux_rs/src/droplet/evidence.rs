@@ -44,8 +44,9 @@ pub(crate) fn run(args: &Args, spool: &Path) -> Result<()> {
             .collect();
         for block in &blocks {
             for shard in &wanted {
-                let raw = decode(spool, *shard, &block.segments[*shard])?;
-                walk(&raw, args.mode, |record| {
+                let file = std::fs::File::open(spool.join(format!("{shard:04}.pack")))?;
+                let raw = decode(&file, &block.segments[*shard])?;
+                walk(&raw, args.mode, *shard, block, |record| {
                     if selected.contains(record.barcode) {
                         if let Some(key) = record.key {
                             consume(record.barcode, key);

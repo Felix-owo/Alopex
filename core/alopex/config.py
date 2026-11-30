@@ -377,7 +377,7 @@ $defs:
         description: "Minimum informative non-CG cytosines required to apply the percentage threshold."
         type: integer
         minimum: 1
-        maximum: 18446744073709551615
+        maximum: 9223372036854775807
 """
 
 

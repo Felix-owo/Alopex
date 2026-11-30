@@ -9,7 +9,6 @@ pub(super) fn write_fastq_record(
     qual: &[u8],
     trim_start: usize,
     umi: Option<&[u8]>,
-    trim: bool,
 ) -> Result<()> {
     output.push(b'@');
     if let Some(umi_seq) = umi {
@@ -26,19 +25,10 @@ pub(super) fn write_fastq_record(
     }
     output.push(b'\n');
 
-    if trim {
-        if trim_start < seq.len() {
-            output.extend_from_slice(&seq[trim_start..]);
-            output.extend_from_slice(b"\n+\n");
-            output.extend_from_slice(&qual[trim_start..]);
-        } else {
-            output.extend_from_slice(b"N\n+\n#");
-        }
-    } else {
-        output.extend_from_slice(seq);
-        output.extend_from_slice(b"\n+\n");
-        output.extend_from_slice(qual);
-    }
+    let start = trim_start.min(seq.len());
+    output.extend_from_slice(&seq[start..]);
+    output.extend_from_slice(b"\n+\n");
+    output.extend_from_slice(&qual[start..]);
     output.push(b'\n');
     Ok(())
 }

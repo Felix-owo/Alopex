@@ -33,11 +33,10 @@ pub(super) fn design_barcodes() -> Result<&'static AHashSet<Vec<u8>>> {
 
 pub(super) fn protect_design(index: &mut BarcodeIndex) -> Result<()> {
     let design = design_barcodes()?;
-    index.full.retain(|barcode, candidate| {
+    index.candidates.retain(|barcode, candidate| {
         matches!(candidate, MatchCandidate::Unique { distance: 0, .. })
             || !design.contains(barcode.as_slice())
     });
-    index.shifted.clear();
     Ok(())
 }
 

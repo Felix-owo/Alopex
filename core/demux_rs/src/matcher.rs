@@ -22,13 +22,13 @@ pub(super) fn process_read<'a>(
     };
 
     for index in dna_indices {
-        let n = index.len();
+        let n = index.barcode_len;
         for barcode_end in [n, n - 1, n + 1] {
             let start = barcode_end + spacer_len;
             let Some(tail) = r1.get(start..) else {
                 continue;
             };
-            let barcode = index.match_cascade(&r1[barcode_end.saturating_sub(n)..barcode_end]);
+            let barcode = index.lookup(&r1[barcode_end.saturating_sub(n)..barcode_end]);
             if barcode == BarcodeMatch::None {
                 continue;
             }

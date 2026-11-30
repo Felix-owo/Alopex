@@ -9,6 +9,7 @@ clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib"] }
 libdeflate = { package = "libdeflater", version = "1.25" }
+libdeflate-sys = "1.25"
 needletail = { version = "0.6", default-features = false, features = ["flate2"] }
 rayon = "1.11"
 triple_accel = "0.4"

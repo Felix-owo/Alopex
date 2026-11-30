@@ -16,6 +16,7 @@ import fcntl
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -61,16 +62,23 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def require_distinct_paths(paths: Iterable[Path], *, label: str) -> None:
-    """Identify aliases by inode for existing files and by resolved path for files awaiting creation."""
-    seen = set()
-    for path in paths:
-        try:
-            state = path.stat()
-        except FileNotFoundError:
-            key = path.resolve()
+def require_distinct_paths(
+    paths: Iterable[Path], *, label: str, protected: Iterable[Path | int] = (),
+) -> None:
+    """Require distinct paths outside the protected input names and open file descriptors."""
+    def identity(path: Path | int):
+        if isinstance(path, int):
+            state = os.fstat(path)
         else:
-            key = state.st_dev, state.st_ino
+            try:
+                state = path.stat()
+            except FileNotFoundError:
+                return path.resolve()
+        return state.st_dev, state.st_ino
+
+    seen = {identity(path) for path in protected}
+    for path in paths:
+        key = identity(path)
         if key in seen:
             raise ValueError(f"{label} must be distinct: {path}")
         seen.add(key)
@@ -347,6 +355,73 @@ def _validate_copy(source: Path, partial: Path, *, is_bam: bool, samtools: str) 
             json.load(handle)
 
 
+def _commit_partials(partials: dict[Path, Path], commit_last: Path | None) -> None:
+    """Withdraw the previous completion file, install verified files and sync the new completion last."""
+    ordered = [destination for destination in partials if destination != commit_last]
+    if commit_last is not None:
+        try:
+            commit_last.unlink()
+        except FileNotFoundError:
+            pass
+        else:
+            _fsync_directory(commit_last.parent)
+        ordered.append(commit_last)
+
+    for destination in ordered:
+        partial = partials[destination]
+        marker_state = partial.lstat() if destination == commit_last else None
+        os.replace(partial, destination)
+        del partials[destination]
+        try:
+            _fsync_directory(destination.parent)
+        except OSError as error:
+            if marker_state is not None:
+                try:
+                    if os.path.samestat(destination.lstat(), marker_state):
+                        destination.unlink()
+                        _fsync_directory(destination.parent)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    error.add_note(f"Could not complete withdrawal of the unsynced commit marker {destination}: {cleanup_error}")
+            raise
+
+
+@contextmanager
+def staged_native_outputs(inputs: list[Path], outputs: list[Path], *, protected: Sequence[Path | int] = ()):
+    """Give native writers private files on the destination volumes. The final output marks a complete group."""
+    locks = {path.parent.resolve() / ".alopex-native-output.lock" for path in outputs}
+    members = [*inputs, *outputs, *locks]
+    label = "Native inputs and outputs"
+    require_distinct_paths(members, label=label, protected=protected)
+    with ExitStack() as stack:
+        directories = {}
+        partials = {}
+        for destination in outputs:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists() and not destination.is_file():
+                raise ValueError(f"Expected a file destination: {destination}")
+            parent = destination.parent.stat()
+            key = parent.st_dev, parent.st_ino
+            if key not in directories:
+                directories[key] = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix=".native.", dir=project_temporary_parent(destination))))
+            path = directories[key] / destination.name
+            # Probe the actual filename semantics for two previously absent outputs, including case and Unicode.
+            try:
+                path.touch(exist_ok=False)
+            except FileExistsError as error:
+                raise ValueError(f"{label} must be distinct: {destination}") from error
+            partials[destination] = path
+        yield list(partials.values())
+        for path in partials.values():
+            with path.open("rb") as handle:
+                os.fsync(handle.fileno())
+        with publication_locks(locks):
+            require_distinct_paths(members, label=label, protected=protected)
+            _commit_partials(partials, outputs[-1])
+
+
 def publish(
     pairs: list[tuple[Path, Path]],
     *,
@@ -383,34 +458,7 @@ def publish(
                 samtools=samtools,
             )
 
-        ordered = [destination for destination in destinations if destination != commit_last]
-        if commit_last is not None:
-            try:
-                commit_last.unlink()
-            except FileNotFoundError:
-                pass
-            else:
-                _fsync_directory(commit_last.parent)
-            ordered.append(commit_last)
-
-        for destination in ordered:
-            partial = partials[destination]
-            marker_state = partial.lstat() if destination == commit_last else None
-            os.replace(partial, destination)
-            del partials[destination]
-            try:
-                _fsync_directory(destination.parent)
-            except OSError as error:
-                if marker_state is not None:
-                    try:
-                        if os.path.samestat(destination.lstat(), marker_state):
-                            destination.unlink()
-                            _fsync_directory(destination.parent)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as cleanup_error:
-                        error.add_note(f"Could not complete withdrawal of the unsynced commit marker {destination}: {cleanup_error}")
-                raise
+        _commit_partials(partials, commit_last)
     finally:
         for partial in partials.values():
             try:

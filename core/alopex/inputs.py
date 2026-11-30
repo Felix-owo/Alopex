@@ -1257,6 +1257,9 @@ def _validate_droplet_stage_paths(inputs: Sequence[str | Path], spool: Path,
                 logger.warning("Droplet output namespace probe cleanup failed; preserved %s: %s", probe, cleanup_error)
 
 
+DROPLET_SPOOL_VERSION = 3
+
+
 def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spool: str | Path,
                         counts: str | Path, structure: str | Path, *, binary: str | Path,
                         decoder_python: str | Path, threads: int, protocol: str = "DD-MET5") -> None:
@@ -1287,7 +1290,9 @@ def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spoo
             raise RuntimeError(f"Droplet stage temporary directory changed: {root}")
         plan = json.loads((staged / "manifest.json").read_text())
         metrics = json.loads((root / "structure.json").read_text())
-        if plan["version"] != 2 or plan.get("mode") != get_protocol(protocol).demux_mode or plan["input_fastq_pairs"] != len(r1) or plan["pairs"] != metrics["input_reads"]:
+        if plan.get("version") != DROPLET_SPOOL_VERSION:
+            raise ValueError("Droplet stage wrote an unsupported spool format. Rebuild the demultiplexer with Doctor.")
+        if plan.get("mode") != get_protocol(protocol).demux_mode or plan["input_fastq_pairs"] != len(r1) or plan["pairs"] != metrics["input_reads"]:
             raise ValueError("Droplet staged pair accounting differs from structure counts")
         metrics["protocol"] = protocol
         metrics["tag_source"] = DD_CONSENSUS[protocol].source
@@ -1473,7 +1478,9 @@ def call_droplet_cells(
         raise ValueError(f"Unsupported calling protocol: {protocol}")
     if spool is not None:
         plan = json.loads((Path(spool) / "manifest.json").read_text())
-        if plan.get("version") != 2 or plan.get("mode") != get_protocol(protocol).demux_mode:
+        if plan.get("version") != DROPLET_SPOOL_VERSION:
+            raise ValueError("Unsupported Droplet spool format. Restage the original paired FASTQs.")
+        if plan.get("mode") != get_protocol(protocol).demux_mode:
             raise ValueError("Droplet spool chemistry disagrees with calling protocol")
     metrics = {"protocol": protocol, "method": "log10_count_plus_one_valley_200bins_23smooth_20distance", "eligible_barcodes": len(rows), "called_cells": 0}
     failure = "Droplet calling requires two separated peaks among AGT barcodes with count >100"

@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.3.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.3 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.3), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.4.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.4 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.4), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.3.tar.gz &&
-  cd Alopex-v19.3
+  tar -xzf Alopex-v19.4.tar.gz &&
+  cd Alopex-v19.4
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.
@@ -91,7 +91,7 @@ From the Alopex installation directory, set up the managed environments.
 bash core/doctor.sh conda
 ```
 
-The managed Bismark environment pins Rust Bismark 3.4.0 with SAMtools/HTSlib 1.25. After an update, check the active binary with `conda/current/bismark/bin/bismark --version`.
+The managed Bismark environment pins Rust Bismark 3.6.0 with SAMtools/HTSlib 1.25. After an update, check the active binary with `conda/current/bismark/bin/bismark --version`.
 
 Run this on your Mac or the HPC login node. On HPC, verify any [transferred reference bundles](#verify-transferred-references) and warm the dependency cache with `bash core/doctor.sh download` if needed. Build the environments and Rust demultiplexer for the target platform.
 
@@ -277,4 +277,10 @@ Verify the remaining components, then run Doctor and a small alignment before re
 
 ### Check an installation after an update
 
-Run `bash core/doctor.sh conda --check`, `bash core/doctor.sh demux --check`, or `bash core/doctor.sh reference --check` to verify individual components. To update managed environments, run `bash core/doctor.sh conda` from macOS or the HPC login node. To rebuild the native demultiplexer, run `bash core/doctor.sh demux`. Alopex pins Rust Bismark 3.4.0 with SAMtools/HTSlib 1.25.
+Run `bash core/doctor.sh conda --check`, `bash core/doctor.sh demux --check`, or `bash core/doctor.sh reference --check` to verify individual components. To update managed environments, run `bash core/doctor.sh conda` from macOS or the HPC login node. To rebuild the native demultiplexer, run `bash core/doctor.sh demux`. Alopex pins Rust Bismark 3.6.0 with SAMtools/HTSlib 1.25.
+
+---
+
+## More documentation
+
+For development, run `bash tests/run_regression.sh --preflight`. Include downstream tests by setting `DNA_PIPELINE_DOWNSTREAM_PYTHON="$PWD/conda/current/notebook/bin/python"` from the Alopex root. Alopex is distributed under the [GPL-3.0 license](LICENSE).

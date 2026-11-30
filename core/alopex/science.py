@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 
@@ -15,10 +15,12 @@ _LOADED_MODULE_CODE = sys._getframe().f_code
 import tempfile
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from io import UnsupportedOperation
+from itertools import compress
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 from .config import (
     DD_CONSENSUS,
@@ -34,6 +36,10 @@ from .io import (
     project_temporary_parent,
     publication_locks,
     require_distinct_paths,
+    staged_native_outputs,
+    sha256_file,
+    stable_file_identity,
+    stat_if_present,
     _close_native_stream,
     _read_json,
     atomic_write_json,
@@ -148,6 +154,9 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
         "observed_rows", "excluded_rows", "metric", "comparison",
     }
     expected = common | backend_fields
+    # The filtered BAM producer adds its binding after the standalone classification step.
+    if "indexed_bam_sha256" in payload:
+        expected.add("indexed_bam_sha256")
     if set(payload) != expected:
         raise ValueError(
             f"High-CpH summary schema mismatch for {sample!r}: "
@@ -206,14 +215,18 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
 # BISCUIT scientific processing
 
 BSCONV_P_COLUMNS = 9
+BISCUIT_PILEUP_STATS_SCHEMA = 2
 
 
-def read_pileup_variant_count(path: str | Path, sample: str) -> int:
-    """Read current cell pileup counts. Reject invalid counts or identities before handling empty results."""
+def _read_biscuit_pileup_stats(path: str | Path, sample: str) -> dict:
+    """Read the cell and VCF identity recorded by the pileup producer."""
     value = json.loads(Path(path).read_text(encoding="utf-8"))
     if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
-            or value["schema_version"] != 1 or value.get("sample") != sample):
-        raise ValueError(f"BISCUIT pileup stats schema/sample mismatch: {path}")
+            or value["schema_version"] != BISCUIT_PILEUP_STATS_SCHEMA or value.get("sample") != sample):
+        raise ValueError(f"BISCUIT pileup stats schema/sample mismatch: {path}. Rerun the pileup rule.")
+    digest = value.get("vcf_text_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError(f"BISCUIT pileup stats requires the VCF SHA-256: {path}")
     for field in ("mapped_reads", "variant_records"):
         if type(value.get(field)) is not int or value[field] < 0:
             raise ValueError(f"BISCUIT pileup stats requires a nonnegative integer {field}: {path}")
@@ -221,7 +234,7 @@ def read_pileup_variant_count(path: str | Path, sample: str) -> int:
             or value["empty"] != (value["variant_records"] == 0)
             or (value["mapped_reads"] == 0 and value["variant_records"] != 0)):
         raise ValueError(f"BISCUIT pileup stats empty/count accounting mismatch: {path}")
-    return value["variant_records"]
+    return value
 
 
 _BISCUIT_CONTEXT_TAGS = re.compile(rb"(?:^|;)(CX|N5)(?:=([^;]*))?(?=;|$)")
@@ -249,38 +262,66 @@ def _biscuit_is_cpg(ref: bytes, info: bytes, path: Path, line_no: int) -> bool:
         expected = b"CHH"
     if context[b"CX"] != expected:
         raise ValueError(f"BISCUIT VCF {path} line {line_no}: CX={context[b'CX']!r} disagrees with N5={window!r}")
-    return expected == b"CG"
+    # Native CX describes the entire window. An N outside the central CG leaves the dyad known.
+    return window[3:4] == b"G"
+
+
+def _biscuit_vcf_header(handle: BinaryIO, sample: str, path: Path) -> Iterator[bytes]:
+    # Pileup derives the sample column from the input BAM basename. Production uses <Sample_ID>.dna.bam.
+    header = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + f"{sample}.dna".encode()
+    chemistry_seen = False
+    for line_no, line in enumerate(handle, 1):
+        if line.startswith(b"##"):
+            if re.match(rb"##chemistry(?:[=\s]|$)", line):
+                chemistry = line.rstrip(b"\r\n").removeprefix(b"##chemistry=")
+                if chemistry_seen or chemistry not in (b"bisulfite", b"em-seq"):
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: duplicate or incompatible chemistry {chemistry!r}")
+                chemistry_seen = True
+            yield line
+            continue
+        if line.rstrip(b"\r\n") != header:
+            raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected one native sample {sample}.dna")
+        yield line
+        return
+    raise ValueError(f"BISCUIT VCF {path}: missing native sample header")
+
+
+def write_biscuit_pileup_stats(stream: BinaryIO, output: Path, sample: str, mapped_reads: int) -> None:
+    """Count records and hash the exact VCF text during native BGZF verification."""
+    digest = hashlib.sha256()
+    for line in _biscuit_vcf_header(stream, sample, output):
+        digest.update(line)
+    count = 0
+    last = b"\n"
+    while block := stream.read(1024 * 1024):
+        digest.update(block)
+        count += block.count(b"\n")
+        last = block[-1:]
+    if last != b"\n":
+        raise ValueError(f"Incomplete final BISCUIT VCF record for {sample}")
+    if mapped_reads < 0 or (mapped_reads == 0 and count):
+        raise ValueError(f"BISCUIT pileup mapped reads and VCF records disagree for {sample}")
+    atomic_write_json(output, {"schema_version": BISCUIT_PILEUP_STATS_SCHEMA, "sample": sample, "mapped_reads": mapped_reads,
+                               "variant_records": count, "empty": count == 0, "vcf_text_sha256": digest.hexdigest()})
 
 
 def _biscuit_pileup_records(
     vcf: str | Path, stats: str | Path, sample: str,
 ) -> Iterator[tuple[bytes, list[bytes] | None]]:
-    """Validate sample, chemistry, context, and counts in a stream and attach split CpG rows for integer extraction."""
-    expected = read_pileup_variant_count(stats, sample)
+    """Validate the cell, chemistry, contexts and producer's VCF identity in the same traversal."""
+    receipt = _read_biscuit_pileup_stats(stats, sample)
+    expected = receipt["variant_records"]
+    digest = hashlib.sha256()
     path = Path(vcf)
     opener = gzip.open if path.suffix == ".gz" else open
-    # Pileup derives the sample column from the input BAM basename. Production uses <Sample_ID>.dna.bam.
-    header = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + f"{sample}.dna".encode()
     with opener(path, "rb") as handle:
-        chemistry_seen = False
-        for line_no, line in enumerate(handle, 1):
-            if line.startswith(b"##"):
-                if re.match(rb"##chemistry(?:[=\s]|$)", line):
-                    chemistry = line.rstrip(b"\r\n").removeprefix(b"##chemistry=")
-                    if chemistry_seen or chemistry not in (b"bisulfite", b"em-seq"):
-                        raise ValueError(f"BISCUIT VCF {path} line {line_no}: duplicate or incompatible chemistry {chemistry!r}")
-                    chemistry_seen = True
-                yield line, None
-                continue
-            if line.rstrip(b"\r\n") != header:
-                raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected one native sample {sample}.dna")
+        for line_no, line in enumerate(_biscuit_vcf_header(handle, sample, path), 1):
+            digest.update(line)
             yield line, None
-            break
-        else:
-            raise ValueError(f"BISCUIT VCF {path}: missing native sample header")
 
         count = 0
         for count, line in enumerate(handle, 1):
+            digest.update(line)
             fields = line.rstrip(b"\r\n").split(b"\t")
             if line.startswith(b"#") or len(fields) != 10:
                 raise ValueError(f"BISCUIT VCF {path} line {line_no + count}: malformed single-sample record")
@@ -290,6 +331,8 @@ def _biscuit_pileup_records(
             yield line, fields if is_cpg else None
         if count != expected:
             raise ValueError(f"BISCUIT VCF {path}: expected {expected} records for {sample}, observed {count}")
+        if digest.hexdigest() != receipt["vcf_text_sha256"]:
+            raise ValueError(f"BISCUIT VCF {path}: SHA-256 differs from pileup stats for {sample}. Rerun the pileup rule.")
 
 
 def biscuit_pileup_lines(vcf: str | Path, stats: str | Path, sample: str) -> Iterator[bytes]:
@@ -380,7 +423,8 @@ def excluded_reads_from_bam(bam_path: Path, samtools: str, excluded: set[str]) -
     # A valid contig may start with #, which BED interprets as a comment. Use a streaming exact SAM RNAME match in that case.
     # Stream stdout and redirect stderr to a temporary file to prevent a two-pipe deadlock.
     with ExitStack() as temporary, tempfile.TemporaryFile(mode="w+t", errors="replace", dir=project_temporary_parent(bam_path)) as diagnostics:
-        command = [samtools, "view"]
+        # An unmapped record may carry an arbitrary RNAME and POS for sorting.
+        command = [samtools, "view", "-F", "4"]
         if not any(name.startswith('#') for name, _ in contigs):
             regions = temporary.enter_context(tempfile.NamedTemporaryFile(mode="w+t", encoding="utf-8", suffix=".bed", dir=project_temporary_parent(bam_path)))
             for name, length in contigs:
@@ -469,37 +513,86 @@ def _parse_excluded_contigs_json(value: str) -> set[str]:
 
 
 def _sort_unique_count(source: Path, destination: Path) -> int:
-    env = dict(os.environ)
-    env["LC_ALL"] = "C"
-    env["TMPDIR"] = str(project_temporary_parent(destination))
-    fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=project_temporary_parent(destination))
-    os.close(fd)
-    temporary_path = Path(temporary)
-    try:
-        proc = subprocess.run(
-            ["sort", "-u", str(source), "-o", str(temporary_path)],
-            text=True,
-            capture_output=True,
-            env=env,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise ValueError(proc.stderr.strip() or f"sort -u failed for {source}")
-        with temporary_path.open("r", encoding="utf-8") as handle:
-            count = sum(1 for line in handle if line.strip())
-        os.replace(temporary_path, destination)
-        return count
-    finally:
-        temporary_path.unlink(missing_ok=True)
+    """Sort into a private classification output and count validated, nonempty QNAMEs."""
+    proc = subprocess.run(
+        ["sort", "-u", "-o", str(destination), str(source)],
+        text=True, capture_output=True,
+        env={**os.environ, "LC_ALL": "C", "TMPDIR": str(source.parent)},
+    )
+    if proc.returncode:
+        raise ValueError(proc.stderr.strip() or f"sort -u failed for {source}")
+    with destination.open("rb") as handle:
+        return sum(1 for _ in handle)
 
 
-def _reciprocal_bismark_mates(left, right) -> bool:
+def _reciprocal_mates(left, right) -> bool:
+    """Check each mate against the other primary record. SAM leaves unmapped coordinates unspecified."""
     return all(
-        read.next_reference_id == mate.reference_id
-        and read.next_reference_start == mate.reference_start
-        and read.mate_is_reverse == mate.is_reverse
+        read.mate_is_unmapped == mate.is_unmapped
+        and (mate.is_unmapped or (
+            read.next_reference_id == mate.reference_id
+            and read.next_reference_start == mate.reference_start
+            and read.mate_is_reverse == mate.is_reverse
+        ))
         for read, mate in ((left, right), (right, left))
     )
+
+
+def _alignment_within_reference(read, lengths: Sequence[int]) -> bool:
+    tid, end = read.reference_id, read.reference_end
+    return (0 <= tid < len(lengths) and end is not None
+            and 0 <= read.reference_start < end <= lengths[tid])
+
+
+# Physical FASTQ R1, R2 order. CTOT and CTOB reverse the SAM 0x40/0x80 roles.
+_BISMARK_PE_CONVERSIONS = {
+    (99, 147): ("CT", ("CT", "GA")),  # OT
+    (83, 163): ("GA", ("CT", "GA")),  # OB
+    (147, 99): ("CT", ("GA", "CT")),  # CTOT
+    (163, 83): ("GA", ("GA", "CT")),  # CTOB
+}
+_BISMARK_XM_BASES = {
+    "CT": bytes.maketrans(b"ZXHUzxhu", b"CCCCTTTT"),
+    "GA": bytes.maketrans(b"ZXHUzxhu", b"GGGGAAAA"),
+}
+
+
+def _bismark_pair_conversion(first, second, lengths: Sequence[int]) -> str:
+    """Validate native paired bisulfite evidence before filtering or counting it."""
+    name = first.query_name
+    conversions = _BISMARK_PE_CONVERSIONS.get((first.flag, second.flag))
+    if conversions is None:
+        raise ValueError(f"Unexpected Bismark paired flags for {name!r}: {first.flag}, {second.flag}")
+    if first.reference_id != second.reference_id or not _reciprocal_mates(first, second):
+        raise ValueError(f"Bismark mate fields require a reciprocal pair on the same contig: {name!r}")
+    xg, read_conversions = conversions
+    for read, xr in zip((first, second), read_conversions):
+        if not _alignment_within_reference(read, lengths):
+            raise ValueError(f"Bismark primary alignment exceeds reference bounds: {name!r}")
+        try:
+            xm, tag_type = read.get_tag("XM", with_value_type=True)
+            read_xr = read.get_tag("XR", with_value_type=True)
+            read_xg = read.get_tag("XG", with_value_type=True)
+        except KeyError as error:
+            raise ValueError(f"Missing Bismark methylation tag for {name!r}: {error}") from error
+        if read_xr != (xr, "Z") or read_xg != (xg, "Z"):
+            raise ValueError(f"Bismark XR/XG disagree with paired FLAG orientation: {name!r}")
+        sequence = read.query_sequence
+        if tag_type != "Z" or not sequence or len(xm) != len(sequence) or xm.strip(".ZXHUzxhu"):
+            raise ValueError(f"Invalid Bismark XM type, length or call symbol: {name!r}")
+        offset = 0
+        for op, length in read.cigartuples:
+            if op in (1, 4) and xm.count(".", offset, offset + length) != length:
+                raise ValueError(f"Bismark XM calls an inserted or soft-clipped base: {name!r}")
+            if op in (0, 1, 4, 7, 8):  # M, I, S, = and X consume query bases.
+                offset += length
+        calls = xm.encode("ascii")
+        expected = calls.translate(_BISMARK_XM_BASES[xg], delete=b".")
+        # Dots make no claim about SEQ. Compare called bases in stored BAM query order.
+        observed = bytes(compress(sequence.encode("ascii"), calls.replace(b".", b"\0")))
+        if observed != expected:
+            raise ValueError(f"Bismark XM disagrees with SEQ and XG: {name!r}")
+    return xg
 
 
 def split_pairs(
@@ -509,10 +602,12 @@ def split_pairs(
     import pysam
 
     counts = [0, 0]
-    with pysam.AlignmentFile(str(source), "rb") as reader, \
-         pysam.AlignmentFile(str(bio), "wb", template=reader, format_options=[b"level=1"]) as bio_out, \
-         pysam.AlignmentFile(str(excluded), "wb", template=reader, format_options=[b"level=1"]) as excluded_out:
+    with staged_native_outputs([source], [bio, excluded], protected=_bam_index_paths(source)) as (host_bam, exempt_bam), \
+         pysam.AlignmentFile(str(source), "rb") as reader, \
+         pysam.AlignmentFile(str(host_bam), "wb", template=reader, format_options=[b"level=1"]) as bio_out, \
+         pysam.AlignmentFile(str(exempt_bam), "wb", template=reader, format_options=[b"level=1"]) as excluded_out:
         excluded_ids = {reader.get_tid(name) for name in excluded_contigs} - {-1}
+        contig_lengths = reader.lengths
         records = reader.fetch(until_eof=True)
         for left in records:
             right = next(records, None)
@@ -521,26 +616,50 @@ def split_pairs(
             if left.query_name != right.query_name:
                 raise ValueError("paired Bismark BAM is not mate-adjacent")
             _require_sam_qname(left.query_name, source)
-            if not (
-                left.is_paired and right.is_paired
-                and left.is_read1 != left.is_read2
-                and right.is_read1 != right.is_read2
-                and left.is_read1 == right.is_read2
-                and left.is_read2 == right.is_read1
-            ):
-                raise ValueError(f"Bismark records are not an R1/R2 pair: {left.query_name!r}")
-            if any(read.is_unmapped or read.mate_is_unmapped or read.is_secondary
-                   or read.is_supplementary or read.reference_id < 0 or read.reference_start < 0
-                   for read in (left, right)):
-                raise ValueError(f"Expected two primary mapped Bismark records: {left.query_name!r}")
-            if not _reciprocal_bismark_mates(left, right):
-                raise ValueError(f"Bismark mate fields disagree with the actual pair: {left.query_name!r}")
-            route = int(left.reference_id in excluded_ids or right.reference_id in excluded_ids)
+            _bismark_pair_conversion(left, right, contig_lengths)
+            route = int(left.reference_id in excluded_ids)
             destination = excluded_out if route else bio_out
             destination.write(left)
             destination.write(right)
             counts[route] += 1
     return counts[0], counts[1]
+
+
+def mask_bismark_extraction_overlap(source: Path, output: Path) -> None:
+    """Prepare a plate extraction BAM with physical R1 taking precedence within its reference span."""
+    import pysam
+
+    with staged_native_outputs([source], [output], protected=_bam_index_paths(source)) as (staged,), \
+         pysam.AlignmentFile(source, "rb") as reader, \
+         pysam.AlignmentFile(staged, "wb", template=reader, format_options=[b"level=1"]) as writer:
+        lengths = reader.lengths
+        for first, second in zip(reader, reader, strict=True):
+            if _require_sam_qname(first.query_name, source) != second.query_name:
+                raise ValueError("paired Bismark BAM is not mate-adjacent")
+            _bismark_pair_conversion(first, second, lengths)
+            start = max(first.reference_start, second.reference_start)
+            end = min(first.reference_end, second.reference_end)
+            if start < end:
+                # XM follows stored SEQ. CIGAR places its aligned blocks on the reference.
+                calls = bytearray(second.get_tag("XM"), "ascii")
+                ref = second.reference_start
+                query = 0
+                for op, length in second.cigartuples:
+                    if ref >= end:
+                        break
+                    if op in (0, 7, 8):  # M, =, X
+                        lo, hi = max(start, ref), min(end, ref + length)
+                        if lo < hi:
+                            calls[query + lo - ref:query + hi - ref] = b"." * (hi - lo)
+                        ref += length
+                        query += length
+                    elif op in (1, 4):  # I, S
+                        query += length
+                    elif op in (2, 3):  # D, N
+                        ref += length
+                second.set_tag("XM", calls.decode("ascii"), value_type="Z")
+            writer.write(first)
+            writer.write(second)
 
 
 def run_bsconv_extraction(args) -> None:
@@ -554,127 +673,99 @@ def run_bsconv_extraction(args) -> None:
     excluded_read_names: set[str] | None = None
     total = excluded_rows = metric_rows = missing_metric = 0
     high_metric_rows = 0
-    args.high_read_names.parent.mkdir(parents=True, exist_ok=True)
+    bam = Path(args.alignment_bam)
+    outputs = [args.high_read_names, args.summary_json]
+    if args.multiqc_json is not None:
+        outputs.insert(1, args.multiqc_json)
 
+    with ExitStack() as stack:
+        protected: list[Path | int] = list(_bam_index_paths(bam))
+        handle = sys.stdin
+        if str(args.bsconv_tsv) != "-":
+            protected.append(args.bsconv_tsv)
+            handle = stack.enter_context(args.bsconv_tsv.open(encoding="utf-8"))
+        # A redirected stream can be the same file as an output, including through a hard link.
+        try:
+            protected.append(handle.fileno())
+        except UnsupportedOperation:
+            pass  # An in-memory stream has no filesystem identity.
 
-    raw_high_path: Path | None = None
-    raw_candidate_path: Path | None = None
-    raw_excluded_path: Path | None = None
-    candidate_unique_path: Path | None = None
-    excluded_unique_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix=args.high_read_names.name + ".",
-            suffix=".unsorted",
-            dir=project_temporary_parent(args.high_read_names),
-            delete=False,
-        ) as raw_high_handle, tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix=args.high_read_names.name + ".",
-            suffix=".candidate.unsorted",
-            dir=project_temporary_parent(args.high_read_names),
-            delete=False,
-        ) as raw_candidate_handle, tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix=args.high_read_names.name + ".",
-            suffix=".excluded.unsorted",
-            dir=project_temporary_parent(args.high_read_names),
-            delete=False,
-        ) as raw_excluded_handle:
-            raw_high_path = Path(raw_high_handle.name)
-            raw_candidate_path = Path(raw_candidate_handle.name)
-            raw_excluded_path = Path(raw_excluded_handle.name)
-            with (nullcontext(sys.stdin) if str(args.bsconv_tsv) == "-"
-                  else args.bsconv_tsv.open(encoding="utf-8")) as handle:
-                # Native bsconv leaves QNAMEs unescaped. A literal double quote belongs to the read identity.
-                reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
-                for row in reader:
-                    if len(row) != BSCONV_P_COLUMNS or not all(
-                        re.fullmatch(r"[0-9]+", value) for value in row[:8]
-                    ):
-                        raise ValueError(
-                            f"Unexpected biscuit bsconv -p row at {args.bsconv_tsv}:{reader.line_num} "
-                            f"(expect 8 nonnegative integer cytosine counts + QNAME): {row!r}"
-                        )
-
-                    read_name = _require_sam_qname(row[8], args.bsconv_tsv, reader.line_num)
-                    if excluded_read_names is None:
-                        excluded_read_names = (
-                            excluded_reads_from_bam(
-                                args.alignment_bam, args.samtools, excluded
-                            )
-                            if excluded
-                            else set()
-                        )
-                    total += 1
-                    if read_name in excluded_read_names:
-                        excluded_rows += 1
-                        raw_excluded_handle.write(read_name + "\n")
-                        continue
-
-
-                    retained = int(row[0]) + int(row[2]) + int(row[6])
-                    converted = int(row[1]) + int(row[3]) + int(row[7])
-                    sites = retained + converted
-                    if sites == 0:
-                        missing_metric += 1
-                        continue
-                    metric_rows += 1
-                    raw_candidate_handle.write(read_name + "\n")
-                    if retained / sites > args.threshold:
-                        high_metric_rows += 1
-                        raw_high_handle.write(read_name + "\n")
-
-
-        candidate_unique_path = raw_candidate_path.with_suffix(".unique")
-        excluded_unique_path = raw_excluded_path.with_suffix(".unique")
-        candidate_read_pairs = _sort_unique_count(raw_candidate_path, candidate_unique_path)
-        flagged_read_pairs = _sort_unique_count(raw_high_path, args.high_read_names)
-        excluded_read_pairs = _sort_unique_count(raw_excluded_path, excluded_unique_path)
-        candidate_unique_path.unlink(missing_ok=True)
-        excluded_unique_path.unlink(missing_ok=True)
-    finally:
-        for temporary in (
-            raw_high_path,
-            raw_candidate_path,
-            raw_excluded_path,
-            candidate_unique_path,
-            excluded_unique_path,
+        staged = stack.enter_context(staged_native_outputs([bam], outputs, protected=protected))
+        scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bsconv_", dir=staged[0].parent)))
+        raw_high, raw_candidate, raw_excluded = (scratch / key for key in ("high", "candidate", "excluded"))
+        with (
+            raw_high.open("w") as raw_high_handle,
+            raw_candidate.open("w") as raw_candidate_handle,
+            raw_excluded.open("w") as raw_excluded_handle,
         ):
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            # Native bsconv leaves QNAMEs unescaped. A literal double quote belongs to the read identity.
+            reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
+            for row in reader:
+                if len(row) != BSCONV_P_COLUMNS or not all(
+                    re.fullmatch(r"[0-9]+", value) for value in row[:8]
+                ):
+                    raise ValueError(
+                        f"Unexpected biscuit bsconv -p row at {args.bsconv_tsv}:{reader.line_num} "
+                        f"(expect 8 nonnegative integer cytosine counts + QNAME): {row!r}"
+                    )
 
-    summary = {
-        "schema_version": 2,
-        "backend": "biscuit",
-        "sample": args.sample_name,
-        "metric_unit": "read_pairs",
-        "candidate_read_pairs": candidate_read_pairs,
-        "flagged_read_pairs": flagged_read_pairs,
-        "high_cph_fraction": (
-            flagged_read_pairs / candidate_read_pairs if candidate_read_pairs else 0.0
-        ),
-        "excluded_read_pairs": excluded_read_pairs,
-        "filter_applied": True,
-        "missing_metric_rows": missing_metric,
-        "observed_metric_rows": metric_rows,
-        "flagged_metric_rows": high_metric_rows,
-        "observed_rows": total,
-        "excluded_rows": excluded_rows,
-        "threshold": args.threshold,
-        "metric": "CpH_retention",
-        "comparison": ">",
-        "protocol": args.protocol,
-        "high_cph_role": args.high_cph_role,
-    }
-    args.summary_json.parent.mkdir(parents=True, exist_ok=True)
-    args.summary_json.write_text(json.dumps(summary, indent=2) + "\n")
-    if args.multiqc_json:
-        atomic_write_json(args.multiqc_json, _high_cph_multiqc_payload(args.sample_name, summary))
+                read_name = _require_sam_qname(row[8], args.bsconv_tsv, reader.line_num)
+                if excluded_read_names is None:
+                    excluded_read_names = (
+                        excluded_reads_from_bam(
+                            args.alignment_bam, args.samtools, excluded
+                        )
+                        if excluded
+                        else set()
+                    )
+                total += 1
+                if read_name in excluded_read_names:
+                    excluded_rows += 1
+                    raw_excluded_handle.write(read_name + "\n")
+                    continue
+
+                retained = int(row[0]) + int(row[2]) + int(row[6])
+                converted = int(row[1]) + int(row[3]) + int(row[7])
+                sites = retained + converted
+                if sites == 0:
+                    missing_metric += 1
+                    continue
+                metric_rows += 1
+                raw_candidate_handle.write(read_name + "\n")
+                if retained / sites > args.threshold:
+                    high_metric_rows += 1
+                    raw_high_handle.write(read_name + "\n")
+
+        unique = scratch / "unique"
+        candidate_read_pairs = _sort_unique_count(raw_candidate, unique)
+        excluded_read_pairs = _sort_unique_count(raw_excluded, unique)
+        flagged_read_pairs = _sort_unique_count(raw_high, staged[0])
+        summary = {
+            "schema_version": 2,
+            "backend": "biscuit",
+            "sample": args.sample_name,
+            "metric_unit": "read_pairs",
+            "candidate_read_pairs": candidate_read_pairs,
+            "flagged_read_pairs": flagged_read_pairs,
+            "high_cph_fraction": (
+                flagged_read_pairs / candidate_read_pairs if candidate_read_pairs else 0.0
+            ),
+            "excluded_read_pairs": excluded_read_pairs,
+            "filter_applied": True,
+            "missing_metric_rows": missing_metric,
+            "observed_metric_rows": metric_rows,
+            "flagged_metric_rows": high_metric_rows,
+            "observed_rows": total,
+            "excluded_rows": excluded_rows,
+            "threshold": args.threshold,
+            "metric": "CpH_retention",
+            "comparison": ">",
+            "protocol": args.protocol,
+            "high_cph_role": args.high_cph_role,
+        }
+        if args.multiqc_json is not None:
+            atomic_write_json(staged[1], _high_cph_multiqc_payload(args.sample_name, summary))
+        staged[-1].write_text(json.dumps(summary, indent=2) + "\n")
 
 
 DUPSIFTER_STAT_FIELDS: tuple[tuple[str, str], ...] = (
@@ -1048,6 +1139,11 @@ def _bismark_pair_reports(alignment_report: Path, dedup_report: Path | None, sam
     return alignment, dedup
 
 
+def _valid_bismark_minimum_count(value: object) -> bool:
+    # The native CLI parses signed i64 before converting its validated value to u64.
+    return type(value) is int and 1 <= value < 2**63
+
+
 def _read_filter_summary(path: Path, sample: str) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -1073,7 +1169,6 @@ def _read_filter_summary(path: Path, sample: str) -> dict[str, Any]:
         "flagged_read_pairs",
         "excluded_read_pairs",
         "final_retained_pairs",
-        "minimum_count",
     ):
         if isinstance(payload[field], bool) or not isinstance(payload[field], int):
             raise ValueError(f"Bismark non-conversion summary {field} must be an integer")
@@ -1101,10 +1196,10 @@ def _read_filter_summary(path: Path, sample: str) -> dict[str, Any]:
     expected_fraction = 0.0 if candidate == 0 else high_cph / candidate
     if fraction != expected_fraction:
         raise ValueError("Bismark non-conversion summary fraction is inconsistent")
-    if not 0 <= threshold <= 1:
-        raise ValueError("Bismark non-conversion threshold must be within [0, 1]")
-    if minimum_count < 1:
-        raise ValueError("Bismark non-conversion minimum_count must be >= 1")
+    if not 0 <= threshold <= 1 or threshold != round(threshold * 100) / 100:
+        raise ValueError("Bismark non-conversion threshold must represent a whole percentage from 0 to 100")
+    if not _valid_bismark_minimum_count(minimum_count):
+        raise ValueError("Bismark non-conversion minimum_count must be a positive signed 64-bit integer")
     if not isinstance(filter_applied, bool):
         raise ValueError("Bismark non-conversion filter_applied must be boolean")
     _validate_high_cph_route("bismark", payload["protocol"], payload["high_cph_role"])
@@ -1119,15 +1214,6 @@ DROPLET_MIN_MAPQ = 10
 
 
 DROPLET_MIN_BASEQ = 20
-
-# Native Bismark PE writes physical FASTQ R1 and R2. Map FLAG ordering to shared XG and per-end XR tags.
-# For CTOT and CTOB, flags 0x40 and 0x80 are reversed relative to the physical ends.
-_BISMARK_PE_CONVERSIONS = {
-    (99, 147): ("CT", ("CT", "GA")),  # OT
-    (83, 163): ("GA", ("CT", "GA")),  # OB
-    (147, 99): ("CT", ("GA", "CT")),  # CTOT
-    (163, 83): ("GA", ("GA", "CT")),  # CTOB
-}
 
 
 def droplet_umi_consensus(groups: Mapping[str, Sequence[int]]) -> tuple[int, int, int, int]:
@@ -1189,9 +1275,10 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
         raise ValueError("Invalid Droplet sample identity")
     policy = DD_CONSENSUS[protocol]
     bam_tag = "UR" if protocol == "DD-MET5" else "ZF"
-    root = Path(tempfile.mkdtemp(prefix="droplet_consensus_", dir=scratch))
-    proc = None
-    try:
+    inputs = [Path(bam), Path(reference), Path(f"{reference}.fai"), Path(f"{reference}.gzi")]
+    outputs = [Path(coverage), Path(mbias), Path(qc)]
+    with staged_native_outputs(inputs, outputs, protected=_bam_index_paths(Path(bam))) as (cov_file, mbias_file, qc_file), ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="droplet_consensus_", dir=scratch)))
         converted = root / "conversion.bam"
         ordered = root / "coordinate.bam"
         pairs = umi_n = 0
@@ -1200,6 +1287,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
         with pysam.FastaFile(str(reference)) as fasta:
             reference_lengths = dict(zip(fasta.references, fasta.lengths))
         with pysam.AlignmentFile(str(bam), "rb") as source, pysam.AlignmentFile(str(converted), "wb", template=source) as target:
+            lengths = source.lengths
             iterator = iter(source)
             for first in iterator:
                 second = next(iterator, None)
@@ -1207,33 +1295,20 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                 if second is None or name != second.query_name or name in seen:
                     raise ValueError("Droplet calling requires unique, adjacent complete read pairs")
                 seen.add(name)
-                conversions = _BISMARK_PE_CONVERSIONS.get((first.flag, second.flag))
-                if conversions is None:
-                    raise ValueError("Unexpected Bismark paired flags")
-                conversion, read_conversions = conversions
-                if first.reference_id != second.reference_id or not _reciprocal_bismark_mates(first, second):
-                    raise ValueError("Droplet mate coordinates disagree with the actual pair")
+                conversion = _bismark_pair_conversion(first, second, lengths)
+                contig = first.reference_name
+                if contig not in checked_contigs:
+                    if reference_lengths.get(contig) != lengths[first.reference_id]:
+                        raise ValueError(f"Droplet BAM/reference contig mismatch: {contig}")
+                    checked_contigs.add(contig)
                 read_id, _, umi = name.rpartition(":")
                 if not read_id or not re.fullmatch(r"[ACGTN]{12}", umi):
                     raise ValueError(
                         f"{protocol} QNAME requires a read identifier followed by a colon and a 12 bp {policy.tag}"
                     )
-                for mate, (record, xr) in enumerate(zip((first, second), read_conversions), 1):
-                    contig = record.reference_name
-                    if contig not in checked_contigs:
-                        if contig not in reference_lengths or source.get_reference_length(contig) != reference_lengths[contig]:
-                            raise ValueError(f"Droplet BAM/reference contig mismatch: {contig}")
-                        checked_contigs.add(contig)
-                    if (record.reference_end is None
-                            or not 0 <= record.reference_start < record.reference_end <= reference_lengths[contig]):
-                        raise ValueError(f"Droplet alignment exceeds reference bounds: {contig}")
-                    if any(not record.has_tag(tag) for tag in ("XM", "XR", "XG")):
-                        raise ValueError("Bismark methylation tags missing")
-                    if record.get_tag("XR") != xr or record.get_tag("XG") != conversion:
-                        raise ValueError(f"Bismark XR/XG disagree with paired FLAG orientation: {name}")
-                    if (record.query_sequence is None or record.query_qualities is None
-                            or len(record.get_tag("XM")) != record.query_length):
-                        raise ValueError("Droplet calling requires sequence, base qualities and matching XM length")
+                for mate, record in enumerate((first, second), 1):
+                    if record.query_qualities is None:
+                        raise ValueError(f"Droplet calling requires base qualities: {name!r}")
                     if record.has_tag(bam_tag) and record.get_tag(bam_tag) != umi:
                         raise ValueError(f"{bam_tag} disagrees with the {protocol} QNAME tag")
                     record.set_tag(bam_tag, umi, value_type="Z")
@@ -1255,8 +1330,9 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                    "-B", "-d", "0", "-f", str(reference), "--output-BP", "--output-extra", f"RLEN,{bam_tag},YI",
                    "--no-output-ins-mods", "--no-output-ins", "--no-output-ins",
                    "--no-output-del", "--no-output-del", "--no-output-ends", str(ordered)]
-        with pysam.FastaFile(str(reference)) as fa, gzip.open(root / "coverage.gz", "wt") as handle:
+        with pysam.FastaFile(str(reference)) as fa, gzip.open(cov_file, "wt") as handle:
             proc = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, bufsize=1024 * 1024)
+            stack.callback(_close_native_stream, proc)
             reference_bases = _TapsReferenceWindow(fa)
             complement = str.maketrans("ACGT", "TGCA")
             for line in proc.stdout:
@@ -1319,8 +1395,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
             proc.stdout.close()
             if proc.wait() != 0:
                 raise RuntimeError("Droplet samtools mpileup failed")
-            proc = None
-        with (root / "mbias.txt").open("w") as handle:
+        with mbias_file.open("w") as handle:
             handle.write(f"Alopex {protocol} read-level M-bias; MAPQ>=10, baseQ>=20, before {policy.unit}\n\n")
             for context in contexts:
                 for mate in ("1", "2"):
@@ -1335,14 +1410,8 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                    "metric_unit": policy.unit, "protocol": protocol, "tag_source": policy.source, "processed_pairs": pairs,
                    f"{policy.tag}_with_n_pairs": umi_n, "contexts": contexts,
                    **_droplet_consensus_table(sample, protocol, contexts["CpG"])}
-        (root / "qc.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        read_droplet_umi_qc(root / "qc.json", sample, protocol)
-        for name, target in (("coverage.gz", coverage), ("mbias.txt", mbias), ("qc.json", qc)):
-            os.replace(root / name, target)
-    finally:
-        if proc is not None:
-            _close_native_stream(proc)
-        shutil.rmtree(root)
+        qc_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        read_droplet_umi_qc(qc_file, sample, protocol)
 
 
 def read_droplet_umi_qc(path: str | Path, sample: str, protocol: str = "DD-MET5") -> dict[str, Any]:
@@ -1471,20 +1540,21 @@ def write_filter_summary(
     high_cph_role: str,
     summary: Path,
     multiqc: Path,
+    protected: Sequence[Path] = (),
 ) -> None:
     """Write the schema v3 filter summary and MultiQC table JSON from counts measured by the rule.
 
     The retained count measured in the processed BAM must equal candidate minus removed plus excluded.
     Reject inconsistent counts before writing.
     """
-    if isinstance(minimum_count, bool) or not isinstance(minimum_count, int) or minimum_count < 1:
-        raise SystemExit("filter summary minimum_count must be an integer >= 1")
+    if not _valid_bismark_minimum_count(minimum_count):
+        raise SystemExit("filter summary minimum_count must be a positive signed 64-bit integer")
     if (
         isinstance(percentage, bool)
         or not isinstance(percentage, (int, float))
-        or not 0 <= percentage <= 100
+        or percentage not in range(101)
     ):
-        raise SystemExit("filter summary percentage must be within [0, 100]")
+        raise SystemExit("filter summary percentage must be a whole percentage from 0 to 100")
     _validate_high_cph_route("bismark", protocol, high_cph_role)
     pairs = (candidate_pairs, removed_pairs, excluded_pairs, retained_pairs)
     if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in pairs):
@@ -1515,28 +1585,28 @@ def write_filter_summary(
         "protocol": protocol,
         "high_cph_role": high_cph_role,
     }
-    summary.write_text(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
-    multiqc.write_text(
-        json.dumps(
-            _high_cph_multiqc_payload(sample, payload),
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    with staged_native_outputs([], [multiqc, summary], protected=protected) as (table, receipt):
+        for path, data in ((table, _high_cph_multiqc_payload(sample, payload)), (receipt, payload)):
+            path.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
 def run_bismark_pair_split(args) -> int:
     """Route BAM pairs to bio and excluded targets and return their two counts on stdout for the calling rule."""
     excluded_contigs = _parse_excluded_contigs_json(args.excluded_contigs_json)
-    args.bio.parent.mkdir(parents=True, exist_ok=True)
-    args.excluded.parent.mkdir(parents=True, exist_ok=True)
     print(*split_pairs(args.input_bam, args.bio, args.excluded, excluded_contigs))
     return 0
+
+
+def run_bismark_filter_summary(args) -> None:
+    """Bind the published summary and its workflow identity to the measured BAM pair count."""
+    bam = args.processed_bam
+    write_filter_summary(
+        sample=args.sample, candidate_pairs=args.candidate_pairs, removed_pairs=args.removed_pairs,
+        excluded_pairs=args.excluded_pairs, retained_pairs=_count_bam_pairs(bam, args.samtools),
+        percentage=args.percentage, minimum_count=args.minimum_count, protocol=args.protocol,
+        high_cph_role=args.high_cph_role, summary=args.summary_path, multiqc=args.multiqc_path,
+        protected=(bam, *_bam_index_paths(bam)),
+    )
 
 
 def _bismark_version_text(bismark: str | None) -> str:
@@ -1559,15 +1629,38 @@ TAPS_BWA_INSERT_PROBE_PAIRS = 10000
 TAPS_BWA_BATCH_BASES = 150000000
 
 
+def _bwa_fr_insert_prior(native: str) -> str:
+    """BWA -I enables only FR. Preserve the final orientation decisions from one native batch."""
+    if native.count("[M::mem_pestat] # candidate unique pairs") != 1:
+        return ""
+    reports = re.split(
+        r"^\[M::mem_pestat\] (analyzing insert size distribution for|skip) orientation (FF|FR|RF|RR)\b[^\n]*$",
+        native, flags=re.MULTILINE,
+    )
+    # Each decision opens its own statistics block. BWA may later reject a direction it fitted.
+    models = {direction: block if action != "skip" else ""
+              for action, direction, block in zip(reports[1::3], reports[2::3], reports[3::3], strict=True)}
+    if len(models) != 4 or {d for d, block in models.items() if block} != {"FR"}:
+        return ""
+    location = re.search(r"\] mean and std\.dev: \(([0-9]+\.[0-9]+), ([0-9]+\.[0-9]+)\)", models["FR"])
+    bounds = re.search(r"\] low and high boundaries for proper pairs: \(([0-9]+), ([0-9]+)\)", models["FR"])
+    if not location or not bounds:
+        return ""
+    mean, deviation = map(float, location.groups())
+    lower, upper = map(int, bounds.groups())
+    if not (math.isfinite(mean) and math.isfinite(deviation) and mean > 0 and deviation > 0 and 1 <= lower <= upper):
+        return ""
+    return f"{location[1]},{location[2]},{max(TAPS_BWA_INSERT_UPPER_FLOOR, upper)},{lower}"
+
+
 def taps_bwa_insert_model(r1: str, r2: str, bwa: str, prefix: str, scratch: str, threads: int) -> str:
-    """Estimate mean and standard deviation from native BWA FR evidence and allow an upper bound of at least 1,000 bp. Fall back to automatic inference when evidence is sparse."""
+    """Allow long FR inserts when the cell's probe supports a single FR model."""
     import pysam
 
     sampled = 0
-    root = Path(scratch)
-    paths = [root / "insert_probe_R1.fastq", root / "insert_probe_R2.fastq"]
-    log = root / "insert_probe.log"
-    try:
+    with tempfile.TemporaryDirectory(prefix=".taps_insert.", dir=scratch) as directory:
+        root = Path(directory)
+        paths = (root / "R1.fastq", root / "R2.fastq")
         with pysam.FastxFile(r1) as left, pysam.FastxFile(r2) as right, paths[0].open("w") as one, paths[1].open("w") as two:
             for a, b in zip(left, right, strict=True):
                 if a.name.removesuffix("/1") != b.name.removesuffix("/2"):
@@ -1579,26 +1672,17 @@ def taps_bwa_insert_model(r1: str, r2: str, bwa: str, prefix: str, scratch: str,
                     break
         model = ""
         if sampled:
-            with log.open("w") as handle:
-                subprocess.run([bwa, "mem", "-Y", "-t", str(max(1, min(4, threads))), prefix, *map(str, paths)],
-                               stdout=subprocess.DEVNULL, stderr=handle, check=True)
-            native = log.read_text()
-            block = re.search(r"analyzing insert size distribution for orientation FR\.\.\.(.*?)(?:analyzing insert size distribution for orientation RF|skip orientation RF|skip orientation RR)", native, re.S)
-            if block:
-                location = re.search(r"\] mean and std.dev: \(([^,]+), ([^)]+)\)", block[1])
-                bounds = re.search(r"proper pairs: \((\d+), (\d+)\)", block[1])
-                if location and bounds:
-                    mean, deviation = map(float, location.groups())
-                    lower, upper = map(int, bounds.groups())
-                    if math.isfinite(mean) and math.isfinite(deviation) and mean > 0 and deviation > 0 and lower <= upper:
-                        model = f"{location[1]},{location[2]},{max(TAPS_BWA_INSERT_UPPER_FLOOR, upper)},{lower}"
+            with (root / "bwa.log").open("w+") as log:
+                try:
+                    subprocess.run([bwa, "mem", "-Y", "-t", str(max(1, min(4, threads))), prefix, *map(str, paths)],
+                                   stdout=subprocess.DEVNULL, stderr=log, check=True)
+                finally:
+                    log.seek(0)
+                    native = log.read()
+                    print(native, file=sys.stderr, end="")
+            model = _bwa_fr_insert_prior(native)
         print(f"TAPS insert probe: pairs={sampled} FR model={model or 'native automatic'}", file=sys.stderr)
         return model
-    finally:
-        if log.is_file():
-            print(log.read_text(), file=sys.stderr, end="")
-        for path in [*paths, log]:
-            path.unlink(missing_ok=True)
 
 
 TAPS_MIN_MAPQ = 20
@@ -1638,7 +1722,7 @@ def _taps_read_groups(groups, sample):
     return by_id
 
 
-def _taps_primary_pair(records, name, bam, groups):
+def _taps_primary_pair(records, name, bam, groups, contig_lengths):
     _require_sam_qname(name, bam)
     primary = []
     template_group = None
@@ -1653,14 +1737,79 @@ def _taps_primary_pair(records, name, bam, groups):
             raise ValueError(f"TAPS template spans different read groups: {name}")
         template_group = group
         if not read.is_secondary and not read.is_supplementary:
+            if not read.is_unmapped and not _alignment_within_reference(read, contig_lengths):
+                raise ValueError(f"TAPS primary alignment exceeds reference bounds: {name}")
             primary.append(read)
     if (len(primary) != 2 or primary[0].is_read1 == primary[1].is_read1
             or any(not r.is_paired or r.is_read1 == r.is_read2 for r in primary)):
         raise ValueError(f"TAPS primary pair is incomplete or duplicated: {name}")
+    left, right = primary
+    if not _reciprocal_mates(left, right) or left.is_proper_pair != right.is_proper_pair:
+        raise ValueError(f"TAPS mate fields disagree with the actual pair: {name}")
+    if left.is_proper_pair and (left.is_unmapped or right.is_unmapped or left.reference_id != right.reference_id):
+        raise ValueError(f"TAPS proper pair requires two mapped mates on the same contig: {name}")
     return primary
 
 
-def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, output: str) -> None:
+def _bam_csi_paths(bam: Path) -> tuple[Path, ...]:
+    return tuple(dict.fromkeys((Path(f"{bam}.csi"), bam.with_suffix(".csi"))))
+
+
+def _bam_index_paths(bam: Path) -> tuple[Path, ...]:
+    return (Path(f"{bam}.bai"), bam.with_suffix(".bai"), *_bam_csi_paths(bam))
+
+
+def _managed_bai(bam: Path) -> Path:
+    # HTSlib may select a CSI in preference to the BAI declared in the DAG.
+    for alternative in _bam_csi_paths(bam):
+        if stat_if_present(alternative) is not None:
+            raise ValueError(f"Competing CSI beside the managed BAI for {bam}: {alternative}")
+    return Path(f"{bam}.bai")
+
+
+def _indexed_bam_identity(bam: Path) -> dict:
+    return {key: stable_file_identity(path)["sha256"]
+            for key, path in (("bam", bam), ("bai", _managed_bai(bam)))}
+
+
+def bind_bam_index(bam: Path, samtools: str, scratch: Path, *, build_threads: int | None = None) -> dict:
+    """Build a BAI for a staged BAM, or verify a supplied BAI against a fresh native index."""
+    index = _managed_bai(bam)
+    if build_threads is not None and build_threads < 0:
+        raise ValueError("Additional BAM indexing threads must be nonnegative")
+    before = bam.stat()
+    with tempfile.TemporaryDirectory(prefix=".bam_index.", dir=scratch if build_threads is None else index.parent) as directory:
+        candidate = Path(directory) / "expected.bai"
+        subprocess.run([samtools, "index", "-b", "-@", str(build_threads or 0), "-o", candidate, bam], check=True)
+        expected = sha256_file(candidate) if build_threads is None else None
+        if build_threads is not None:
+            os.replace(candidate, index)
+        binding = _indexed_bam_identity(bam)
+        if expected is not None and expected != binding["bai"]:
+            raise ValueError(f"BAM index does not match {bam}. Rebuild {index} with samtools index.")
+    after = bam.stat()
+    if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
+            or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
+        raise ValueError(f"BAM changed while binding its index: {bam}")
+    return binding
+
+
+def index_bam_for_report(bam: Path, samtools: str, threads: int, report: Path) -> None:
+    """Index the staged BISCUIT BAM and record both file identities with its native job report."""
+    require_distinct_paths([bam, Path(f"{bam}.bai"), *_bam_csi_paths(bam), report], label="BAM, index and job report")
+    payload = _read_json(report, "BAM producer report")
+    payload["indexed_bam_sha256"] = bind_bam_index(bam, samtools, bam.parent, build_threads=threads)
+    atomic_write_json(report, payload)
+
+
+def check_indexed_bam(bam: Path, report: Mapping) -> None:
+    """Verify both compressed files against the report from the job that indexed this BAM."""
+    if _indexed_bam_identity(bam) != report.get("indexed_bam_sha256"):
+        raise ValueError(f"BAM or index disagrees with its producer report: {bam}. Rerun the producing rule.")
+
+
+def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, output: str,
+                            *, index_threads: int | None = None) -> None:
     """Count complete BAM pairs and those usable by Rastair by QNAME. A pair enters calling if either mate qualifies."""
     import itertools
     import pysam
@@ -1670,20 +1819,22 @@ def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, 
                            "trimmed_pairs", "backend_accepted_pairs", "backend_rejected_pairs",
                            "unmapped_pairs", "discordant_pairs", "quality_rejected_pairs",
                            "duplicate_pairs", "postdedup_pairs"), 0)
-    require_distinct_paths([Path(bam), Path(f"{bam}.bai"), Path(output)], label="TAPS BAM, index and alignment QC")
+    require_distinct_paths([Path(bam), Path(f"{bam}.bai"), *_bam_csi_paths(Path(bam)), Path(output)],
+                           label="TAPS BAM, index and alignment QC")
     with pysam.AlignmentFile(bam, "rb") as source:
         header = source.header.to_dict()
-        if header.get("HD", {}).get("SO") != "coordinate" or not source.has_index():
-            raise ValueError("TAPS BAM must be coordinate sorted and indexed")
+        if header.get("HD", {}).get("SO") != "coordinate":
+            raise ValueError("TAPS BAM must be coordinate sorted")
     with _taps_collate(bam, samtools, scratch) as stream:
         with pysam.AlignmentFile(stream, "rb") as source:
             collated = source.header.to_dict()
             groups = _taps_read_groups(collated.get("RG", []), sample)
             if groups != _taps_read_groups(header.get("RG", []), sample) or collated["SQ"] != header["SQ"]:
                 raise ValueError("TAPS BAM header changed during alignment QC")
+            contig_lengths = source.lengths
             for name, group in itertools.groupby(source, key=lambda r: r.query_name):
                 records = list(group)
-                primary = _taps_primary_pair(records, name, bam, groups)
+                primary = _taps_primary_pair(records, name, bam, groups, contig_lengths)
                 for r in records:
                     counts["bam_records"] += 1
                     counts["bam_primary_records"] += int(not r.is_secondary and not r.is_supplementary)
@@ -1707,7 +1858,9 @@ def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, 
                         counts["discordant_pairs"] += 1
                     else:
                         counts["quality_rejected_pairs"] += 1
+    binding = bind_bam_index(Path(bam), samtools, Path(scratch), build_threads=index_threads)
     atomic_write_json(output, {"sample": sample, "backend": "rastair", "schema_version": 1,
+                               "indexed_bam_sha256": binding,
                                "read_groups": header.get("RG", []), "programs": header.get("PG", []),
                                "reference_sequences": header["SQ"], **counts})
 
@@ -1843,9 +1996,13 @@ def taps_non_cpg_metrics(bam: str, reference: str, samtools: str, scratch: str, 
             if (groups != _taps_read_groups(alignment_qc["read_groups"], sample)
                     or header["SQ"] != alignment_qc["reference_sequences"]):
                 raise ValueError(f"TAPS BAM header disagrees with alignment QC for {sample}")
+            lengths = dict(zip(fasta.references, fasta.lengths))
+            if any(lengths.get(entry["SN"]) != entry["LN"] for entry in header["SQ"]):
+                raise ValueError(f"TAPS BAM reference dictionary disagrees with the calling FASTA for {sample}")
             ref = _TapsReferenceWindow(fasta)
+            contig_lengths = source.lengths
             for name, group in itertools.groupby(source, key=lambda r: r.query_name):
-                primary = _taps_primary_pair(group, name, bam, groups)
+                primary = _taps_primary_pair(group, name, bam, groups, contig_lengths)
                 primary_pairs += 1
                 chrom, bases, orientation, start, seq = _taps_pair_bases(primary, ref)
                 if chrom not in host_contigs:
@@ -1958,7 +2115,7 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
     return count
 
 
-def _emit_rastair_bed(bed: str, reference: str, stream: TextIO) -> dict:
+def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: list[str]) -> dict:
     """Write integer inputs for the shared CpG writer and tally native rows and both control denominators."""
     import pysam
 
@@ -1973,7 +2130,7 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO) -> dict:
         if not required.issubset(fieldnames) or len(fieldnames) != len(set(fieldnames)):
             raise ValueError("Rastair BED lacks the native 2.2 header")
         previous = None
-        contigs = {name: i for i, name in enumerate(ref.references)}
+        contigs = {name: i for i, name in enumerate(bam_contigs)}
         pending_key = None
         pending = []
         reference_chrom = ""
@@ -2008,7 +2165,7 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO) -> dict:
                 raise ValueError(f"{label} has invalid Rastair strand or genotype: {strand!r}, {genotype!r}")
             chrom = row[column["#chr"]]
             if chrom not in contigs:
-                raise ValueError(f"{label} contig {chrom!r} is absent from the reference FASTA")
+                raise ValueError(f"{label} contig {chrom!r} is absent from the calling BAM dictionary")
             numeric = [row[column[k]] for k in ("start", "end", "mod", "unmod", "no_snp", "snp", "coverage")]
             if any(re.fullmatch(r"[0-9]+", value) is None for value in numeric):
                 raise ValueError(f"{label} has non-integer coordinates/counts (requires nonnegative ASCII integers)")
@@ -2059,13 +2216,14 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
     snp_path, qc_path = Path(output_snp), Path(output_qc)
     index = Path(f"{output_snp}.tbi")
     locks = {path.parent.resolve() / ".alopex-rastair-call.lock" for path in (snp_path, qc_path)}
-    members = [Path(bed), Path(vcf), Path(bam), Path(f"{bam}.bai"), Path(reference), Path(f"{reference}.fai"),
+    members = [Path(bed), Path(vcf), Path(bam), Path(f"{bam}.bai"), *_bam_csi_paths(Path(bam)), Path(reference), Path(f"{reference}.fai"),
                Path(alignment_qc), snp_path, index, qc_path, *locks]
     path_label = "TAPS caller inputs and outputs"
     require_distinct_paths(members, label=path_label)
     qc = json.loads(Path(alignment_qc).read_text())
     if qc["sample"] != sample:
         raise ValueError("TAPS caller sample differs from alignment QC")
+    check_indexed_bam(Path(bam), qc)
     qc.update(taps_non_cpg_metrics(bam, reference, samtools, scratch, alignment_qc=qc, species=species))
     qc.update({"signal": "5mC+5hmC", "high_cph_status": "not_applicable",
                "min_mapq": TAPS_MIN_MAPQ, "min_baseq": TAPS_MIN_BASEQ,
@@ -2076,7 +2234,8 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
     with tempfile.TemporaryDirectory(prefix=".rastair_call.", dir=project_temporary_parent(snp_path)) as directory:
         snp = str(Path(directory) / "snps.vcf.gz")
         qc["snp_sites"] = emit_taps_snps(vcf, snp, sample, reference=reference)
-        qc.update(_emit_rastair_bed(bed, reference, stream))
+        bam_contigs = [entry["SN"] for entry in qc["reference_sequences"]]
+        qc.update(_emit_rastair_bed(bed, reference, stream, bam_contigs=bam_contigs))
         stream.flush()
         # Invalidate old QC only once native files and the stream pass validation. The rule then publishes all four artifacts together.
         with publication_locks(locks):

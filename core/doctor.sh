@@ -1911,7 +1911,9 @@ build_bismark_combined_index() {
     reference_binding begin --reference "$fasta" --build-input "$tmp_root/input.json" || return $?
     cp "$fasta" "$tmp_root/genome.fa" || return $?
     echo "Building in a temporary directory for the Bismark Combined index bundle: $tmp_root"
-    echo "The Bismark Combined index uses up to $BISMARK_COMBINED_INDEX_THREADS bowtie2-build threads."
+    local strand_threads=$((BISMARK_COMBINED_INDEX_THREADS / 2))
+    (( strand_threads >= 1 )) || strand_threads=1
+    echo "Concurrent Bowtie 2 indexers: Combined=$BISMARK_COMBINED_INDEX_THREADS, CT=$strand_threads, GA=$strand_threads threads."
     if (( BISMARK_COMBINED_INDEX_THREADS >= 2 )); then
         "$BISMARK_BIN" prepare --combined_genome --parallel "$BISMARK_COMBINED_INDEX_THREADS" --path_to_aligner "$(dirname "$BOWTIE2_BUILD_BIN")" "$tmp_root" || return $?
     else
@@ -2166,9 +2168,8 @@ detect_reference_build_resources() {
     BISMARK_INDEX_THREADS_PER_STRAND=$((cpus/2))
     (( BISMARK_INDEX_THREADS_PER_STRAND >= 1 )) || BISMARK_INDEX_THREADS_PER_STRAND=1
     (( BISMARK_INDEX_THREADS_PER_STRAND <= 8 )) || BISMARK_INDEX_THREADS_PER_STRAND=8
-    BISMARK_COMBINED_INDEX_THREADS="$cpus"
-    (( BISMARK_COMBINED_INDEX_THREADS >= 1 )) || BISMARK_COMBINED_INDEX_THREADS=1
-    (( BISMARK_COMBINED_INDEX_THREADS <= 8 )) || BISMARK_COMBINED_INDEX_THREADS=8
+    # Bismark 3.6 builds CT and GA alongside Combined. Each uses half the Combined thread count, minimum one.
+    BISMARK_COMBINED_INDEX_THREADS="$BISMARK_INDEX_THREADS_PER_STRAND"
 
     if (( cpus >= 4 && mem_mib >= 49152 )); then
         REFERENCE_PARALLEL_BISCUIT=1

@@ -219,92 +219,40 @@ dna_pipeline_log_scratch() {
 }
 
 # Tool output discovery
-# Use --recursive for recursive search. Repeat --exclude-glob to exclude matches by filename.
+# Require one native file matching a single basename pattern in this isolated directory.
 dna_pipeline_find_single_output() {
     local directory="$1"
     shift
-    local recursive=0
-    local -a exclude_globs=()
-    while [[ "${1:-}" == --* ]]; do
-        case "$1" in
-            --recursive) recursive=1 ;;
-            --exclude-glob)
-                [[ -n "${2:-}" ]] || { echo "ERROR: --exclude-glob requires a pattern" >&2; return 2; }
-                exclude_globs+=("$2")
-                shift
-                ;;
-            *) echo "ERROR: unsupported option: $1" >&2; return 2 ;;
-        esac
-        shift
-    done
-    local -a patterns=("$@")
-    local -a matches=()
-    local pattern path glob excluded scan_status
-    local -a depth=()
-    (( recursive == 1 )) || depth=(-maxdepth 1)
-    for pattern in "${patterns[@]}"; do
-        scan_status=2
-        # find cannot return an empty path. Use a trailing NUL record to propagate enumeration failures out of the read loop.
-        while IFS= read -r -d '' path; do
-            if [[ -z "$path" ]]; then
-                IFS= read -r -d '' scan_status || scan_status=2
-                break
-            fi
-            matches+=("$path")
-        done < <(
-            scan_status=0
-            find "$directory" ${depth[@]+"${depth[@]}"} -type f -name "$pattern" -print0 || scan_status=$?
-            printf '\0%s\0' "$scan_status"
-        )
-        if (( scan_status != 0 )); then
-            printf 'ERROR: native output scan failed in %s (exit %s)\n' "$directory" "$scan_status" >&2
-            return "$scan_status"
+    local -a depth=(-maxdepth 1)
+    if [[ "${1:-}" == --recursive ]]; then depth=(); shift; fi
+    [[ $# == 1 ]] || { echo "ERROR: expected one native output pattern" >&2; return 2; }
+
+    local path match='' count=0 scan_status=2
+    # A trailing empty NUL record carries find's exit status even after a partial listing.
+    while IFS= read -r -d '' path; do
+        if [[ -z "$path" ]]; then
+            IFS= read -r -d '' scan_status || scan_status=2
+            break
         fi
-    done
-    if (( ${#exclude_globs[@]} > 0 )); then
-        local -a kept=()
-        for path in ${matches[@]+"${matches[@]}"}; do
-            excluded=0
-            for glob in "${exclude_globs[@]}"; do
-                if [[ "${path##*/}" == $glob ]]; then
-                    excluded=1
-                    break
-                fi
-            done
-            (( excluded == 0 )) && kept+=("$path")
-        done
-        matches=(${kept[@]+"${kept[@]}"})
+        match="$path"
+        count=$((count + 1))
+    done < <(
+        scan_status=0
+        find "$directory" ${depth[@]+"${depth[@]}"} -type f -name "$1" -print0 || scan_status=$?
+        printf '\0%s\0' "$scan_status"
+    )
+    if (( scan_status != 0 )); then
+        printf 'ERROR: native output scan failed in %s (exit %s)\n' "$directory" "$scan_status" >&2
+        return "$scan_status"
     fi
-    local -a unique=()
-    for path in ${matches[@]+"${matches[@]}"}; do
-        local seen=0 item
-        for item in ${unique[@]+"${unique[@]}"}; do [[ "$item" == "$path" ]] && seen=1 && break; done
-        (( seen == 0 )) && unique+=("$path")
-    done
-    local unique_count=${#unique[@]}
-    if (( unique_count != 1 )); then
-        printf 'ERROR: expected exactly one matching file in %s; observed=%s\n' \
-            "$directory" "${unique[*]:-none}" >&2
+    if (( count != 1 )); then
+        printf 'ERROR: expected one %s file in %s; found %s\n' "$1" "$directory" "$count" >&2
         return 2
     fi
-    printf '%s\n' "${unique[0]}"
+    printf '%s\n' "$match"
 }
-
 
 # Scientific output statistics and format conversion
-# Write stable pileup statistics JSON from mapped and variant counts for the final manifest.
-dna_pipeline_write_pileup_stats() {
-    local output="$1" sample="$2" mapped="$3" variants="$4" empty=false
-    [[ "$mapped" =~ ^[0-9]+$ && "$variants" =~ ^[0-9]+$ ]] || {
-        echo "ERROR: pileup stats counts must be non-negative integers" >&2
-        return 2
-    }
-    (( variants == 0 )) && empty=true
-    mkdir -p "$(dirname "$output")"
-    printf '{"schema_version":1,"sample":"%s","mapped_reads":%s,"variant_records":%s,"empty":%s}\n' \
-        "$sample" "$mapped" "$variants" "$empty" > "$output"
-}
-
 # Cutadapt writes JSON itself and reports success by exit status. atomic-publish parses the JSON again before publication.
 dna_pipeline_run_cutadapt() {
     local cutadapt="$1" gzip_bin="$2" threads="$3" quality="$4" min_length="$5"
@@ -327,7 +275,7 @@ dna_pipeline_run_bsconv_classification() {
     local -a parser_args=("$@")
     local total_reads idxstats_counts
     idxstats_counts="$("$samtools" idxstats "$bam")" || return $?
-    total_reads="$(awk '{n += $3 + $4} END {print n + 0}' <<< "$idxstats_counts")" || return $?
+    total_reads="$(awk '{n += $3 + $4} END {printf "%.0f\n", n}' <<< "$idxstats_counts")" || return $?
     if [[ "$total_reads" -eq 0 ]]; then
         echo "WARNING: BAM contains zero reads; high-CpH classification is empty." >> "$log_file"
         PYTHONPATH="$pipeline_src" "$python" -m alopex extract-bsconv "${parser_args[@]}" < /dev/null >> "$log_file" 2>&1
@@ -342,18 +290,27 @@ dna_pipeline_run_bsconv_classification() {
 
 # Coverage uses one-based closed intervals and BED uses zero-based half-open intervals. Validate the single-site record before converting public coordinates.
 dna_pipeline_emit_canonical_cpg() {
-    local zstd="${1:?}" base="${2:?}" format="${3:?}" out_tmp="${4:?}" source="${5:?}"
+    local zstd="${1:?}" base="${2:?}" format="${3:?}" out_tmp="${4:?}" source="${5:?}" fai="${6:?}"
+    [[ -s "$fai" ]] || { echo "ERROR: missing or empty reference FASTA index: $fai" >&2; return 1; }
     {
         printf 'chrom\tpos\tmethyl\tunmethyl\n'
         LC_ALL=C awk -F '\t' -v BASE="$base" -v FMT="$format" -v SOURCE="$source" '
         function invalid(reason) {
-            printf "ERROR: invalid CpG record at %s:%d: %s\n", SOURCE, NR, reason > "/dev/stderr";
+            printf "ERROR: invalid CpG record at %s:%d: %s\n", SOURCE, FNR, reason > "/dev/stderr";
             exit 1;
         }
         BEGIN {
             OFS="\t"; OFMT="%.0f";
             if ((FMT != "bed" && FMT != "coverage") || BASE !~ /^[01]$/) invalid("unknown coordinate convention");
             native_base = (FMT == "coverage");
+        }
+        FILENAME != "-" {
+            if (NF != 5 || $1 == "" || $1 ~ /[[:space:]]/ || $2 !~ /^[0-9]+$/ || $2+0 < 1 || ($1 in lengths)) {
+                printf "ERROR: invalid reference contig at %s:%d\n", FILENAME, FNR > "/dev/stderr";
+                exit 1;
+            }
+            lengths[$1]=$2+0;
+            next;
         }
         {
             if (NF != 6 || $1 == "" || $2 == "" || $3 == "" || $5 == "" || $6 == "") invalid("expected nonempty chromosome, coordinates and counts in six tab-separated columns");
@@ -362,10 +319,11 @@ dna_pipeline_emit_canonical_cpg() {
             start=$2+0; end=$3+0; m=$5+0; u=$6+0;
             if (start > 9007199254740991 || end > 9007199254740991 || m > 9007199254740991 || u > 9007199254740991) invalid("integer exceeds exact range");
             if (start < native_base || end-start != 1-native_base) invalid("expected a single cytosine in " FMT " coordinates");
+            if (!($1 in lengths) || end > lengths[$1]) invalid("site outside reference: " $1 ":" $2 "-" $3);
             pos=start-native_base+BASE;
             if (($1 in last_pos) && pos <= last_pos[$1]) invalid("duplicate or out-of-order CpG position");
             last_pos[$1]=pos;
             if (m+u>0) print $1, pos, m, u;
-        }'
+        }' "$fai" -
     } | "$zstd" -q -T1 -c > "$out_tmp"
 }
