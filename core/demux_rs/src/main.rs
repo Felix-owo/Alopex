@@ -66,9 +66,6 @@ impl Config {
         {
             anyhow::bail!("--sample-name must be a safe non-empty path component");
         }
-        if args.threads == 0 {
-            anyhow::bail!("--threads must be greater than 0");
-        }
         if args.dna_w_spacer_len > 20 {
             anyhow::bail!(
                 "--dna-w-spacer-len is unexpectedly large: {}",
@@ -142,33 +139,6 @@ impl BucketKey {
             Self::Unmatched => "unmatched",
         }
     }
-
-    fn cell_sample_id<'a>(&self, paths: &'a OutputPaths) -> Result<&'a str> {
-        match self {
-            Self::Dna(barcode) => paths
-                .dna_cell_ids
-                .get(barcode)
-                .map(String::as_str)
-                .with_context(|| format!("No canonical Sample ID for DNA barcode {}", barcode)),
-            Self::Unmatched => Ok(paths.sample_name.as_str()),
-        }
-    }
-
-    fn output_dir(&self, paths: &OutputPaths) -> Result<PathBuf> {
-        match self {
-            Self::Dna(_) => Ok(paths.dna_out_dir.join(self.cell_sample_id(paths)?)),
-            Self::Unmatched => Ok(paths
-                .dna_out_dir
-                .join(format!("{}_unmatched", paths.sample_name))),
-        }
-    }
-
-    fn file_stem(&self, paths: &OutputPaths) -> Result<String> {
-        match self {
-            Self::Dna(_) => Ok(self.cell_sample_id(paths)?.to_string()),
-            Self::Unmatched => Ok(format!("{}_unmatched", paths.sample_name)),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +150,15 @@ struct OutputPaths {
     min_matched_read_pairs: u64,
     mode: DemuxMode,
     input_fastq_pairs: usize,
+}
+
+impl OutputPaths {
+    fn cell_sample_id(&self, barcode: &str) -> Result<&str> {
+        self.dna_cell_ids
+            .get(barcode)
+            .map(String::as_str)
+            .with_context(|| format!("No canonical Sample ID for DNA barcode {}", barcode))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
@@ -913,6 +892,38 @@ fn join_thread<T>(handle: JoinHandle<T>, name: &str) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn droplet_technical_anchor_case_preserves_tags_and_insert_boundary() {
+        for (mode, prefix, anchor) in [
+            (DemuxMode::DdMet3, b"AGTAGTAGTAGTAGTAG".as_slice(),
+             b"TTGCTGTCGTCCGTCGTTGCTCGTAGATGTGTATAAGAGACAG".as_slice()),
+            (DemuxMode::DdMet5, b"AGTAGTAGTAGTAGTAGACGTNACGTACG".as_slice(),
+             b"TTTCTTATATGGGCGTCCGTCGTTGCTCGTAGATGTGTATAAGAGACAG".as_slice()),
+        ] {
+            for conversion in [(b'C', b'T'), (b'G', b'A')] {
+                let converted: Vec<u8> = anchor.iter().map(|&b|
+                    if b == conversion.0 { conversion.1 } else { b }).collect();
+                for delta in [-1, 0, 1] {
+                    let mut observed = converted.clone();
+                    match delta {
+                        -1 => { observed.remove(15); }
+                        1 => observed.insert(15, b'N'),
+                        _ => {}
+                    }
+                    let tail = b"AAAAAAAAATACGNTACGTACAGTC";
+                    let upper = [prefix, &observed, tail].concat();
+                    for base in observed.iter_mut().step_by(2) {
+                        base.make_ascii_lowercase();
+                    }
+                    let mixed = [prefix, &observed, tail].concat();
+                    let layout = droplet::extract(&upper, mode).unwrap();
+                    assert_eq!(layout.trim_start, prefix.len() + observed.len() + 9);
+                    assert_eq!(droplet::extract(&mixed, mode).unwrap(), layout);
+                }
+            }
+        }
+    }
+
     #[test]
     fn droplet_profiles_offsets_and_edits() {
         let anchor = b"TTTCTTATATGGGCGTCCGTCGTTGCTCGTAGATGTGTATAAGAGACAG";

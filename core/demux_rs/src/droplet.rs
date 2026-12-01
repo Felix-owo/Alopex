@@ -51,6 +51,7 @@ pub(super) struct Layout<'a> {
 }
 
 fn mismatch(expected: u8, observed: u8, ct: bool) -> usize {
+    let observed = observed.to_ascii_uppercase();
     usize::from(
         !(expected == observed
             || (ct && expected == b'C' && observed == b'T')

@@ -365,14 +365,6 @@ fn stage_batch(id: u64, input: InputChunk, shards: usize, mode: DemuxMode) -> Re
         let qual = &input.r1_quals[input.r1_offsets[i]..input.r1_offsets[i + 1]];
         let r2 = &input.r2_seqs[input.r2_offsets[i]..input.r2_offsets[i + 1]];
         let q2 = &input.r2_quals[input.r2_offsets[i]..input.r2_offsets[i + 1]];
-        anyhow::ensure!(
-            seq.len() == qual.len() && r2.len() == q2.len(),
-            "sequence/quality mismatch"
-        );
-        anyhow::ensure!(
-            qual.iter().chain(q2).all(|q| (33..=126).contains(q)),
-            "invalid quality"
-        );
         metrics.input_reads += 1;
         match droplet::extract(seq, mode) {
             Ok(layout) => {
@@ -563,7 +555,8 @@ fn read_mate(
                         let record = record?;
                         let seq = record.seq();
                         let qual = record.qual().context("missing FASTQ quality")?;
-                        anyhow::ensure!(seq.len() == qual.len(), "sequence/quality mismatch");
+                        validate_fastq_quality(seq.as_ref(), qual)
+                            .with_context(|| format!("R{mate} input pair {} in {}", total + 1, path.display()))?;
                         chunk.ids.extend_from_slice(record.id());
                         chunk.seqs.extend_from_slice(seq.as_ref());
                         chunk.quals.extend_from_slice(qual);
@@ -581,7 +574,10 @@ fn read_mate(
             parse_seconds += at.elapsed().as_secs_f64();
             if chunk.count > 0 {
                 let at = Instant::now();
-                tx.send(chunk)?;
+                // The paired reader owns cancellation and reports the failing mate after both readers join.
+                if tx.send(chunk).is_err() {
+                    return Ok(total);
+                }
                 send_seconds += at.elapsed().as_secs_f64();
             }
         }
@@ -655,8 +651,7 @@ fn produce_parallel(
                     block += 1;
                     downstream += at.elapsed().as_secs_f64();
                 }
-                (Err(_), Err(_)) => break,
-                _ => anyhow::bail!("unpaired mate EOF"),
+                _ => break,
             }
         }
         Ok(())
@@ -672,7 +667,8 @@ fn produce_parallel(
         .join()
         .map_err(|_| anyhow::anyhow!("R2 reader panic"))?;
     result?;
-    anyhow::ensure!(left? == total && right? == total, "mate total mismatch");
+    let (left, right) = (left?, right?);
+    anyhow::ensure!(left == total && right == total, "unpaired mate EOF after {total} complete pairs");
     eprintln!(
         "DROPLET_PAIR_PROFILE {}",
         serde_json::json!({"pairs":total,"blocks":block,"wall_seconds":started.elapsed().as_secs_f64(),"receive_wait_seconds":receive,"downstream_wait_seconds":downstream})

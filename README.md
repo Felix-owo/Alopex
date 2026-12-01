@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.4.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.4 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.4), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.5.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.5 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.5), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.4.tar.gz &&
-  cd Alopex-v19.4
+  tar -xzf Alopex-v19.5.tar.gz &&
+  cd Alopex-v19.5
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.
@@ -281,6 +281,6 @@ Run `bash core/doctor.sh conda --check`, `bash core/doctor.sh demux --check`, or
 
 ---
 
-## More documentation
+## License
 
-For development, run `bash tests/run_regression.sh --preflight`. Include downstream tests by setting `DNA_PIPELINE_DOWNSTREAM_PYTHON="$PWD/conda/current/notebook/bin/python"` from the Alopex root. Alopex is distributed under the [GPL-3.0 license](LICENSE).
+Alopex is distributed under the [GPL-3.0 license](LICENSE).

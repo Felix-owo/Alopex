@@ -254,6 +254,31 @@ dna_pipeline_find_single_output() {
 
 # Scientific output statistics and format conversion
 # Cutadapt writes JSON itself and reports success by exit status. atomic-publish parses the JSON again before publication.
+# Check both gzip streams through EOF. Only rewrite a private trimmed mate if BWA would strip a literal /digit.
+dna_pipeline_bwa_mate_names() (
+    set -o pipefail
+    local gzip_bin="$1" path side=0 needed
+    shift
+    local suffix='^@[^[:space:]]+/[03-9]([[:space:]]|$)'
+    for path in "$@"; do
+        side=$((side + 1))
+        needed=$("$gzip_bin" -dc -- "$path" | LC_ALL=C awk -v re="$suffix" '
+            NR % 4 == 1 && $0 ~ re { found = 1 }
+            END { print found + 0 }
+        ') || return $?
+        if [[ "$needed" == 1 ]]; then
+            "$gzip_bin" -dc -- "$path" | LC_ALL=C awk -v re="$suffix" -v side="$side" '
+                NR % 4 == 1 && $0 ~ re {
+                    match($0, /^[^[:space:]]+/)
+                    $0 = substr($0, 1, RLENGTH) "/" side substr($0, RLENGTH + 1)
+                }
+                { print }
+            ' | "$gzip_bin" -1c > "$path.mates.gz" || return $?
+            "$gzip_bin" -t "$path.mates.gz" && mv -- "$path.mates.gz" "$path" || return $?
+        fi
+    done
+)
+
 dna_pipeline_run_cutadapt() {
     local cutadapt="$1" gzip_bin="$2" threads="$3" quality="$4" min_length="$5"
     local adapter_r1="$6" adapter_r2="$7" r1_in="$8" r2_in="$9"
@@ -264,7 +289,11 @@ dna_pipeline_run_cutadapt() {
         -q "$quality" -m "$min_length" -j "$threads" \
         -o "$r1_out" -p "$r2_out" --json "$json_out" \
         "$r1_in" "$r2_in" >> "$log_file" 2>&1 || return $?
-    "$gzip_bin" -t "$r1_out" "$r2_out" >> "$log_file" 2>&1
+    if [[ ${14:-} == bwa ]]; then
+        dna_pipeline_bwa_mate_names "$gzip_bin" "$r1_out" "$r2_out" >> "$log_file" 2>&1
+    else
+        "$gzip_bin" -t "$r1_out" "$r2_out" >> "$log_file" 2>&1
+    fi
 }
 
 # For a BAM with zero reads, emit an empty high-CpH set. Otherwise stream biscuit bsconv -p to the selected backend Python and propagate native errors.

@@ -15,8 +15,9 @@ _LOADED_MODULE_CODE = sys._getframe().f_code
 import tempfile
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from io import UnsupportedOperation
 from itertools import compress
 from pathlib import Path
@@ -30,6 +31,7 @@ from .config import (
     SAMPLE_ID_RE,
     get_protocol,
     primary_analysis_contigs,
+    read_fasta_index,
     _integer,
 )
 from .io import (
@@ -156,7 +158,7 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     expected = common | backend_fields
     # The filtered BAM producer adds its binding after the standalone classification step.
     if "indexed_bam_sha256" in payload:
-        expected.add("indexed_bam_sha256")
+        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60"))
     if set(payload) != expected:
         raise ValueError(
             f"High-CpH summary schema mismatch for {sample!r}: "
@@ -241,8 +243,14 @@ _BISCUIT_CONTEXT_TAGS = re.compile(rb"(?:^|;)(CX|N5)(?:=([^;]*))?(?=;|$)")
 _BISCUIT_FIVE_BASES = re.compile(rb"[ACGTRYSWKMBDHVN]{2}C[ACGTRYSWKMBDHVN]{2}")
 
 
-def _biscuit_is_cpg(ref: bytes, info: bytes, path: Path, line_no: int) -> bool:
+# BISCUIT uppercases forward contexts. Its native reverse-complement table maps ambiguous flanks to N.
+_BISCUIT_COMPLEMENT = bytes.maketrans(b"ACGTRYSWKMBDHV", b"TGCA" + b"N" * 10)
+
+
+def _biscuit_is_cpg(ref: bytes, info: bytes, genomic: bytes, path: Path, line_no: int) -> bool:
     """Verify CX against native fivenuc_context. Reverse-strand N5 is already reverse complemented, and a boundary N corresponds to CN."""
+    if ref != genomic[2:3]:
+        raise ValueError(f"BISCUIT VCF {path} line {line_no}: REF={ref!r} disagrees with reference FASTA {genomic!r}")
     tags = _BISCUIT_CONTEXT_TAGS.findall(info)
     if ref not in (b"C", b"G"):
         if tags:
@@ -252,6 +260,9 @@ def _biscuit_is_cpg(ref: bytes, info: bytes, path: Path, line_no: int) -> bool:
     window = context.get(b"N5", b"")
     if len(tags) != 2 or b"CX" not in context or not _BISCUIT_FIVE_BASES.fullmatch(window):
         raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected one CX and one cytosine-centred N5")
+    oriented = genomic if ref == b"C" else genomic[::-1].translate(_BISCUIT_COMPLEMENT)
+    if window != oriented:
+        raise ValueError(f"BISCUIT VCF {path} line {line_no}: N5={window!r} disagrees with reference FASTA {oriented!r}")
     if b"N" in window:
         expected = b"CN"
     elif window[3:4] == b"G":
@@ -266,13 +277,20 @@ def _biscuit_is_cpg(ref: bytes, info: bytes, path: Path, line_no: int) -> bool:
     return window[3:4] == b"G"
 
 
-def _biscuit_vcf_header(handle: BinaryIO, sample: str, path: Path) -> Iterator[bytes]:
+def _biscuit_vcf_header(handle: BinaryIO, sample: str, path: Path, lengths: Mapping[bytes, int],
+                        mapped_reads: int) -> Iterator[bytes]:
     # Pileup derives the sample column from the input BAM basename. Production uses <Sample_ID>.dna.bam.
     header = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + f"{sample}.dna".encode()
     chemistry_seen = False
+    declared = set()
     for line_no, line in enumerate(handle, 1):
         if line.startswith(b"##"):
-            if re.match(rb"##chemistry(?:[=\s]|$)", line):
+            if re.match(rb"##contig(?:[=\s]|$)", line):
+                entry = re.fullmatch(rb"##contig=<ID=(.+),length=([0-9]+)>", line.rstrip(b"\r\n"))
+                if not entry or entry[1] in declared or lengths.get(entry[1]) != int(entry[2]):
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: duplicate or invalid contig for the active reference: {line!r}")
+                declared.add(entry[1])
+            elif re.match(rb"##chemistry(?:[=\s]|$)", line):
                 chemistry = line.rstrip(b"\r\n").removeprefix(b"##chemistry=")
                 if chemistry_seen or chemistry not in (b"bisulfite", b"em-seq"):
                     raise ValueError(f"BISCUIT VCF {path} line {line_no}: duplicate or incompatible chemistry {chemistry!r}")
@@ -281,24 +299,135 @@ def _biscuit_vcf_header(handle: BinaryIO, sample: str, path: Path) -> Iterator[b
             continue
         if line.rstrip(b"\r\n") != header:
             raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected one native sample {sample}.dna")
+        # The zero-mapped shortcut writes only fileformat and #CHROM. Native pileup declares every target.
+        if (mapped_reads or declared) and declared != lengths.keys():
+            raise ValueError(f"BISCUIT VCF {path}: incomplete contig dictionary for the active reference")
         yield line
         return
     raise ValueError(f"BISCUIT VCF {path}: missing native sample header")
 
 
-def write_biscuit_pileup_stats(stream: BinaryIO, output: Path, sample: str, mapped_reads: int) -> None:
+def _biscuit_reference_block(fasta: BinaryIO, geometry: tuple[int, ...], start: int) -> bytes:
+    """Read ahead for sorted pileup loci, padding the native five-base window at contig ends."""
+    length, offset, bases, width = geometry
+    first = max(0, start)
+    stop = min(length, first + 8192)
+    begin = offset + first // bases * width + first % bases
+    last = offset + (stop - 1) // bases * width + (stop - 1) % bases
+    fasta.seek(begin)
+    seq = fasta.read(last - begin + 1).translate(None, b"\r\n").upper()
+    if len(seq) != stop - first:
+        raise ValueError(f"BISCUIT reference FASTA disagrees with its FAI: {fasta.name}")
+    return b"N" * (first - start) + seq + (b"NN" if stop == length else b"")
+
+
+# Low-depth cells repeat the same count fields at thousands of independent loci.
+@lru_cache(maxsize=64)
+def _biscuit_sample_counts(ref: bytes, depth: bytes, support: bytes, cv: bytes) -> tuple[int, int] | None:
+    """Reconcile raw depth, filtered allele support and callable strand counts for one native sample."""
+    if not depth.isdigit():
+        raise ValueError("expected a nonnegative integer DP (raw depth)")
+    counts = {}
+    if support != b".":
+        # Native SP lists the reference allele first when supported, then non-N alleles.
+        tokens = re.findall(rb"([A-Z])([0-9]+)", support)
+        if not tokens or b"".join(base + count for base, count in tokens) != support:
+            raise ValueError("malformed integer SP support")
+        for base, count in tokens:
+            if base in counts or (base != ref and base not in b"ACGTYR"):
+                raise ValueError("invalid or duplicate SP allele")
+            counts[base] = int(count)
+    if sum(counts.values()) > int(depth):
+        raise ValueError("filtered SP allele support exceeds raw depth DP")
+    if cv == b".":
+        return None
+    if not cv.isdigit():
+        raise ValueError("invalid integer CV")
+    coverage = int(cv)
+    if not coverage:
+        return None
+    conversion = counts.get(b"Y" if ref == b"C" else b"R", 0)
+    retention = coverage - conversion
+    # Opposite-strand observations also enter SP.C/G. Only the callable strand enters CV.
+    if ref not in (b"C", b"G") or not 0 <= retention <= counts.get(ref, 0):
+        raise ValueError("inconsistent SP/CV counts")
+    return retention, conversion
+
+
+def _biscuit_vcf_rows(
+    stream: BinaryIO, path: Path, sample: str, mapped_reads: int, fai: Path,
+) -> Iterator[tuple[bytes, tuple[bytes, int, int, int] | None]]:
+    """Read the native header and one complete sample record per in-reference locus."""
+    geometry = {name.encode(): (length, offset, bases, width) for name, length, offset, bases, width in read_fasta_index(fai)}
+    lengths = {name: row[0] for name, row in geometry.items()}
+    for header_lines, line in enumerate(_biscuit_vcf_header(stream, sample, path, lengths, mapped_reads), 1):
+        yield line, None
+    previous_format = None
+    names = []
+    seen_contigs = set()
+    contig = None
+    previous_pos = 0
+    block_start = 0
+    with fai.with_suffix("").open("rb") as raw, ExitStack() as stack:
+        # FAI offsets refer to decompressed FASTA bytes, including for custom BGZF references.
+        fasta = stack.enter_context(gzip.GzipFile(fileobj=raw)) if raw.peek(2)[:2] == b"\x1f\x8b" else raw
+        for line_no, line in enumerate(stream, header_lines + 1):
+            if not line.endswith(b"\n"):
+                raise ValueError(f"Incomplete final BISCUIT VCF record in {path} at line {line_no}")
+            fields = line.rstrip(b"\r\n").split(b"\t")
+            if line.startswith(b"#") or len(fields) != 10:
+                raise ValueError(f"BISCUIT VCF {path} line {line_no}: malformed single-sample record")
+            if fields[8] != previous_format:
+                names = fields[8].split(b":")
+                if b"" in names or len(set(names)) != len(names):
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: empty or duplicate FORMAT key")
+                if b"GT" in names[1:]:
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: GT must be the first FORMAT key")
+                if b"DP" not in names or b"SP" not in names:
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected native DP and SP FORMAT keys")
+                depth_index, support_index = names.index(b"DP"), names.index(b"SP")
+                cv_index = names.index(b"CV") if b"CV" in names else None
+                previous_format = fields[8]
+            values = fields[9].split(b":")
+            if len(names) != len(values) or b"" in values:
+                raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected one nonempty sample value per native FORMAT key")
+            if fields[0] != contig:
+                contig = fields[0]
+                if contig not in lengths or contig in seen_contigs:
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: unknown or repeated contig block {contig!r}")
+                record_geometry = geometry[contig]
+                contig_length = record_geometry[0]
+                block = b""
+                seen_contigs.add(contig)
+                previous_pos = 0
+            if not fields[1].isdigit() or (pos := int(fields[1])) <= previous_pos:
+                raise ValueError(f"BISCUIT VCF {path} line {line_no}: native positions must be positive and strictly "
+                                 f"increasing on {contig!r}, got {fields[1]!r} after {previous_pos}")
+            previous_pos = pos
+            if pos > contig_length:
+                raise ValueError(f"BISCUIT VCF {path} line {line_no}: position {pos} exceeds {contig!r} length {contig_length}")
+            start = pos - 3  # zero-based start of the five-base genomic window
+            at = start - block_start
+            if at < 0 or at + 5 > len(block):
+                block_start = start
+                block = _biscuit_reference_block(fasta, record_geometry, start)
+                at = 0
+            is_cpg = _biscuit_is_cpg(fields[3], fields[7], block[at:at + 5], path, line_no)
+            try:
+                counts = _biscuit_sample_counts(fields[3], values[depth_index], values[support_index],
+                                                values[cv_index] if cv_index is not None else b".")
+            except ValueError as exc:
+                raise ValueError(f"BISCUIT VCF {path} line {line_no}: {exc}") from exc
+            yield line, (contig, pos - 1, *counts) if is_cpg and counts is not None else None
+
+
+def write_biscuit_pileup_stats(stream: BinaryIO, output: Path, sample: str, mapped_reads: int, fai: Path) -> None:
     """Count records and hash the exact VCF text during native BGZF verification."""
     digest = hashlib.sha256()
-    for line in _biscuit_vcf_header(stream, sample, output):
-        digest.update(line)
     count = 0
-    last = b"\n"
-    while block := stream.read(1024 * 1024):
-        digest.update(block)
-        count += block.count(b"\n")
-        last = block[-1:]
-    if last != b"\n":
-        raise ValueError(f"Incomplete final BISCUIT VCF record for {sample}")
+    for line, _ in _biscuit_vcf_rows(stream, output, sample, mapped_reads, fai):
+        digest.update(line)
+        count += not line.startswith(b"#")
     if mapped_reads < 0 or (mapped_reads == 0 and count):
         raise ValueError(f"BISCUIT pileup mapped reads and VCF records disagree for {sample}")
     atomic_write_json(output, {"schema_version": BISCUIT_PILEUP_STATS_SCHEMA, "sample": sample, "mapped_reads": mapped_reads,
@@ -306,8 +435,8 @@ def write_biscuit_pileup_stats(stream: BinaryIO, output: Path, sample: str, mapp
 
 
 def _biscuit_pileup_records(
-    vcf: str | Path, stats: str | Path, sample: str,
-) -> Iterator[tuple[bytes, list[bytes] | None]]:
+    vcf: str | Path, stats: str | Path, sample: str, fai: Path,
+) -> Iterator[tuple[bytes, tuple[bytes, int, int, int] | None]]:
     """Validate the cell, chemistry, contexts and producer's VCF identity in the same traversal."""
     receipt = _read_biscuit_pileup_stats(stats, sample)
     expected = receipt["variant_records"]
@@ -315,33 +444,26 @@ def _biscuit_pileup_records(
     path = Path(vcf)
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rb") as handle:
-        for line_no, line in enumerate(_biscuit_vcf_header(handle, sample, path), 1):
-            digest.update(line)
-            yield line, None
-
         count = 0
-        for count, line in enumerate(handle, 1):
+        for line, cpg in _biscuit_vcf_rows(handle, path, sample, receipt["mapped_reads"], fai):
             digest.update(line)
-            fields = line.rstrip(b"\r\n").split(b"\t")
-            if line.startswith(b"#") or len(fields) != 10:
-                raise ValueError(f"BISCUIT VCF {path} line {line_no + count}: malformed single-sample record")
+            count += not line.startswith(b"#")
             if count > expected:
                 raise ValueError(f"BISCUIT VCF {path}: more than {expected} records declared for {sample}")
-            is_cpg = _biscuit_is_cpg(fields[3], fields[7], path, line_no + count)
-            yield line, fields if is_cpg else None
+            yield line, cpg
         if count != expected:
             raise ValueError(f"BISCUIT VCF {path}: expected {expected} records for {sample}, observed {count}")
         if digest.hexdigest() != receipt["vcf_text_sha256"]:
             raise ValueError(f"BISCUIT VCF {path}: SHA-256 differs from pileup stats for {sample}. Rerun the pileup rule.")
 
 
-def biscuit_pileup_lines(vcf: str | Path, stats: str | Path, sample: str) -> Iterator[bytes]:
+def biscuit_pileup_lines(vcf: str | Path, stats: str | Path, sample: str, fai: Path) -> Iterator[bytes]:
     """Yield validated original records line by line to the native SNP and QC consumers."""
-    for line, _ in _biscuit_pileup_records(vcf, stats, sample):
+    for line, _ in _biscuit_pileup_records(vcf, stats, sample, fai):
         yield line
 
 
-def emit_biscuit_cpg(vcf: str | Path, stream: TextIO, *, stats: str | Path, sample: str) -> None:
+def emit_biscuit_cpg(vcf: str | Path, stream: TextIO, *, stats: str | Path, sample: str, fai: Path) -> None:
     """Extract integer CpG counts from SP and CV in the native single-sample VCF. BT carries a rounded fraction.
 
     In one BISCUIT filtering pass, reference-C BSW conversions enter SP.Y and reference-G BSC conversions enter SP.R.
@@ -349,36 +471,10 @@ def emit_biscuit_cpg(vcf: str | Path, stream: TextIO, *, stats: str | Path, samp
     also enter SP.C/G, making support for the reference base an upper bound for retention.
     Preserve native callability, SNP, quality, and overlap filters, as well as per-strand positions and record order. Keep both dyad rows.
     """
-    for line_no, (_, fields) in enumerate(_biscuit_pileup_records(vcf, stats, sample), 1):
-        if fields is None:
-            continue
-        label = f"BISCUIT VCF {vcf} line {line_no}"
-        if not fields[1].isdigit() or int(fields[1]) < 1:
-            raise ValueError(f"{label}: invalid CpG position")
-        names, values = fields[8].split(b":"), fields[9].split(b":")
-        if len(names) != len(set(names)) or len(names) != len(values):
-            raise ValueError(f"{label}: malformed or duplicate FORMAT fields")
-        calls = dict(zip(names, values))
-        # SNP interference can make CV absent. CV 0 also means the sample is uncallable at this site.
-        if b"CV" not in calls:
-            continue
-        if not calls[b"CV"].isdigit():
-            raise ValueError(f"{label}: invalid integer CV")
-        coverage = int(calls[b"CV"])
-        if not coverage:
-            continue
-        support = calls.get(b"SP", b"")
-        tokens = re.findall(rb"([ACGTYR])([0-9]+)", support)
-        if (not tokens or b"".join(base + count for base, count in tokens) != support
-                or len({base for base, count in tokens}) != len(tokens)):
-            raise ValueError(f"{label}: malformed or duplicate integer SP support")
-        counts = {base: int(count) for base, count in tokens}
-        conversion = counts.get(b"Y" if fields[3] == b"C" else b"R", 0)
-        retention = coverage - conversion
-        if not 0 <= retention <= counts.get(fields[3], 0):
-            raise ValueError(f"{label}: inconsistent SP/CV counts")
-        start = int(fields[1]) - 1
-        stream.write(f"{fields[0].decode()}\t{start}\t{start + 1}\t.\t{retention}\t{conversion}\n")
+    for _, cpg in _biscuit_pileup_records(vcf, stats, sample, fai):
+        if cpg is not None:
+            chrom, start, retention, conversion = cpg
+            stream.write(f"{chrom.decode()}\t{start}\t{start + 1}\t.\t{retention}\t{conversion}\n")
 
 
 _SAM_QNAME = re.compile(r"[!-?A-~]{1,254}")
@@ -544,6 +640,14 @@ def _alignment_within_reference(read, lengths: Sequence[int]) -> bool:
             and 0 <= read.reference_start < end <= lengths[tid])
 
 
+def _require_bam_base_qualities(read):
+    """BAM stores Phred 0–93. A missing QUAL field cannot supply a base or mate score."""
+    qualities = read.query_qualities
+    if qualities is None or max(qualities, default=0) > 93:
+        raise ValueError(f"BAM base qualities must be present and within Phred 0–93: {read.query_name!r}")
+    return qualities
+
+
 # Physical FASTQ R1, R2 order. CTOT and CTOB reverse the SAM 0x40/0x80 roles.
 _BISMARK_PE_CONVERSIONS = {
     (99, 147): ("CT", ("CT", "GA")),  # OT
@@ -557,7 +661,24 @@ _BISMARK_XM_BASES = {
 }
 
 
-def _bismark_pair_conversion(first, second, lengths: Sequence[int]) -> str:
+def _require_bismark_cell(header, sample: str) -> None:
+    groups = header.to_dict().get("RG", [])
+    if (not SAMPLE_ID_RE.fullmatch(sample) or len(groups) != 1
+            or groups[0].get("ID") != sample or groups[0].get("SM") != sample):
+        raise ValueError(f"Bismark BAM requires one read group with ID and SM equal to {sample!r}")
+
+
+def _sam_tags(read) -> dict:
+    """Read typed SAM tags once. A repeated key has no defined interpretation."""
+    tags = {}
+    for key, value, kind in read.get_tags(with_value_type=True):
+        if key in tags:
+            raise ValueError(f"Duplicate BAM tag {key} on record {read.query_name!r}")
+        tags[key] = (value, kind)
+    return tags
+
+
+def _bismark_pair_conversion(first, second, lengths: Sequence[int], sample: str) -> str:
     """Validate native paired bisulfite evidence before filtering or counting it."""
     name = first.query_name
     conversions = _BISMARK_PE_CONVERSIONS.get((first.flag, second.flag))
@@ -567,12 +688,15 @@ def _bismark_pair_conversion(first, second, lengths: Sequence[int]) -> str:
         raise ValueError(f"Bismark mate fields require a reciprocal pair on the same contig: {name!r}")
     xg, read_conversions = conversions
     for read, xr in zip((first, second), read_conversions):
+        tags = _sam_tags(read)
+        if tags.get("RG") != (sample, "Z"):
+            raise ValueError(f"Bismark record {name!r} requires read group {sample!r}")
         if not _alignment_within_reference(read, lengths):
             raise ValueError(f"Bismark primary alignment exceeds reference bounds: {name!r}")
         try:
-            xm, tag_type = read.get_tag("XM", with_value_type=True)
-            read_xr = read.get_tag("XR", with_value_type=True)
-            read_xg = read.get_tag("XG", with_value_type=True)
+            xm, tag_type = tags["XM"]
+            read_xr = tags["XR"]
+            read_xg = tags["XG"]
         except KeyError as error:
             raise ValueError(f"Missing Bismark methylation tag for {name!r}: {error}") from error
         if read_xr != (xr, "Z") or read_xg != (xg, "Z"):
@@ -596,7 +720,7 @@ def _bismark_pair_conversion(first, second, lengths: Sequence[int]) -> str:
 
 
 def split_pairs(
-    source: Path, bio: Path, excluded: Path, excluded_contigs: set[str]
+    source: Path, bio: Path, excluded: Path, excluded_contigs: set[str], sample: str
 ) -> tuple[int, int]:
     """Split paired BAM in record order, validate adjacent R1/R2 mates, and count pairs in both destinations."""
     import pysam
@@ -606,6 +730,7 @@ def split_pairs(
          pysam.AlignmentFile(str(source), "rb") as reader, \
          pysam.AlignmentFile(str(host_bam), "wb", template=reader, format_options=[b"level=1"]) as bio_out, \
          pysam.AlignmentFile(str(exempt_bam), "wb", template=reader, format_options=[b"level=1"]) as excluded_out:
+        _require_bismark_cell(reader.header, sample)
         excluded_ids = {reader.get_tid(name) for name in excluded_contigs} - {-1}
         contig_lengths = reader.lengths
         records = reader.fetch(until_eof=True)
@@ -616,7 +741,7 @@ def split_pairs(
             if left.query_name != right.query_name:
                 raise ValueError("paired Bismark BAM is not mate-adjacent")
             _require_sam_qname(left.query_name, source)
-            _bismark_pair_conversion(left, right, contig_lengths)
+            _bismark_pair_conversion(left, right, contig_lengths, sample)
             route = int(left.reference_id in excluded_ids)
             destination = excluded_out if route else bio_out
             destination.write(left)
@@ -625,32 +750,39 @@ def split_pairs(
     return counts[0], counts[1]
 
 
-def mask_bismark_extraction_overlap(source: Path, output: Path) -> None:
-    """Prepare a plate extraction BAM with physical R1 taking precedence within its reference span."""
+def mask_bismark_extraction_overlap(source: Path, output: Path, sample: str) -> None:
+    """Give physical R1 precedence where both mates have an aligned query base."""
     import pysam
 
     with staged_native_outputs([source], [output], protected=_bam_index_paths(source)) as (staged,), \
          pysam.AlignmentFile(source, "rb") as reader, \
          pysam.AlignmentFile(staged, "wb", template=reader, format_options=[b"level=1"]) as writer:
+        _require_bismark_cell(reader.header, sample)
         lengths = reader.lengths
         for first, second in zip(reader, reader, strict=True):
             if _require_sam_qname(first.query_name, source) != second.query_name:
                 raise ValueError("paired Bismark BAM is not mate-adjacent")
-            _bismark_pair_conversion(first, second, lengths)
+            _bismark_pair_conversion(first, second, lengths, sample)
             start = max(first.reference_start, second.reference_start)
             end = min(first.reference_end, second.reference_end)
             if start < end:
-                # XM follows stored SEQ. CIGAR places its aligned blocks on the reference.
+                # Walk the two CIGARs in reference order. D and N leave no R1 base to count.
+                blocks = iter(first.get_blocks())
+                block = next(blocks, None)
                 calls = bytearray(second.get_tag("XM"), "ascii")
                 ref = second.reference_start
                 query = 0
                 for op, length in second.cigartuples:
-                    if ref >= end:
+                    if block is None or ref >= end:
                         break
                     if op in (0, 7, 8):  # M, =, X
-                        lo, hi = max(start, ref), min(end, ref + length)
-                        if lo < hi:
-                            calls[query + lo - ref:query + hi - ref] = b"." * (hi - lo)
+                        while block is not None and block[0] < ref + length:
+                            lo, hi = max(block[0], ref), min(block[1], ref + length)
+                            if lo < hi:
+                                calls[query + lo - ref:query + hi - ref] = b"." * (hi - lo)
+                            if block[1] > ref + length:
+                                break
+                            block = next(blocks, None)
                         ref += length
                         query += length
                     elif op in (1, 4):  # I, S
@@ -1287,6 +1419,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
         with pysam.FastaFile(str(reference)) as fasta:
             reference_lengths = dict(zip(fasta.references, fasta.lengths))
         with pysam.AlignmentFile(str(bam), "rb") as source, pysam.AlignmentFile(str(converted), "wb", template=source) as target:
+            _require_bismark_cell(source.header, sample)
             lengths = source.lengths
             iterator = iter(source)
             for first in iterator:
@@ -1295,7 +1428,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                 if second is None or name != second.query_name or name in seen:
                     raise ValueError("Droplet calling requires unique, adjacent complete read pairs")
                 seen.add(name)
-                conversion = _bismark_pair_conversion(first, second, lengths)
+                conversion = _bismark_pair_conversion(first, second, lengths, sample)
                 contig = first.reference_name
                 if contig not in checked_contigs:
                     if reference_lengths.get(contig) != lengths[first.reference_id]:
@@ -1307,15 +1440,16 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                         f"{protocol} QNAME requires a read identifier followed by a colon and a 12 bp {policy.tag}"
                     )
                 for mate, record in enumerate((first, second), 1):
-                    if record.query_qualities is None:
-                        raise ValueError(f"Droplet calling requires base qualities: {name!r}")
+                    _require_bam_base_qualities(record)
                     if record.has_tag(bam_tag) and record.get_tag(bam_tag) != umi:
                         raise ValueError(f"{bam_tag} disagrees with the {protocol} QNAME tag")
                     record.set_tag(bam_tag, umi, value_type="Z")
                     record.set_tag("YI", f"{mate}{'R' if record.is_reverse else 'F'}", value_type="Z")
                     record.is_reverse = conversion == "GA"
                     record.mate_is_reverse = conversion == "GA"
-                    target.write(record)
+                    # mpileup treats SAM's unavailable MAPQ (255) as a numerical score.
+                    if record.mapping_quality != 255:
+                        target.write(record)
                 pairs += 1
                 umi_n += int("N" in umi)
         del seen
@@ -1593,7 +1727,7 @@ def write_filter_summary(
 def run_bismark_pair_split(args) -> int:
     """Route BAM pairs to bio and excluded targets and return their two counts on stdout for the calling rule."""
     excluded_contigs = _parse_excluded_contigs_json(args.excluded_contigs_json)
-    print(*split_pairs(args.input_bam, args.bio, args.excluded, excluded_contigs))
+    print(*split_pairs(args.input_bam, args.bio, args.excluded, excluded_contigs, args.sample))
     return 0
 
 
@@ -1696,6 +1830,9 @@ TAPS_INCLUDE_FLAGS = 3
 
 TAPS_EXCLUDE_FLAGS = 3852
 
+# SAMtools fixmate -m sums raw qualities of at least Q15, including soft-clipped bases.
+_MARKDUP_QUALITY_SCORES = bytes(15) + bytes(range(15, 256))
+
 
 @contextmanager
 def _taps_collate(bam, samtools, scratch, *, primary_only=False):
@@ -1727,28 +1864,40 @@ def _taps_primary_pair(records, name, bam, groups, contig_lengths):
     primary = []
     template_group = None
     for read in records:
-        try:
-            group = read.get_tag("RG")
-        except KeyError:
-            group = None
-        if group not in groups:
+        tags = _sam_tags(read)
+        group, kind = tags.get("RG", (None, None))
+        if kind != "Z" or group not in groups:
             raise ValueError(f"TAPS record has an unbound read group: {name}")
         if template_group is not None and group != template_group:
             raise ValueError(f"TAPS template spans different read groups: {name}")
         template_group = group
         if not read.is_secondary and not read.is_supplementary:
+            if not read.is_unmapped and read.mapping_quality == 255:
+                raise ValueError(f"TAPS mapped primary has unavailable MAPQ: {name}. Rebuild the BWA alignment from FASTQ.")
             if not read.is_unmapped and not _alignment_within_reference(read, contig_lengths):
                 raise ValueError(f"TAPS primary alignment exceeds reference bounds: {name}")
-            primary.append(read)
-    if (len(primary) != 2 or primary[0].is_read1 == primary[1].is_read1
-            or any(not r.is_paired or r.is_read1 == r.is_read2 for r in primary)):
+            primary.append((read, tags))
+    if (len(primary) != 2 or primary[0][0].is_read1 == primary[1][0].is_read1
+            or any(not r.is_paired or r.is_read1 == r.is_read2 for r, _ in primary)):
         raise ValueError(f"TAPS primary pair is incomplete or duplicated: {name}")
-    left, right = primary
+    (left, left_tags), (right, right_tags) = primary
     if not _reciprocal_mates(left, right) or left.is_proper_pair != right.is_proper_pair:
         raise ValueError(f"TAPS mate fields disagree with the actual pair: {name}")
     if left.is_proper_pair and (left.is_unmapped or right.is_unmapped or left.reference_id != right.reference_id):
         raise ValueError(f"TAPS proper pair requires two mapped mates on the same contig: {name}")
-    return primary
+    if not left.is_unmapped and not right.is_unmapped:
+        for tags, mate in ((left_tags, right), (right_tags, left)):
+            try:
+                cigar = tags["MC"]
+                score, _ = tags["ms"]
+            except KeyError as exc:
+                raise ValueError(f"TAPS mapped pair lacks a fixmate tag for duplicate marking: {name}: {exc}") from exc
+            if cigar != (mate.cigarstring, "Z"):
+                raise ValueError(f"TAPS MC disagrees with the mapped mate's CIGAR: {name}")
+            qualities = _require_bam_base_qualities(mate)
+            if type(score) is not int or score != sum(qualities.tobytes().translate(_MARKDUP_QUALITY_SCORES)):
+                raise ValueError(f"TAPS ms disagrees with the mapped mate's base qualities: {name}")
+    return [left, right]
 
 
 def _bam_csi_paths(bam: Path) -> tuple[Path, ...]:
@@ -1772,12 +1921,18 @@ def _indexed_bam_identity(bam: Path) -> dict:
             for key, path in (("bam", bam), ("bai", _managed_bai(bam)))}
 
 
-def bind_bam_index(bam: Path, samtools: str, scratch: Path, *, build_threads: int | None = None) -> dict:
+def bind_bam_index(bam: Path, samtools: str, scratch: Path, *, build_threads: int | None = None,
+                   max_mapped_mapq: int | None = None) -> dict:
     """Build a BAI for a staged BAM, or verify a supplied BAI against a fresh native index."""
     index = _managed_bai(bam)
     if build_threads is not None and build_threads < 0:
         raise ValueError("Additional BAM indexing threads must be nonnegative")
     before = bam.stat()
+    if max_mapped_mapq is not None:
+        outside = int(subprocess.check_output([samtools, "view", "-c", "-@", str(build_threads or 0),
+                                               "-F", "4", "-q", str(max_mapped_mapq + 1), bam]))
+        if outside:
+            raise ValueError(f"{bam}: {outside} mapped records exceed native MAPQ {max_mapped_mapq}. Rebuild the alignment from FASTQ.")
     with tempfile.TemporaryDirectory(prefix=".bam_index.", dir=scratch if build_threads is None else index.parent) as directory:
         candidate = Path(directory) / "expected.bai"
         subprocess.run([samtools, "index", "-b", "-@", str(build_threads or 0), "-o", candidate, bam], check=True)
@@ -1794,11 +1949,31 @@ def bind_bam_index(bam: Path, samtools: str, scratch: Path, *, build_threads: in
     return binding
 
 
-def index_bam_for_report(bam: Path, samtools: str, threads: int, report: Path) -> None:
+def _biscuit_bam_report(bam: Path, samtools: str, report: Path, sample: str, producer: str) -> dict:
+    if producer == "bsconv":
+        payload = _read_high_cph_summary(report, sample, "biscuit")
+    elif producer == "dupsifter":
+        payload = _read_json(report, "Dupsifter QC")
+        data = payload.get("data")
+        if payload.get("id") != "dupsifter" or not isinstance(data, dict) or set(data) != {sample}:
+            raise ValueError(f"Expected a Dupsifter report for exactly sample {sample!r}: {report}")
+    else:
+        raise ValueError(f"Unknown BISCUIT BAM producer {producer!r}")
+    # Native pileup labels the VCF from the BAM filename. Bind that label to the aligner's single @RG.
+    header = subprocess.check_output([samtools, "view", "--no-PG", "-H", bam], text=True)
+    groups = [line.split("\t")[1:] for line in header.splitlines() if line.startswith("@RG\t")]
+    if (len(groups) != 1 or sorted(tag for tag in groups[0] if tag.startswith(("ID:", "SM:")))
+            != [f"ID:{sample}", f"SM:{sample}"]):
+        raise ValueError(f"BISCUIT BAM requires one read group with ID and SM equal to {sample!r}: {bam}")
+    return payload
+
+
+def index_bam_for_report(bam: Path, samtools: str, threads: int, report: Path, sample: str, producer: str) -> None:
     """Index the staged BISCUIT BAM and record both file identities with its native job report."""
-    require_distinct_paths([bam, Path(f"{bam}.bai"), *_bam_csi_paths(bam), report], label="BAM, index and job report")
-    payload = _read_json(report, "BAM producer report")
-    payload["indexed_bam_sha256"] = bind_bam_index(bam, samtools, bam.parent, build_threads=threads)
+    require_distinct_paths([bam, report], label="BAM, index and job report", protected=_bam_index_paths(bam))
+    payload = _biscuit_bam_report(bam, samtools, report, sample, producer)
+    payload["indexed_bam_sha256"] = bind_bam_index(bam, samtools, bam.parent, build_threads=threads, max_mapped_mapq=60)
+    payload["mapped_mapq_above_60"] = 0
     atomic_write_json(report, payload)
 
 
@@ -1806,6 +1981,14 @@ def check_indexed_bam(bam: Path, report: Mapping) -> None:
     """Verify both compressed files against the report from the job that indexed this BAM."""
     if _indexed_bam_identity(bam) != report.get("indexed_bam_sha256"):
         raise ValueError(f"BAM or index disagrees with its producer report: {bam}. Rerun the producing rule.")
+
+
+def check_biscuit_indexed_bam(bam: Path, samtools: str, report: Path, sample: str, producer: str) -> None:
+    payload = _biscuit_bam_report(bam, samtools, report, sample, producer)
+    outside = payload.get("mapped_mapq_above_60")
+    if type(outside) is not int or outside != 0:
+        raise ValueError(f"BISCUIT report lacks a valid mapped MAPQ check: {report}. Rerun the producing rule.")
+    check_indexed_bam(bam, payload)
 
 
 def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, output: str,
@@ -1819,8 +2002,8 @@ def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, 
                            "trimmed_pairs", "backend_accepted_pairs", "backend_rejected_pairs",
                            "unmapped_pairs", "discordant_pairs", "quality_rejected_pairs",
                            "duplicate_pairs", "postdedup_pairs"), 0)
-    require_distinct_paths([Path(bam), Path(f"{bam}.bai"), *_bam_csi_paths(Path(bam)), Path(output)],
-                           label="TAPS BAM, index and alignment QC")
+    require_distinct_paths([Path(bam), Path(output)], label="TAPS BAM, index and alignment QC",
+                           protected=_bam_index_paths(Path(bam)))
     with pysam.AlignmentFile(bam, "rb") as source:
         header = source.header.to_dict()
         if header.get("HD", {}).get("SO") != "coordinate":
@@ -2080,6 +2263,8 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
             reference_bases = _TapsReferenceWindow(ref)
             header_text = str(source.header).rsplit("\t", 1)[0] + "\t" + sample + "\n"
             raw = str(Path(selected) / "selected.vcf.gz")
+            previous_locus = None
+            called_alts = set()
             with pysam.BGZFile(raw, "w") as target:
                 target.write(header_text.encode())
                 for row in source:
@@ -2103,6 +2288,14 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
                         raise ValueError(f"TAPS SNP coordinate is outside reference FASTA: {row.contig}:{row.pos}")
                     if reference_bases.fetch(row.contig, row.start, row.stop).upper() != row.ref:
                         raise ValueError(f"TAPS SNP REF disagrees with reference FASTA: {row.contig}:{row.pos}")
+                    locus = (row.contig, row.pos)
+                    if locus != previous_locus:
+                        called_alts.clear()
+                        previous_locus = locus
+                    alts = {alleles[i] for i in called if i}
+                    if called_alts & alts:
+                        raise ValueError(f"TAPS SNP repeats a called ALT at {row.contig}:{row.pos}")
+                    called_alts.update(alts)
                     target.write(record.encode())
                     count += 1
         corrected = str(Path(selected) / "snps.vcf.gz")
@@ -2133,9 +2326,7 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: 
         contigs = {name: i for i, name in enumerate(bam_contigs)}
         pending_key = None
         pending = []
-        reference_chrom = ""
-        reference_start = reference_end = 0
-        reference_sequence = ""
+        reference_bases = _TapsReferenceWindow(ref)
 
         def flush_cpg() -> None:
             if any(gt != base + "/" + base for _, _, _, _, gt, base in pending):
@@ -2170,27 +2361,23 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: 
             if any(re.fullmatch(r"[0-9]+", value) is None for value in numeric):
                 raise ValueError(f"{label} has non-integer coordinates/counts (requires nonnegative ASCII integers)")
             pos, end, mod, unmod, no_snp, snp, depth = map(int, numeric)
-            if end != pos + 1 or end > ref.get_reference_length(chrom) or mod + unmod + no_snp + snp > depth:
+            chrom_length = ref.get_reference_length(chrom)
+            if end != pos + 1 or end > chrom_length or mod + unmod + no_snp + snp > depth:
                 raise ValueError(f"{label}: Invalid Rastair coordinate/counts: {chrom}:{pos}")
             key = (contigs[chrom], pos)
             if previous is not None and key <= previous:
                 raise ValueError(f"{label} is not ordered or contains duplicate positions")
             previous = key
+            left = max(0, pos - 1)
+            context = reference_bases.fetch(chrom, left, min(end + 1, chrom_length)).upper()
+            is_cpg = context.startswith("CG", pos - left) or (pos > 0 and context.startswith("CG"))
+            if is_cpg != (origin == "REF"):
+                raise ValueError(f"{label}: Rastair CpG origin {origin} disagrees with FASTA: {chrom}:{pos}")
             if origin == "NEW":
                 counts["excluded_variant_or_denovo_rows"] += 1
                 continue
-            if chrom != reference_chrom or not reference_start < pos < reference_end - 1:
-                reference_chrom = chrom
-                reference_start = max(0, pos - 1)
-                reference_end = min(ref.get_reference_length(chrom), pos + 1048577)
-                reference_sequence = ref.fetch(chrom, reference_start, reference_end).upper()
-            offset = pos - reference_start
-            base = reference_sequence[offset:offset + 1]
+            base = context[pos - left]
             start = pos if base == "C" else pos - 1
-            cpg_offset = start - reference_start
-            if (base not in {"C", "G"} or start < 0
-                    or reference_sequence[cpg_offset:cpg_offset + 2] != "CG"):
-                raise ValueError(f"{label}: Rastair reference CpG disagrees with FASTA: {chrom}:{pos}")
             if strand != ("+" if base == "C" else "-"):
                 raise ValueError(f"{label}: Rastair strand disagrees with reference {base} at {chrom}:{pos}")
             cpg_key = (chrom, start)
@@ -2216,10 +2403,16 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
     snp_path, qc_path = Path(output_snp), Path(output_qc)
     index = Path(f"{output_snp}.tbi")
     locks = {path.parent.resolve() / ".alopex-rastair-call.lock" for path in (snp_path, qc_path)}
-    members = [Path(bed), Path(vcf), Path(bam), Path(f"{bam}.bai"), *_bam_csi_paths(Path(bam)), Path(reference), Path(f"{reference}.fai"),
-               Path(alignment_qc), snp_path, index, qc_path, *locks]
-    path_label = "TAPS caller inputs and outputs"
-    require_distinct_paths(members, label=path_label)
+    members: list[Path | int] = [
+        Path(bed), Path(vcf), Path(bam), Path(reference), Path(alignment_qc), snp_path, index, qc_path, *locks,
+    ]
+    # The CpG stream can be redirected to a hard link of an input index or another output.
+    with suppress(AttributeError, UnsupportedOperation):
+        members.append(stream.fileno())
+    input_indexes = (*_bam_index_paths(Path(bam)), Path(f"{reference}.fai"), Path(f"{reference}.gzi"),
+                     Path(f"{vcf}.tbi"), Path(f"{vcf}.csi"))
+    path_label = "TAPS caller inputs, outputs and CpG stream"
+    require_distinct_paths(members, label=path_label, protected=input_indexes)
     qc = json.loads(Path(alignment_qc).read_text())
     if qc["sample"] != sample:
         raise ValueError("TAPS caller sample differs from alignment QC")
@@ -2239,7 +2432,7 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
         stream.flush()
         # Invalidate old QC only once native files and the stream pass validation. The rule then publishes all four artifacts together.
         with publication_locks(locks):
-            require_distinct_paths(members, label=path_label)
+            require_distinct_paths(members, label=path_label, protected=input_indexes)
             qc_path.unlink(missing_ok=True)
             os.replace(snp, snp_path)
             os.replace(f"{snp}.tbi", index)

@@ -57,19 +57,22 @@ pub(super) fn spawn_writer(
 ) -> JoinHandle<Result<u64>> {
     std::thread::spawn(move || {
         let buckets = paths.dna_cell_ids.len();
-        let writeback = WritebackGuard::start(
-            paths.mode,
-            writer_pair_budget(paths.mode, buckets, detect_soft_open_file_limit())
-                .saturating_mul(2),
-        )?;
-        if writer_shards(paths.mode) > 1
-            && writer_pair_budget(paths.mode, buckets, detect_soft_open_file_limit()) >= buckets
-        {
+        let soft_limit = detect_soft_open_file_limit();
+        let max_pairs = writer_pair_budget(paths.mode, buckets, soft_limit);
+        if max_pairs < MAX_OPEN_BUCKETS {
+            log::warn!(
+                "Reducing max open barcode buckets from {MAX_OPEN_BUCKETS} to {max_pairs} because the process open-file limit is {soft_limit:?}; each bucket uses two FASTQ file descriptors"
+            );
+        }
+        log::info!("Writer cache: {max_pairs} pairs for {buckets} buckets; soft open-file limit {soft_limit:?}");
+        let writeback = WritebackGuard::start(paths.mode, max_pairs.saturating_mul(2))?;
+        if writer_shards(paths.mode) > 1 && max_pairs >= buckets {
             writer_loop_parallel(
                 rx_write,
                 tx_acc_recycle,
                 paths,
                 cell_rows,
+                max_pairs,
                 writeback,
                 completion,
             )
@@ -79,6 +82,7 @@ pub(super) fn spawn_writer(
                 tx_acc_recycle,
                 paths,
                 cell_rows,
+                max_pairs,
                 writeback,
                 completion,
             )
@@ -165,30 +169,13 @@ fn droplet_writer_budget_retains_all_or_uses_bounded_fallback() {
 }
 
 impl WriterCache {
-    fn new(mode: DemuxMode, buckets: usize, writeback: Option<Arc<WritebackState>>) -> Self {
-        let soft_limit = detect_soft_open_file_limit();
-        let max_pairs = MAX_OPEN_BUCKETS;
-        let effective_max_pairs = writer_pair_budget(mode, buckets, soft_limit);
-        if effective_max_pairs < max_pairs {
-            log::warn!(
-                "Reducing max open barcode buckets from {} to {} because the process open-file limit is {:?}; each bucket uses two FASTQ file descriptors",
-                max_pairs,
-                effective_max_pairs,
-                soft_limit
-            );
-        }
-        log::info!(
-            "Writer cache: {} pairs for {} buckets; soft open-file limit {:?}",
-            effective_max_pairs,
-            buckets,
-            soft_limit
-        );
+    fn new(paths: &OutputPaths, max_pairs: usize, writeback: Option<Arc<WritebackState>>) -> Self {
         Self {
             writers: AHashMap::new(),
             writeback,
             order: VecDeque::new(),
-            max_pairs: effective_max_pairs,
-            all_buckets_fit: mode.is_droplet() && buckets <= effective_max_pairs,
+            max_pairs,
+            all_buckets_fit: paths.mode.is_droplet() && paths.dna_cell_ids.len() <= max_pairs,
         }
     }
 
@@ -247,12 +234,13 @@ fn writer_loop(
     tx_acc_recycle: Sender<AccumulationBuffer>,
     paths: OutputPaths,
     cell_rows: Vec<CellRow>,
+    max_pairs: usize,
     writeback: Option<WritebackGuard>,
     completion: Receiver<bool>,
 ) -> Result<u64> {
     let mut writers = WriterCache::new(
-        paths.mode,
-        paths.dna_cell_ids.len(),
+        &paths,
+        max_pairs,
         writeback.as_ref().map(|guard| guard.state.clone()),
     );
     let mut stats: AHashMap<BucketKey, u64> = AHashMap::new();
@@ -345,6 +333,7 @@ fn writer_loop_parallel(
     recycle: Sender<AccumulationBuffer>,
     paths: OutputPaths,
     rows: Vec<CellRow>,
+    max_pairs: usize,
     writeback: Option<WritebackGuard>,
     completion: Receiver<bool>,
 ) -> Result<u64> {
@@ -355,22 +344,35 @@ fn writer_loop_parallel(
         let (tx, rx) = bounded::<(u64, Vec<(BucketKey, FastqBucket)>)>(2);
         senders.push(tx);
         let paths = paths.clone();
-        let buckets = rows.len();
         let writeback_state = writeback.as_ref().map(|guard| guard.state.clone());
-        workers.push(std::thread::spawn(move|| -> Result<()> {
-                let mut cache=WriterCache::new(paths.mode,buckets,writeback_state);let mut next=0u64;let mut elapsed=0.0;
-                for (id,groups) in rx {
-                    anyhow::ensure!(id==next,"writer partition sequence mismatch");next+=1;let at=std::time::Instant::now();
-                    for (key,bucket) in groups {
-                        let pair=cache.get_or_open(&key,&paths)?;
-                        pair.0.write_all(&bucket.r1_gzip).with_context(||format!("R1 partition write failed: {}",key.label()))?;
-                        pair.1.write_all(&bucket.r2_gzip).with_context(||format!("R2 partition write failed: {}",key.label()))?;
-                    }
-                    elapsed+=at.elapsed().as_secs_f64();
+        workers.push(std::thread::spawn(move || -> Result<()> {
+            let mut cache = WriterCache::new(&paths, max_pairs, writeback_state);
+            let mut blocks = 0u64;
+            let mut elapsed = 0.0;
+            for (id, groups) in rx {
+                anyhow::ensure!(id == blocks, "writer partition sequence mismatch");
+                blocks += 1;
+                let at = std::time::Instant::now();
+                for (key, bucket) in groups {
+                    let pair = cache.get_or_open(&key, &paths)?;
+                    pair.0.write_all(&bucket.r1_gzip)
+                        .with_context(|| format!("R1 partition write failed: {}", key.label()))?;
+                    pair.1.write_all(&bucket.r2_gzip)
+                        .with_context(|| format!("R2 partition write failed: {}", key.label()))?;
                 }
-                let at=std::time::Instant::now();cache.flush_all()?;
-                eprintln!("DROPLET_WRITER_PARTITION_PROFILE {}",serde_json::json!({"partition":partition,"blocks":next,"write_seconds":elapsed,"flush_seconds":at.elapsed().as_secs_f64()}));Ok(())
-            }));
+                elapsed += at.elapsed().as_secs_f64();
+            }
+            let at = std::time::Instant::now();
+            cache.flush_all()?;
+            eprintln!(
+                "DROPLET_WRITER_PARTITION_PROFILE {}",
+                serde_json::json!({
+                    "partition": partition, "blocks": blocks,
+                    "write_seconds": elapsed, "flush_seconds": at.elapsed().as_secs_f64(),
+                })
+            );
+            Ok(())
+        }));
     }
     let mut stats: AHashMap<BucketKey, u64> = AHashMap::new();
     let mut fates = FateCounts::default();
@@ -486,10 +488,13 @@ fn create_fastq_writers(
     paths: &OutputPaths,
     writeback: Option<Arc<WritebackState>>,
 ) -> Result<(FastqWriter, FastqWriter)> {
-    let dir = key.output_dir(paths)?;
+    let BucketKey::Dna(barcode) = key else {
+        anyhow::bail!("Unmatched reads have no cell FASTQ output");
+    };
+    let stem = paths.cell_sample_id(barcode)?;
+    let dir = paths.dna_out_dir.join(stem);
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Cannot create output directory: {}", dir.display()))?;
-    let stem = key.file_stem(paths)?;
     let r1_path = dir.join(format!("{}_R1.fastq.gz", stem));
     let r2_path = dir.join(format!("{}_R2.fastq.gz", stem));
     let r1 = OpenOptions::new()
@@ -542,15 +547,11 @@ fn write_report(
         let dna_count = *stats
             .get(&BucketKey::Dna(row.dna_barcode.clone()))
             .unwrap_or(&0);
-        let dna_status = output_status(paths, &row.dna_barcode, dna_count)?;
-        let cell_sample_id = paths
-            .dna_cell_ids
-            .get(&row.dna_barcode)
-            .with_context(|| format!("No canonical Sample ID for DNA barcode {}", row.dna_barcode))?
-            .clone();
+        let cell_sample_id = paths.cell_sample_id(&row.dna_barcode)?;
+        let dna_status = output_status(paths, cell_sample_id, dna_count)?;
         sample_stats.push(SampleStats {
             sample_name: paths.sample_name.clone(),
-            cell_sample_id,
+            cell_sample_id: cell_sample_id.to_owned(),
             plate_id: row.plate_id.clone(),
             cell_order: row.cell_order.clone(),
             dna_barcode: row.dna_barcode.clone(),
@@ -661,16 +662,13 @@ fn report_cell_order_has_transitive_numeric_then_text_order() {
 
 fn output_status(
     paths: &OutputPaths,
-    barcode: &str,
+    cell_sample_id: &str,
     count: u64,
 ) -> Result<String> {
     if count == 0 {
         return Ok("Zero_Output".to_string());
     }
-    let base_dir = &paths.dna_out_dir;
-    let key = BucketKey::Dna(barcode.to_string());
-    let cell_sample_id = key.cell_sample_id(paths)?;
-    let dir = base_dir.join(cell_sample_id);
+    let dir = paths.dna_out_dir.join(cell_sample_id);
     let r1_path = dir.join(format!("{}_R1.fastq.gz", cell_sample_id));
     if !r1_path.exists() {
         return Ok("Zero_Output".to_string());

@@ -21,6 +21,7 @@ import tempfile
 import time
 import uuid
 import warnings
+import zlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
@@ -65,7 +66,6 @@ from .io import (
     iter_tree_files,
     render_tsv,
     sha256_bytes,
-    sha256_file,
     stat_if_present,
     write_tsv_atomic,
 )
@@ -293,15 +293,76 @@ def raw_input_lock(project: Path, *, exclusive: bool) -> Iterator[int]:
         os.close(fd)
 
 
-def reject_duplicate_fastq_chunks(paths: Sequence[str]) -> None:
-    """Compare compressed bytes for equal-sized FASTQ chunks before consuming them."""
-    by_size: dict[int, list[Path]] = {}
-    for value in paths:
-        path = Path(value)
-        by_size.setdefault(path.stat().st_size, []).append(path)
-    for equal_size in by_size.values():
-        if len(equal_size) > 1 and len({sha256_file(path) for path in equal_size}) != len(equal_size):
-            raise ValueError(f"Byte-identical FASTQ duplicate copies: {equal_size}")
+_CASAVA_READ_FIELD = re.compile(rb"[12]:[YN]:[0-9]+:(?:[0-9]*|[ACGTN]+(?:\+[ACGTN]+)?)")
+
+
+def _fastq_chunk_signature(path: str, *, prefix_only: bool) -> bytes:
+    """Hash ordered four-line FASTQ records as consumed by the demultiplexer."""
+    digest = hashlib.sha256()
+    remaining = 4096
+    separator = 2
+    try:
+        with gzip.open(path, "rb") as compressed, io.BufferedReader(compressed) as stream:
+            while lines := stream.readlines(remaining if prefix_only else 1024 * 1024):
+                for i in range((separator - 2) % 4, len(lines), 4):
+                    if lines[i].startswith(b"@"):
+                        # The ID includes any /mate or SeekGene CB. A CASAVA field carries mate and index metadata.
+                        fields = lines[i].split(None, 2)
+                        header = fields[0]
+                        if len(fields) > 1 and _CASAVA_READ_FIELD.fullmatch(fields[1]):
+                            header += b" " + fields[1]
+                        lines[i] = header + b"\n"
+                # A plus at the start of a quality line is a Phred score. Only line three is a separator.
+                for i in range(separator, len(lines), 4):
+                    if lines[i].startswith(b"+"):
+                        lines[i] = b"+\n"
+                separator = (separator - len(lines)) % 4
+                if separator == 2 and not lines[-1].endswith(b"\n"):
+                    lines[-1] += b"\n"
+                block = b"".join(lines).replace(b"\r\n", b"\n")
+                if not prefix_only:
+                    digest.update(block)
+                    continue
+                prefix = block[:remaining]
+                digest.update(prefix)
+                remaining -= len(prefix)
+                if not remaining:
+                    break
+            return b"" if prefix_only and remaining == 4096 else digest.digest()
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ValueError(f"Cannot read FASTQ chunk {path}: {exc}") from exc
+
+
+def reject_duplicate_fastq_chunks(samples: Mapping[str, Mapping[str, Sequence[str]]]) -> None:
+    """Reject repeated mates within a library and repeated nonempty pairs across libraries."""
+    by_prefix: dict[tuple[str, int, bytes] | tuple[bytes, bytes], list[tuple[str, ...]]] = {}
+    multiple_libraries = len(samples) > 1
+    for sample, mates in samples.items():
+        multiple_chunks = len(mates["r1"]) > 1
+        if not (multiple_chunks or multiple_libraries):
+            continue
+        for pair in zip(mates["r1"], mates["r2"], strict=True):
+            prefixes = tuple(_fastq_chunk_signature(path, prefix_only=True) for path in pair)
+            if multiple_chunks:
+                for mate, (prefix, path) in enumerate(zip(prefixes, pair)):
+                    by_prefix.setdefault((sample, mate, prefix), []).append((path,))
+            if multiple_libraries and all(prefixes):
+                by_prefix.setdefault(prefixes, []).append(pair)
+
+    @lru_cache(maxsize=None)
+    def digest(path: str) -> bytes:
+        return _fastq_chunk_signature(path, prefix_only=False)
+
+    for candidates in by_prefix.values():
+        if len(candidates) < 2:
+            continue
+        seen: dict[tuple[bytes, ...], tuple[str, ...]] = {}
+        for paths in candidates:
+            identity = tuple(digest(path) for path in paths)
+            if identity in seen:
+                first = " + ".join(seen[identity])
+                raise ValueError(f"Duplicate FASTQ contents after decoding records: {first} and {' + '.join(paths)}")
+            seen[identity] = paths
 
 
 def _previous_fastq_output(raw: Path) -> Path | None:

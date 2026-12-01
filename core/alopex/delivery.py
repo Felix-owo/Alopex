@@ -1284,9 +1284,7 @@ def _fastq_inventory(
     if not discovered:
         raise ValueError(f"no paired FASTQ samples found under: {raw_dir}")
     records = fastq_inventory_records(discovered)
-    for mates in discovered.values():
-        reject_duplicate_fastq_chunks(mates["r1"])
-        reject_duplicate_fastq_chunks(mates["r2"])
+    reject_duplicate_fastq_chunks(discovered)
     return records
 
 

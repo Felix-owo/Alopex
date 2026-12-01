@@ -84,6 +84,7 @@ from .runtime import (
 from .science import (
     call_droplet_cpg,
     check_indexed_bam,
+    check_biscuit_indexed_bam,
     index_bam_for_report,
     emit_biscuit_cpg,
     emit_rastair_cpg,
@@ -170,16 +171,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mapq = commands.add_parser("check-biscuit-mapq", help="Validate the native MAPQ table before publishing QC.")
     mapq.add_argument("table", type=Path)
     index_bam = commands.add_parser("index-bam", help="Build the staged BAM index and bind it to the producer report.")
-    index_bam.add_argument("--samtools", required=True)
     index_bam.add_argument("--extra-threads", type=int, default=0)
     check_bam = commands.add_parser("check-indexed-bam", help="Verify a BAM and its BAI against their producer report.")
-    for command_parser in (index_bam, check_bam):
+    check_biscuit = commands.add_parser("check-biscuit-bam", help="Verify the cell, processing stage and indexed BISCUIT BAM.")
+    for command_parser in (index_bam, check_biscuit):
+        command_parser.add_argument("--samtools", required=True)
+        command_parser.add_argument("--producer", choices=("dupsifter", "bsconv"), required=True)
+        command_parser.add_argument("--sample", required=True)
+    for command_parser in (index_bam, check_bam, check_biscuit):
         command_parser.add_argument("--bam", type=Path, required=True)
         command_parser.add_argument("--report", type=Path, required=True)
     for command_parser in (pileup, biscuit_cpg):
         command_parser.add_argument("--vcf", required=True)
         command_parser.add_argument("--stats", required=True)
         command_parser.add_argument("--sample", required=True)
+    for command_parser in (stats, pileup, biscuit_cpg):
+        command_parser.add_argument("--fai", required=True, type=Path)
 
     taps_insert = commands.add_parser("taps-bwa-insert-model", help="Infer the TAPS BWA insert-size distribution while retaining long fragments.")
     for field in ("r1", "r2", "bwa", "prefix", "scratch"):
@@ -259,10 +266,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     extract.add_argument("--high-cph-role", choices=("cdna_contamination",),
                          required=True)
     split = commands.add_parser("split-bismark-pairs", help="Route and count Bismark BAM read pairs.")
+    split.add_argument("--sample", required=True)
     split.add_argument("--excluded-contigs-json", required=True)
     for field in ('--input-bam', '--bio', '--excluded'):
         split.add_argument(field, type=Path, required=True)
-    overlap = commands.add_parser("mask-bismark-overlap", help="Mask R2 methylation calls inside the physical R1 span for plate extraction.")
+    overlap = commands.add_parser("mask-bismark-overlap", help="Mask R2 methylation calls at bases aligned by physical R1 for plate extraction.")
+    overlap.add_argument("--sample", required=True)
     overlap.add_argument("source", type=Path)
     overlap.add_argument("output", type=Path)
     disk = commands.add_parser("droplet-output-disk-mb", help="Estimate the scratch space needed for the complete Droplet output.")
@@ -457,15 +466,17 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "check-biscuit-mapq":
             _read_biscuit_native_mapping(args.table)
         elif command == "index-bam":
-            index_bam_for_report(args.bam, args.samtools, args.extra_threads, args.report)
+            index_bam_for_report(args.bam, args.samtools, args.extra_threads, args.report, args.sample, args.producer)
+        elif command == "check-biscuit-bam":
+            check_biscuit_indexed_bam(args.bam, args.samtools, args.report, args.sample, args.producer)
         elif command == "check-indexed-bam":
             check_indexed_bam(args.bam, json.loads(args.report.read_bytes()))
         elif command == "biscuit-pileup-stats":
-            write_biscuit_pileup_stats(sys.stdin.buffer, args.output, args.sample, args.mapped_reads)
+            write_biscuit_pileup_stats(sys.stdin.buffer, args.output, args.sample, args.mapped_reads, args.fai)
         elif command == "biscuit-vcf":
-            sys.stdout.buffer.writelines(biscuit_pileup_lines(args.vcf, args.stats, args.sample))
+            sys.stdout.buffer.writelines(biscuit_pileup_lines(args.vcf, args.stats, args.sample, args.fai))
         elif command == "biscuit-cpg":
-            emit_biscuit_cpg(args.vcf, sys.stdout, stats=args.stats, sample=args.sample)
+            emit_biscuit_cpg(args.vcf, sys.stdout, stats=args.stats, sample=args.sample, fai=args.fai)
         elif command == "call-droplet-cpg":
             call_droplet_cpg(args.bam, args.reference, args.coverage, args.qc, args.mbias, sample=args.sample, scratch=args.scratch, samtools=args.samtools, threads=args.threads, protocol=args.protocol)
         elif command == "call-droplet-cells":
@@ -527,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "split-bismark-pairs":
             return run_bismark_pair_split(args)
         elif command == "mask-bismark-overlap":
-            mask_bismark_extraction_overlap(args.source, args.output)
+            mask_bismark_extraction_overlap(args.source, args.output, args.sample)
         elif command == "droplet-output-disk-mb":
             print(droplet_output_disk_mb(args.spool))
         elif command == "copy-demux-fastq":

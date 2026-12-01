@@ -1075,7 +1075,7 @@ if METHYLATION_BACKEND == "biscuit":
             ),
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
-            scientific_identity = scientific_code_identity(('alopex.science.write_dupsifter_mqc', 'alopex.science.index_bam_for_report'), ('dna_pipeline_run_cutadapt',)),
+            scientific_identity = scientific_code_identity(('alopex.science.write_dupsifter_mqc', 'alopex.science.index_bam_for_report'), ('dna_pipeline_run_cutadapt', 'dna_pipeline_bwa_mate_names')),
             reference_identity = ACTIVE_REFERENCE_DIGEST,
             demux_spacer_len = DNA_W_SPACER_LEN,
             calling_identity = DROPLET_CALLING_IDENTITY,
@@ -1145,7 +1145,7 @@ if METHYLATION_BACKEND == "biscuit":
                 {params.cutadapt:q} {GZIP:q} "$(( {threads} < {params.cutadapt_threads} ? {threads} : {params.cutadapt_threads} ))" \
                 {params.cutadapt_quality:q} {params.cutadapt_min_length} \
                 {params.adapter_r1_spec:q} {params.adapter_r2_spec:q} \
-                {input.r1:q} {input.r2:q} "$tmp_r1" "$tmp_r2" "$tmp_report" {log.cutadapt:q}
+                {input.r1:q} {input.r2:q} "$tmp_r1" "$tmp_r2" "$tmp_report" {log.cutadapt:q} bwa
             echo "INFO: stage=cutadapt status=OK" >&2
 
             biscuit_threads=$(({threads} - 1))
@@ -1210,7 +1210,7 @@ if METHYLATION_BACKEND == "biscuit":
                 --cutadapt-report "$tmp_report" \
                 --metadata {params.dupsifter_metadata:q} >> {log.main:q} 2>&1
 
-            {RULE_PYTHON:q} -m alopex index-bam --samtools {params.samtools:q} --extra-threads "$sort_extra_threads" --bam "$tmp_bam" --report "$tmp_mqc" >> {log.sort:q} 2>&1
+            {RULE_PYTHON:q} -m alopex index-bam --producer dupsifter --sample={wildcards.demux_sample:q} --samtools {params.samtools:q} --extra-threads "$sort_extra_threads" --bam "$tmp_bam" --report "$tmp_mqc" >> {log.sort:q} 2>&1
 
             echo "INFO: stage=publish status=START" >&2
             {RULE_PYTHON:q} -m alopex atomic-publish \
@@ -1262,7 +1262,7 @@ if METHYLATION_BACKEND == "biscuit":
             ),
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
-            scientific_identity = scientific_code_identity(('alopex.science.run_bsconv_extraction', 'alopex.science.check_indexed_bam', 'alopex.science.index_bam_for_report'), ('dna_pipeline_run_bsconv_classification',)),
+            scientific_identity = scientific_code_identity(('alopex.science.run_bsconv_extraction', 'alopex.science.check_biscuit_indexed_bam', 'alopex.science.index_bam_for_report'), ('dna_pipeline_run_bsconv_classification',)),
             biscuit = BISCUIT,
             samtools = SAMTOOLS,
             threshold = BISCUIT_HIGH_CPH_RETENTION_THRESHOLD,
@@ -1317,7 +1317,7 @@ if METHYLATION_BACKEND == "biscuit":
                 --high-cph-role {params.high_cph_role:q}
             )
 
-            {RULE_PYTHON:q} -m alopex check-indexed-bam --bam {input.bam:q} --report {input.index_report:q} >> {log.classify:q} 2>&1
+            {RULE_PYTHON:q} -m alopex check-biscuit-bam --producer dupsifter --sample={wildcards.demux_sample:q} --samtools {params.samtools:q} --bam {input.bam:q} --report {input.index_report:q} >> {log.classify:q} 2>&1
             dna_pipeline_run_bsconv_classification \
                 {params.samtools:q} {params.biscuit:q} {input.ref:q} {input.bam:q} \
                 {log.classify:q} {RULE_PYTHON:q} "${{common_extract_args[@]}}"
@@ -1340,7 +1340,7 @@ if METHYLATION_BACKEND == "biscuit":
                     >> {log.filter:q} 2>&1
             fi
             {params.samtools:q} quickcheck -v "$tmp_bam" >> {log.filter:q} 2>&1
-            {RULE_PYTHON:q} -m alopex index-bam --samtools {params.samtools:q} --bam "$tmp_bam" --report "$tmp_summary" >> {log.filter:q} 2>&1
+            {RULE_PYTHON:q} -m alopex index-bam --producer bsconv --sample={wildcards.demux_sample:q} --samtools {params.samtools:q} --bam "$tmp_bam" --report "$tmp_summary" >> {log.filter:q} 2>&1
 
             {RULE_PYTHON:q} -m alopex atomic-publish \
                 --samtools {params.samtools:q} \
@@ -1362,6 +1362,7 @@ if METHYLATION_BACKEND == "biscuit":
             bam = CELL_PATH_PATTERN.dna_bam,
             bai = CELL_PATH_PATTERN.dna_bam_index,
             index_report = rules.bsconv_filter_dna.output.summary,
+            fai = str(REFERENCE_FAI),
             ref = REFERENCE_GENOME
         output:
             vcf = INTERMEDIATE_DIR / "biscuit" / "{demux_sample}.pileup.vcf.gz",
@@ -1378,12 +1379,11 @@ if METHYLATION_BACKEND == "biscuit":
             ),
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
-            scientific_identity = scientific_code_identity(('alopex.science.check_indexed_bam', 'alopex.science.write_biscuit_pileup_stats'), ()),
+            scientific_identity = scientific_code_identity(('alopex.science.check_biscuit_indexed_bam', 'alopex.science.write_biscuit_pileup_stats'), ()),
             biscuit = BISCUIT,
             samtools = SAMTOOLS,
             bgzip = BGZIP,
             bgzip_threads = 1,
-            vcf_sample = lambda wc, input: Path(input.bam).stem,
             resource_log = lambda wc: static_resource_log("pileup", wc.demux_sample)
         conda: ENVIRONMENT_YAML
         shell:
@@ -1403,12 +1403,12 @@ if METHYLATION_BACKEND == "biscuit":
             cleanup_pileup_tmp() {{ rm -f -- "$tmp_vcf" "$tmp_stats"; }}
             trap cleanup_pileup_tmp EXIT
 
-            {RULE_PYTHON:q} -m alopex check-indexed-bam --bam {input.bam:q} --report {input.index_report:q} >> {log:q} 2>&1
+            {RULE_PYTHON:q} -m alopex check-biscuit-bam --producer bsconv --sample={wildcards.demux_sample:q} --samtools {params.samtools:q} --bam {input.bam:q} --report {input.index_report:q} >> {log:q} 2>&1
             mapped_reads=$({params.samtools:q} idxstats {input.bam:q} | awk '{{n += $3}} END {{printf "%.0f\n", n}}')
             echo "INFO: mapped_reads=$mapped_reads" >> {log:q}
             if [ "$mapped_reads" -eq 0 ]; then
                 echo "WARNING: BAM has zero mapped reads; publishing a valid empty VCF." >> {log:q}
-                printf '##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n' {params.vcf_sample:q} | \
+                printf '##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s.dna\n' {wildcards.demux_sample:q} | \
                     {params.bgzip:q} -@ {params.bgzip_threads} -c > "$tmp_vcf"
             else
                 echo "INFO: stage=biscuit_pileup threads={threads}" >> {log:q}
@@ -1416,7 +1416,7 @@ if METHYLATION_BACKEND == "biscuit":
                     {params.bgzip:q} -@ {params.bgzip_threads} -c > "$tmp_vcf"
             fi
             {params.bgzip:q} -dc "$tmp_vcf" 2>> {log:q} | {RULE_PYTHON:q} -m alopex biscuit-pileup-stats \
-                --sample={wildcards.demux_sample:q} --mapped-reads "$mapped_reads" --output "$tmp_stats" 2>> {log:q}
+                --sample={wildcards.demux_sample:q} --mapped-reads "$mapped_reads" --fai {input.fai:q} --output "$tmp_stats" 2>> {log:q}
             cat "$tmp_stats" >> {log:q}
 
             rm -f -- {output.stats:q}
@@ -1431,6 +1431,7 @@ if METHYLATION_BACKEND == "biscuit":
             demux_completion = current_demux_completion,
             vcf = rules.pileup.output.vcf,
             stats = rules.pileup.output.stats,
+            ref = REFERENCE_GENOME,
             fai = str(REFERENCE_FAI)
         output:
             cpg = CELL_PATH_PATTERN.cpg
@@ -1466,7 +1467,7 @@ if METHYLATION_BACKEND == "biscuit":
             tmp_cpg="$(dna_pipeline_temporary {output.cpg:q})"
             cleanup_cpg_tmp() {{ rm -f -- "$tmp_cpg"; }}
             trap cleanup_cpg_tmp EXIT
-            {RULE_PYTHON:q} -m alopex biscuit-cpg --vcf {input.vcf:q} --stats {input.stats:q} --sample={wildcards.demux_sample:q} 2>> {log:q} | \
+            {RULE_PYTHON:q} -m alopex biscuit-cpg --fai {input.fai:q} --vcf {input.vcf:q} --stats {input.stats:q} --sample={wildcards.demux_sample:q} 2>> {log:q} | \
                 dna_pipeline_emit_canonical_cpg {params.zstd:q} {params.cpg_base} bed "$tmp_cpg" {input.vcf:q} {input.fai:q}
             {params.zstd:q} -q -t "$tmp_cpg" >> {log:q} 2>&1
             {RULE_PYTHON:q} -m alopex atomic-publish \
@@ -1485,7 +1486,9 @@ if METHYLATION_BACKEND == "biscuit":
             input:
                 demux_completion = current_demux_completion,
                 vcf = rules.pileup.output.vcf,
-                stats = rules.pileup.output.stats
+                stats = rules.pileup.output.stats,
+                ref = REFERENCE_GENOME,
+                fai = str(REFERENCE_FAI)
             output:
                 snp = CELL_PATH_PATTERN.snp,
                 tbi = CELL_PATH_PATTERN.snp_index
@@ -1522,7 +1525,7 @@ if METHYLATION_BACKEND == "biscuit":
                 cleanup_snp_tmp() {{ rm -f -- "$tmp_snp" "$tmp_tbi"; }}
                 trap cleanup_snp_tmp EXIT
 
-                {RULE_PYTHON:q} -m alopex biscuit-vcf --vcf {input.vcf:q} --stats {input.stats:q} --sample={wildcards.demux_sample:q} 2>> {log:q} | \
+                {RULE_PYTHON:q} -m alopex biscuit-vcf --fai {input.fai:q} --vcf {input.vcf:q} --stats {input.stats:q} --sample={wildcards.demux_sample:q} 2>> {log:q} | \
                     {params.biscuit:q} vcf2bed -t snp - 2>> {log:q} | \
                     {params.bgzip:q} -@ {params.bgzip_threads} -c > "$tmp_snp"
                 {params.bgzip:q} -t "$tmp_snp" >> {log:q} 2>&1
@@ -1542,6 +1545,7 @@ if METHYLATION_BACKEND == "biscuit":
             index_report = rules.align_sort_dedup.output.mqc,
             vcf = rules.pileup.output.vcf,
             stats = rules.pileup.output.stats,
+            fai = str(REFERENCE_FAI),
             ref = REFERENCE_GENOME
         output:
             strand = update(CELL_PATH_PATTERN.biscuit_qc_source("strand_table.txt")),
@@ -1565,8 +1569,9 @@ if METHYLATION_BACKEND == "biscuit":
             attempt_no = lambda wildcards, attempt: int(attempt)
         conda: ENVIRONMENT_YAML
         params:
-            scientific_identity = scientific_code_identity(('alopex.science._read_biscuit_native_mapping', 'alopex.science.biscuit_pileup_lines', 'alopex.science.check_indexed_bam'), ()),
+            scientific_identity = scientific_code_identity(('alopex.science._read_biscuit_native_mapping', 'alopex.science.biscuit_pileup_lines', 'alopex.science.check_biscuit_indexed_bam'), ()),
             sample_name = lambda wc: wc.demux_sample.replace(os.sep, "_"),
+            samtools = SAMTOOLS,
             biscuit = BISCUIT,
             abs_qc_dir = lambda wc: os.path.abspath(
                 str(PROJECT_LAYOUT.cell(wc.demux_sample).biscuit_qc_dir)
@@ -1585,7 +1590,7 @@ if METHYLATION_BACKEND == "biscuit":
             printf '%s attempt=%s threads=%s mem_mb=%s runtime_min=%s\n' \
                 {params.resource_log:q} {resources.attempt_no} {threads} \
                 {resources.mem_mb} {resources.runtime} >> {log:q}
-            {RULE_PYTHON:q} -m alopex check-indexed-bam --bam {input.dna_bam:q} --report {input.index_report:q} >> {log:q} 2>&1
+            {RULE_PYTHON:q} -m alopex check-biscuit-bam --producer dupsifter --sample={wildcards.demux_sample:q} --samtools {params.samtools:q} --bam {input.dna_bam:q} --report {input.index_report:q} >> {log:q} 2>&1
 
             qc_tmp="$(dna_pipeline_temporary {params.abs_qc_dir:q} directory)"
             qc_backup={PROJECT_TMP_DIR:q}/biscuit-qc-recovery/{wildcards.demux_sample:q}
@@ -1629,7 +1634,7 @@ if METHYLATION_BACKEND == "biscuit":
 
             base_conv="$qc_tmp/${{sample_name}}_totalBaseConversionRate.txt"
             echo "BISCUITqc Conversion Rate by Base Average Table" > "$base_conv"
-            {RULE_PYTHON:q} -m alopex biscuit-vcf --vcf {input.vcf:q} --stats {input.stats:q} --sample={wildcards.demux_sample:q} 2>> {log:q} | \
+            {RULE_PYTHON:q} -m alopex biscuit-vcf --fai {input.fai:q} --vcf {input.vcf:q} --stats {input.stats:q} --sample={wildcards.demux_sample:q} 2>> {log:q} | \
                 {params.biscuit:q} vcf2bed -e -t c - 2>> {log:q} | \
                 awk '{{ beta_sum[$6] += $8; beta_cnt[$6] += 1 }} END {{
                     print "CA\tCC\tCG\tCT"
@@ -1698,7 +1703,7 @@ elif METHYLATION_BACKEND == "rastair":
             disk_mb = lambda wc: static_scratch_mb("preprocess_alignment", wc.demux_sample),
             attempt_no = lambda wc, attempt: int(attempt),
         params:
-            scientific_identity = scientific_code_identity(('alopex.science.write_taps_alignment_qc', 'alopex.science.taps_bwa_insert_model', 'alopex.science.TAPS_BWA_BATCH_BASES'), ('dna_pipeline_run_cutadapt',)),
+            scientific_identity = scientific_code_identity(('alopex.science.write_taps_alignment_qc', 'alopex.science.taps_bwa_insert_model', 'alopex.science.TAPS_BWA_BATCH_BASES'), ('dna_pipeline_run_cutadapt', 'dna_pipeline_bwa_mate_names')),
             reference_identity = ACTIVE_REFERENCE_DIGEST,
             demux_spacer_len = DNA_W_SPACER_LEN,
             calling_identity = DROPLET_CALLING_IDENTITY,
@@ -1730,7 +1735,7 @@ elif METHYLATION_BACKEND == "rastair":
             dna_pipeline_log_scratch
             dna_pipeline_run_cutadapt {CUTADAPT:q} {GZIP:q} "$(( {threads} < {params.trim_threads} ? {threads} : {params.trim_threads} ))" \
                 {params.quality:q} {params.min_length} {params.adapter1:q} {params.adapter2:q} \
-                {input.r1:q} {input.r2:q} "$tmpdir/R1.fastq.gz" "$tmpdir/R2.fastq.gz" "$tmpdir/cutadapt.json" {log.cutadapt:q}
+                {input.r1:q} {input.r2:q} "$tmpdir/R1.fastq.gz" "$tmpdir/R2.fastq.gz" "$tmpdir/cutadapt.json" {log.cutadapt:q} bwa
             bwa_threads=$(({threads} > 1 ? {threads} - 1 : 1))
             io_threads=$(({threads} - 1))
             sort_mem=$(({resources.mem_mb} / ({threads} + 1)))
@@ -1826,7 +1831,7 @@ elif METHYLATION_BACKEND == "rastair":
 else:
     rule bismark_align_dedup:
         """Run Cutadapt and alignment in one scratch job. Deduplicate paired-end reads for plate-based libraries and retain all pairs for Droplet."""
-        group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
+        group: "bismark_cell"
         input:
             r1 = lambda wc: current_demux_fastq(wc.demux_sample, 1),
             r2 = lambda wc: current_demux_fastq(wc.demux_sample, 2),
@@ -1845,7 +1850,7 @@ else:
         threads: BISMARK_ALIGN_THREADS
         resources:
             mem_mb = lambda wildcards, attempt: backend_stage_mem_mb("bismark", "align", wildcards.demux_sample, attempt),
-            runtime = lambda wildcards, attempt: BISMARK_CELL_RULE_RUNTIME_MIN if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else backend_preprocess_runtime_min("bismark", wildcards.demux_sample, attempt),
+            runtime = BISMARK_CELL_RULE_RUNTIME_MIN,
             disk_mb = lambda wildcards: static_scratch_mb("preprocess_alignment", wildcards.demux_sample),
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
@@ -1863,6 +1868,7 @@ else:
             adapter_r2_spec = lambda wc: CUTADAPT_ADAPTER_R2_SPEC,
             bismark = BISMARK,
             protocol = PROTOCOL_POLICY.name,
+            read_group = lambda wc: f"@RG\tID:{wc.demux_sample}\tSM:{wc.demux_sample}",
             bowtie2_dir = str(Path(BOWTIE2).parent),
             alignment_instances = BISMARK_ALIGNMENT.instances,
             library_flag = BISMARK_ALIGNMENT.library_flag,
@@ -1909,6 +1915,7 @@ else:
             echo "INFO: stage=bismark_align allocated_threads={threads} alignment_instances={params.alignment_instances} bowtie_threads_per_instance=$bthreads" >> {log:q}
             # A single-threaded instance omits --reorder. Set its OpenMP thread count explicitly to keep SAM and raw reads in sync.
             OMP_NUM_THREADS=1 {params.bismark:q} align \
+                --icpc \
                 --genome "$(dirname {input.bismark_genome:q})" \
                 --path_to_bowtie2 {params.bowtie2_dir:q} \
                 --basename={wildcards.demux_sample:q} \
@@ -1936,6 +1943,9 @@ else:
                 set -- --file "$dedup_report" {output.dedup_report:q}
             fi
             {params.samtools:q} quickcheck -v "$final_bam" >> {log:q} 2>&1
+            # Bismark 3.6 rejects its RG options. Bind the cell while the BAM is still in the producing job.
+            {params.samtools:q} addreplacerg -m orphan_only -r {params.read_group:q} \
+                -@ "$(( {threads} < 4 ? {threads} - 1 : 3 ))" -o "$tmpdir/cell.bam" "$final_bam" >> {log:q} 2>&1
             {RULE_PYTHON:q} -m alopex atomic-publish \
                 --samtools {params.samtools:q} \
                 --bam-destination {output.bam:q} \
@@ -1943,13 +1953,13 @@ else:
                 --file "$cj" {output.report:q} \
                 --file "$align_report" {output.align_report:q} \
                 "$@" \
-                --file "$final_bam" {output.bam:q} \
+                --file "$tmpdir/cell.bam" {output.bam:q} \
                 >> {log:q} 2>&1
             dna_pipeline_release_scratch
             """
     rule bismark_filter_nonconversion:
         """Run Bismark non-CG assessment and filtering, keeping read pairs adjacent in the output BAM."""
-        group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
+        group: "bismark_cell"
         input:
             demux_completion = current_demux_completion,
             bam = rules.bismark_align_dedup.output.bam
@@ -1964,9 +1974,7 @@ else:
             mem_mb = lambda wildcards, attempt: static_resource_mem_mb(
                 "high_cph_read_names", wildcards.demux_sample, attempt
             ),
-            runtime = lambda wildcards, attempt: BISMARK_CELL_RULE_RUNTIME_MIN if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else combined_static_runtime_min(
-                HIGH_CPH_FILTER_RULES, wildcards.demux_sample, attempt
-            ),
+            runtime = BISMARK_CELL_RULE_RUNTIME_MIN,
             disk_mb = lambda wildcards: static_scratch_mb(
                 "high_cph_filter", wildcards.demux_sample
             ),
@@ -2007,6 +2015,7 @@ else:
             filter_dir="$tmp/filter"
             mkdir -p "$filter_dir"
             {params.python:q} -m alopex split-bismark-pairs \
+                --sample={wildcards.demux_sample:q} \
                 --input-bam {input.bam:q} \
                 --excluded-contigs-json {params.excluded_contigs_json:q} \
                 --bio "$filter_dir/input.bam" --excluded "$tmp/excluded.bam" \
@@ -2066,7 +2075,7 @@ else:
 
     rule bismark_extract:
         """Call methylation from the filtered BAM. Droplet uses per-cytosine UMI consensus and plate-based libraries use native extraction."""
-        group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
+        group: "bismark_cell"
         input:
             demux_completion = current_demux_completion,
             bam = BISMARK_ANALYSIS_BAM,
@@ -2083,9 +2092,7 @@ else:
             mem_mb = lambda wildcards, attempt: backend_stage_mem_mb(
                 "bismark", "extract", wildcards.demux_sample, attempt
             ),
-            runtime = lambda wildcards, attempt: BISMARK_CELL_RULE_RUNTIME_MIN if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else backend_stage_runtime_min(
-                "bismark", "extract", wildcards.demux_sample, attempt
-            ),
+            runtime = BISMARK_CELL_RULE_RUNTIME_MIN,
             disk_mb = lambda wildcards: static_scratch_mb(
                 "bismark_extract", wildcards.demux_sample
             ),
@@ -2133,7 +2140,7 @@ else:
             else
                 echo "INFO: stage=bismark_extract allocated_threads={threads} parallel=1" >> {log:q}
                 extract_bam="$tmp/cell_"{wildcards.demux_sample:q}".processed.bam"
-                {RULE_PYTHON:q} -m alopex mask-bismark-overlap {input.bam:q} "$extract_bam"
+                {RULE_PYTHON:q} -m alopex mask-bismark-overlap --sample={wildcards.demux_sample:q} {input.bam:q} "$extract_bam"
                 {params.bismark:q} extract \
                     --gzip --bedGraph --comprehensive --parallel 1 --include_overlap \
                     --output_dir "$out" \
@@ -2156,7 +2163,7 @@ else:
             """
     rule bismark_cpg:
         """Stream Bismark observed coverage into the four-column CpG table in the configured coordinate system."""
-        group: "bismark_cell" if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else None
+        group: "bismark_cell"
         input:
             demux_completion = current_demux_completion,
             cov = rules.bismark_extract.output.cov,
@@ -2170,9 +2177,7 @@ else:
             mem_mb = lambda wildcards, attempt: static_resource_mem_mb(
                 "generate_cpg_input", wildcards.demux_sample, attempt
             ),
-            runtime = lambda wildcards, attempt: BISMARK_CELL_RULE_RUNTIME_MIN if PROTOCOL_POLICY.name == "cabernet" or IS_DROPLET else static_resource_runtime_min(
-                "generate_cpg_input", wildcards.demux_sample, attempt
-            ),
+            runtime = BISMARK_CELL_RULE_RUNTIME_MIN,
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
             scientific_identity = scientific_code_identity((), ('dna_pipeline_emit_canonical_cpg',)),

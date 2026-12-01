@@ -63,9 +63,9 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def require_distinct_paths(
-    paths: Iterable[Path], *, label: str, protected: Iterable[Path | int] = (),
+    paths: Iterable[Path | int], *, label: str, protected: Iterable[Path | int] = (),
 ) -> None:
-    """Require distinct paths outside the protected input names and open file descriptors."""
+    """Reject aliases between named files or open streams and any protected input."""
     def identity(path: Path | int):
         if isinstance(path, int):
             state = os.fstat(path)
