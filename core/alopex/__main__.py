@@ -97,6 +97,8 @@ from .science import (
     taps_bwa_insert_model,
     write_dupsifter_mqc,
     write_biscuit_pileup_stats,
+    write_bismark_coverage_identity,
+    verified_bismark_coverage,
     write_taps_alignment_qc,
 )
 
@@ -187,6 +189,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         command_parser.add_argument("--sample", required=True)
     for command_parser in (stats, pileup, biscuit_cpg):
         command_parser.add_argument("--fai", required=True, type=Path)
+
+    seal_cov = commands.add_parser("seal-bismark-coverage", help="Reconcile native coverage with its cell report.")
+    read_cov = commands.add_parser("read-bismark-coverage", help="Stream the coverage bound to this cell and report.")
+    for command_parser in (seal_cov, read_cov):
+        command_parser.add_argument("--identity", required=True, type=Path)
+        command_parser.add_argument("--report", required=True, type=Path)
+        command_parser.add_argument("--sample", required=True)
+        command_parser.add_argument("--protocol", required=True, choices=("cabernet", *DD_PROTOCOLS))
 
     taps_insert = commands.add_parser("taps-bwa-insert-model", help="Infer the TAPS BWA insert-size distribution while retaining long fragments.")
     for field in ("r1", "r2", "bwa", "prefix", "scratch"):
@@ -477,6 +487,12 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.buffer.writelines(biscuit_pileup_lines(args.vcf, args.stats, args.sample, args.fai))
         elif command == "biscuit-cpg":
             emit_biscuit_cpg(args.vcf, sys.stdout, stats=args.stats, sample=args.sample, fai=args.fai)
+        elif command == "seal-bismark-coverage":
+            write_bismark_coverage_identity(sys.stdin.buffer, args.identity, args.report, args.sample, args.protocol)
+        elif command == "read-bismark-coverage":
+            sys.stdout.buffer.writelines(
+                verified_bismark_coverage(sys.stdin.buffer, args.identity, args.report, args.sample, args.protocol)
+            )
         elif command == "call-droplet-cpg":
             call_droplet_cpg(args.bam, args.reference, args.coverage, args.qc, args.mbias, sample=args.sample, scratch=args.scratch, samtools=args.samtools, threads=args.threads, protocol=args.protocol)
         elif command == "call-droplet-cells":

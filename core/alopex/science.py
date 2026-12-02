@@ -15,7 +15,7 @@ _LOADED_MODULE_CODE = sys._getframe().f_code
 import tempfile
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from io import UnsupportedOperation
@@ -133,6 +133,14 @@ def _validate_high_cph_route(backend: str, protocol: str, role: str) -> None:
         raise ValueError(f"Invalid high-CpH protocol/role identity: {backend=}, {protocol=}, {role=}")
 
 
+def _check_biscuit_record_proof(payload: Mapping, sample: str, report: Path) -> None:
+    if payload.get("record_read_group") != sample:
+        raise ValueError(f"BISCUIT report lacks the record read group check for {sample!r}: {report}. Rerun the producing rule.")
+    outside = payload.get("mapped_mapq_above_60")
+    if type(outside) is not int or outside != 0:
+        raise ValueError(f"BISCUIT report lacks a valid mapped MAPQ check: {report}. Rerun the producing rule.")
+
+
 def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, object]:
     if backend == "bismark":
         return _read_filter_summary(path, sample)
@@ -158,12 +166,14 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     expected = common | backend_fields
     # The filtered BAM producer adds its binding after the standalone classification step.
     if "indexed_bam_sha256" in payload:
-        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60"))
+        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60", "record_read_group"))
     if set(payload) != expected:
         raise ValueError(
             f"High-CpH summary schema mismatch for {sample!r}: "
             f"expected={sorted(expected)}, observed={sorted(payload)}"
         )
+    if "indexed_bam_sha256" in payload:
+        _check_biscuit_record_proof(payload, sample, path)
     if (
         type(payload["schema_version"]) is not int
         or payload["schema_version"] != 2
@@ -321,36 +331,123 @@ def _biscuit_reference_block(fasta: BinaryIO, geometry: tuple[int, ...], start: 
     return b"N" * (first - start) + seq + (b"NN" if stop == length else b"")
 
 
+def _biscuit_alt_matches(counts: dict[bytes, int], ref: bytes, alt: bytes | None,
+                         coverage: int, fraction: bytes) -> bool:
+    """Match the native top alternate, its coverage and its reported fraction to single-sample SP."""
+    ignored = {ref, b"N"}
+    if ref in (b"C", b"T"):
+        ignored.add(b"Y")
+    elif ref in (b"G", b"A"):
+        ignored.add(b"R")
+    # Redistribution cannot remove the only evidence for a nonreference parent.
+    if alt is None:
+        return not any(n and base not in ignored for base, n in counts.items())
+    resolved = counts.copy()
+    for code, parents in ((b"Y", (b"C", b"T")), (b"R", (b"G", b"A"))):
+        if code in counts:
+            supported = [base for base in parents if base == ref or counts.get(base, 0)]
+            if len(supported) == 1:
+                base = supported[0]
+                resolved[base] = resolved.get(base, 0) + resolved.pop(code)
+    alternate = resolved.get(alt, 0)
+    highest = max((n for base, n in resolved.items() if base not in ignored), default=0)
+    # Native qsort compares support only. Any tied top allele can be emitted.
+    return (alternate > 0 and alternate == highest and coverage == resolved.get(ref, 0) + alternate
+            and fraction == f"{alternate / coverage:.2f}".encode())
+
+
+def _biscuit_snp_genotype(gt: bytes, gl: bytes, gq: bytes, qual: bytes, site_filter: bytes) -> None:
+    """Check the single-sample site's quality and the called GT against the rounded likelihoods."""
+    # A single-sample ALT has positive support. Pileup calls a genotype and uses its GQ for both site columns.
+    if not gq.isdigit() or not 1 <= (quality := int(gq)) <= 255 or qual != gq:
+        raise ValueError("native SNP QUAL must equal the positive sample GQ (1 to 255)")
+    if site_filter != (b"PASS" if quality > 5 else b"LowQual"):
+        raise ValueError("native SNP FILTER disagrees with single-sample GQ")
+    genotypes = (b"0/0", b"0/1", b"1/1")
+    scores = gl.split(b",")
+    if (gt not in genotypes or len(scores) != 3
+            or any(re.fullmatch(rb"-?[0-9]+", score) is None for score in scores)):
+        raise ValueError("invalid native SNP GT, GL1 or GQ")
+    likelihoods = [int(score) for score in scores]
+    if min(likelihoods) < -1000:
+        raise ValueError("native SNP GL1 is below its reported floor of -1000")
+    if likelihoods[genotypes.index(gt)] != max(likelihoods):
+        raise ValueError("native SNP GT disagrees with the most likely genotype in GL1")
+
+
 # Low-depth cells repeat the same count fields at thousands of independent loci.
 @lru_cache(maxsize=64)
-def _biscuit_sample_counts(ref: bytes, depth: bytes, support: bytes, cv: bytes) -> tuple[int, int] | None:
-    """Reconcile raw depth, filtered allele support and callable strand counts for one native sample."""
+def _biscuit_sample_counts(ref: bytes, depth: bytes, support: bytes, cv: bytes, beta: bytes,
+                           snp: tuple[bytes, bytes, bytes, bytes] | None) -> tuple[int, int] | None:
+    """Reconcile strand calls and native SNP fields with the same filtered base observations."""
     if not depth.isdigit():
         raise ValueError("expected a nonnegative integer DP (raw depth)")
     counts = {}
+    ambiguous_prefix = 0
     if support != b".":
         # Native SP lists the reference allele first when supported, then non-N alleles.
         tokens = re.findall(rb"([A-Z])([0-9]+)", support)
         if not tokens or b"".join(base + count for base, count in tokens) != support:
             raise ValueError("malformed integer SP support")
+        # At an IUPAC R/Y reference the native writer can print the same letter for the
+        # reference (N bin, printed first) and for a conversion-ambiguous observation.
+        if ref in (b"R", b"Y") and tokens[0][0] == ref:
+            ambiguous_prefix = int(tokens.pop(0)[1])
         for base, count in tokens:
             if base in counts or (base != ref and base not in b"ACGTYR"):
                 raise ValueError("invalid or duplicate SP allele")
             counts[base] = int(count)
-    if sum(counts.values()) > int(depth):
+    if ambiguous_prefix + sum(counts.values()) > int(depth):
         raise ValueError("filtered SP allele support exceeds raw depth DP")
-    if cv == b".":
-        return None
-    if not cv.isdigit():
+    alt, snp_coverage, fraction = None, 0, b"."
+    if snp is not None:
+        alt, info, ac, fraction = snp
+        ambiguity = [tag for tag in info.split(b";") if tag.partition(b"=")[0] == b"AB"]
+        if alt == b"N" and ambiguity in ([b"AB=Y"], [b"AB=R"]):
+            alt = ambiguity[0][-1:]
+            if (alt == b"Y" and ref in (b"C", b"T")) or (alt == b"R" and ref in (b"G", b"A")):
+                raise ValueError("ambiguous SNP ALT overlaps the reference allele")
+        elif ambiguity or alt not in (b"A", b"C", b"G", b"T") or alt == ref:
+            raise ValueError("invalid native SNP ALT or INFO/AB")
+        if not ac.isdigit():
+            raise ValueError("invalid native SNP AC")
+        snp_coverage = int(ac)
+    reference_bin = b"N" if ref in (b"Y", b"R") else ref
+    candidates = [counts]
+    if ambiguous_prefix:
+        candidates = [{**counts, b"N": ambiguous_prefix}]
+        if ref not in counts:
+            candidates.append({**counts, ref: ambiguous_prefix})
+    if not any(_biscuit_alt_matches(candidate, reference_bin, alt, snp_coverage, fraction) for candidate in candidates):
+        raise ValueError("native SNP ALT or AC/AF1 disagrees with SP")
+    if cv != b"." and not cv.isdigit():
         raise ValueError("invalid integer CV")
-    coverage = int(cv)
-    if not coverage:
+    coverage = 0 if cv == b"." else int(cv)
+    if not coverage and beta != b".":
+        raise ValueError("expected missing BT at zero or missing CV")
+    if ref not in (b"C", b"G"):
+        if coverage:
+            raise ValueError("inconsistent SP/CV counts")
         return None
     conversion = counts.get(b"Y" if ref == b"C" else b"R", 0)
+    reference_support = counts.get(ref, 0)
+    opposite = counts.get(b"T" if ref == b"C" else b"A", 0)
+    snp_interference = opposite > 0 and 20 * opposite >= reference_support
+    if not coverage:
+        # A conversion proves strand support. The nonverbose writer also omits reference-only
+        # rows without a methylation observation. At a variant, SP.C/G can come from either strand.
+        if not snp_interference and (conversion or (snp is None and reference_support)):
+            raise ValueError("missing positive CV for a callable cytosine")
+        return None
     retention = coverage - conversion
     # Opposite-strand observations also enter SP.C/G. Only the callable strand enters CV.
-    if ref not in (b"C", b"G") or not 0 <= retention <= counts.get(ref, 0):
+    if not 0 <= retention <= reference_support:
         raise ValueError("inconsistent SP/CV counts")
+    if snp_interference:
+        raise ValueError("positive CV at a site excluded by BISCUIT SNP interference")
+    # Native vcf2bed reads BT directly. Round only the forward ratio, keeping both integer counts exact.
+    if beta != f"{retention / coverage:.3f}".encode():
+        raise ValueError("native BT disagrees with the retained fraction from SP and CV")
     return retention, conversion
 
 
@@ -387,6 +484,14 @@ def _biscuit_vcf_rows(
                     raise ValueError(f"BISCUIT VCF {path} line {line_no}: expected native DP and SP FORMAT keys")
                 depth_index, support_index = names.index(b"DP"), names.index(b"SP")
                 cv_index = names.index(b"CV") if b"CV" in names else None
+                bt_index = names.index(b"BT") if b"BT" in names else None
+                snp_indices = tuple(names.index(key) for key in (b"AC", b"AF1") if key in names)
+                if len(snp_indices) == 1:
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: native SNP FORMAT requires both AC and AF1")
+                if snp_indices:
+                    if names[0] != b"GT" or b"GL1" not in names or b"GQ" not in names:
+                        raise ValueError(f"BISCUIT VCF {path} line {line_no}: native SNP FORMAT requires GT, GL1 and GQ")
+                    gl_index, gq_index = names.index(b"GL1"), names.index(b"GQ")
                 previous_format = fields[8]
             values = fields[9].split(b":")
             if len(names) != len(values) or b"" in values:
@@ -413,9 +518,19 @@ def _biscuit_vcf_rows(
                 block = _biscuit_reference_block(fasta, record_geometry, start)
                 at = 0
             is_cpg = _biscuit_is_cpg(fields[3], fields[7], block[at:at + 5], path, line_no)
+            snp = None
+            if fields[4] != b".":
+                if not snp_indices:
+                    raise ValueError(f"BISCUIT VCF {path} line {line_no}: native SNP FORMAT requires GT, AC and AF1")
+                snp = fields[4], fields[7], values[snp_indices[0]], values[snp_indices[1]]
+            elif snp_indices:
+                raise ValueError(f"BISCUIT VCF {path} line {line_no}: SNP FORMAT fields require an alternate allele")
             try:
+                if snp is not None:
+                    _biscuit_snp_genotype(values[0], values[gl_index], values[gq_index], fields[5], fields[6])
                 counts = _biscuit_sample_counts(fields[3], values[depth_index], values[support_index],
-                                                values[cv_index] if cv_index is not None else b".")
+                                                values[cv_index] if cv_index is not None else b".",
+                                                values[bt_index] if bt_index is not None else b".", snp)
             except ValueError as exc:
                 raise ValueError(f"BISCUIT VCF {path} line {line_no}: {exc}") from exc
             yield line, (contig, pos - 1, *counts) if is_cpg and counts is not None else None
@@ -1258,6 +1373,48 @@ def parse_bismark_extraction_report(path: Path, sample: str) -> BismarkExtractio
     return BismarkExtractionReport(pairs, counts)
 
 
+def write_bismark_coverage_identity(stream: BinaryIO, identity: Path, report: Path, sample: str, protocol: str) -> None:
+    """Bind observed coverage to the cell after reconciling the native CpG counts."""
+    expected_sites = None
+    if protocol == "cabernet":
+        expected = parse_bismark_extraction_report(report, sample).counts["CpG"]
+    else:
+        cpg = read_droplet_umi_qc(report, sample, protocol)["contexts"]["CpG"]
+        expected = cpg["methyl"], cpg["unmethyl"]
+        expected_sites = cpg["strand_sites"]
+    digest = hashlib.sha256()
+    methyl = unmethyl = sites = 0
+    for line_no, line in enumerate(stream, 1):
+        fields = line.rstrip(b"\r\n").rsplit(b"\t", 2)
+        if len(fields) != 3 or not fields[1].isdigit() or not fields[2].isdigit():
+            raise ValueError(f"Invalid CpG coverage counts for {sample} on line {line_no}")
+        m, u = int(fields[1]), int(fields[2])
+        methyl += m
+        unmethyl += u
+        sites += m + u > 0
+        digest.update(line)
+    if (methyl, unmethyl) != expected or (expected_sites is not None and sites != expected_sites):
+        raise ValueError(f"CpG coverage for {sample} has {methyl}/{unmethyl} at {sites} sites; "
+                         f"{report} expects {expected[0]}/{expected[1]}"
+                         + (f" at {expected_sites} sites" if expected_sites is not None else ""))
+    atomic_write_json(identity, {"sample": sample, "protocol": protocol, "report_sha256": sha256_file(report),
+                                 "coverage_text_sha256": digest.hexdigest()})
+
+
+def verified_bismark_coverage(stream: BinaryIO, identity: Path, report: Path, sample: str, protocol: str) -> Iterator[bytes]:
+    """Forward the exact native stream being verified. The caller publishes only after EOF."""
+    record = _read_json(identity, "Bismark coverage identity")
+    if (record.get("sample") != sample or record.get("protocol") != protocol
+            or record.get("report_sha256") != sha256_file(report)):
+        raise ValueError(f"CpG coverage identity disagrees with {sample}, {protocol} or {report}. Rerun extraction.")
+    digest = hashlib.sha256()
+    while block := stream.read(1024 * 1024):
+        digest.update(block)
+        yield block
+    if record.get("coverage_text_sha256") != digest.hexdigest():
+        raise ValueError(f"CpG coverage SHA-256 disagrees with extraction for {sample}. Rerun extraction.")
+
+
 def _bismark_pair_reports(alignment_report: Path, dedup_report: Path | None, sample: str,
                           trimmed_mates: tuple[str, str]) -> tuple[dict[str, int | float], dict[str, int]]:
     alignment = parse_alignment_report(alignment_report, trimmed_mates)
@@ -1885,18 +2042,25 @@ def _taps_primary_pair(records, name, bam, groups, contig_lengths):
         raise ValueError(f"TAPS mate fields disagree with the actual pair: {name}")
     if left.is_proper_pair and (left.is_unmapped or right.is_unmapped or left.reference_id != right.reference_id):
         raise ValueError(f"TAPS proper pair requires two mapped mates on the same contig: {name}")
-    if not left.is_unmapped and not right.is_unmapped:
-        for tags, mate in ((left_tags, right), (right_tags, left)):
-            try:
-                cigar = tags["MC"]
-                score, _ = tags["ms"]
-            except KeyError as exc:
-                raise ValueError(f"TAPS mapped pair lacks a fixmate tag for duplicate marking: {name}: {exc}") from exc
-            if cigar != (mate.cigarstring, "Z"):
-                raise ValueError(f"TAPS MC disagrees with the mapped mate's CIGAR: {name}")
-            qualities = _require_bam_base_qualities(mate)
-            if type(score) is not int or score != sum(qualities.tobytes().translate(_MARKDUP_QUALITY_SCORES)):
-                raise ValueError(f"TAPS ms disagrees with the mapped mate's base qualities: {name}")
+    for read, tags, mate in ((left, left_tags, right), (right, right_tags, left)):
+        if mate.is_unmapped:
+            continue
+        # fixmate records the mapped mate's MAPQ even when this read is unmapped.
+        mate_mapq, _ = tags.get("MQ", (None, None))
+        if type(mate_mapq) is not int or mate_mapq != mate.mapping_quality:
+            raise ValueError(f"TAPS requires integer MQ matching the mapped mate's MAPQ: {name}")
+        if read.is_unmapped:
+            continue
+        try:
+            cigar = tags["MC"]
+            score, _ = tags["ms"]
+        except KeyError as exc:
+            raise ValueError(f"TAPS mapped pair lacks a fixmate tag for duplicate marking: {name}: {exc}") from exc
+        if cigar != (mate.cigarstring, "Z"):
+            raise ValueError(f"TAPS MC disagrees with the mapped mate's CIGAR: {name}")
+        qualities = _require_bam_base_qualities(mate)
+        if type(score) is not int or score != sum(qualities.tobytes().translate(_MARKDUP_QUALITY_SCORES)):
+            raise ValueError(f"TAPS ms disagrees with the mapped mate's base qualities: {name}")
     return [left, right]
 
 
@@ -1921,31 +2085,44 @@ def _indexed_bam_identity(bam: Path) -> dict:
             for key, path in (("bam", bam), ("bai", _managed_bai(bam)))}
 
 
+def _check_biscuit_bam_records(bam: Path, samtools: str, sample: str, threads: int) -> None:
+    # Keep every flag and every occurrence of RG. A lookup of the first tag would hide duplicates.
+    expected = f"RG:Z:{sample}\n".encode()
+    command = [samtools, "view", "-@", str(threads), "--keep-tag", "RG", bam]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE)
+    try:
+        for line in process.stdout:
+            fields = line.split(b"\t", 11)
+            if len(fields) != 12 or fields[11] != expected:
+                raise ValueError(f"{bam}: {fields[0]!r} requires exactly one read group RG:Z:{sample}. Rebuild the alignment from FASTQ.")
+            if int(fields[4]) > 60 and not int(fields[1]) & 4:
+                raise ValueError(f"{bam}: mapped record {fields[0]!r} exceeds native MAPQ 60. Rebuild the alignment from FASTQ.")
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
+    finally:
+        _close_native_stream(process)
+
+
 def bind_bam_index(bam: Path, samtools: str, scratch: Path, *, build_threads: int | None = None,
-                   max_mapped_mapq: int | None = None) -> dict:
+                   initial_bam_stat: os.stat_result | None = None) -> dict:
     """Build a BAI for a staged BAM, or verify a supplied BAI against a fresh native index."""
     index = _managed_bai(bam)
     if build_threads is not None and build_threads < 0:
         raise ValueError("Additional BAM indexing threads must be nonnegative")
-    before = bam.stat()
-    if max_mapped_mapq is not None:
-        outside = int(subprocess.check_output([samtools, "view", "-c", "-@", str(build_threads or 0),
-                                               "-F", "4", "-q", str(max_mapped_mapq + 1), bam]))
-        if outside:
-            raise ValueError(f"{bam}: {outside} mapped records exceed native MAPQ {max_mapped_mapq}. Rebuild the alignment from FASTQ.")
+    before = initial_bam_stat if initial_bam_stat is not None else bam.stat()
     with tempfile.TemporaryDirectory(prefix=".bam_index.", dir=scratch if build_threads is None else index.parent) as directory:
         candidate = Path(directory) / "expected.bai"
         subprocess.run([samtools, "index", "-b", "-@", str(build_threads or 0), "-o", candidate, bam], check=True)
-        expected = sha256_file(candidate) if build_threads is None else None
+        binding = {"bam": stable_file_identity(bam)["sha256"], "bai": sha256_file(candidate)}
+        if build_threads is None and binding["bai"] != stable_file_identity(index)["sha256"]:
+            raise ValueError(f"BAM index does not match {bam}. Rebuild {index} with samtools index.")
+        after = bam.stat()
+        if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
+                or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
+            raise ValueError(f"BAM changed while validating its records or binding its index: {bam}")
+        _managed_bai(bam)
         if build_threads is not None:
             os.replace(candidate, index)
-        binding = _indexed_bam_identity(bam)
-        if expected is not None and expected != binding["bai"]:
-            raise ValueError(f"BAM index does not match {bam}. Rebuild {index} with samtools index.")
-    after = bam.stat()
-    if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
-            or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
-        raise ValueError(f"BAM changed while binding its index: {bam}")
     return binding
 
 
@@ -1965,15 +2142,21 @@ def _biscuit_bam_report(bam: Path, samtools: str, report: Path, sample: str, pro
     if (len(groups) != 1 or sorted(tag for tag in groups[0] if tag.startswith(("ID:", "SM:")))
             != [f"ID:{sample}", f"SM:{sample}"]):
         raise ValueError(f"BISCUIT BAM requires one read group with ID and SM equal to {sample!r}: {bam}")
+    if producer == "dupsifter" and "indexed_bam_sha256" in payload:
+        _check_biscuit_record_proof(payload, sample, report)
     return payload
 
 
 def index_bam_for_report(bam: Path, samtools: str, threads: int, report: Path, sample: str, producer: str) -> None:
     """Index the staged BISCUIT BAM and record both file identities with its native job report."""
     require_distinct_paths([bam, report], label="BAM, index and job report", protected=_bam_index_paths(bam))
+    initial_bam_stat = bam.stat()
     payload = _biscuit_bam_report(bam, samtools, report, sample, producer)
-    payload["indexed_bam_sha256"] = bind_bam_index(bam, samtools, bam.parent, build_threads=threads, max_mapped_mapq=60)
+    _check_biscuit_bam_records(bam, samtools, sample, threads)
+    payload["indexed_bam_sha256"] = bind_bam_index(bam, samtools, bam.parent, build_threads=threads,
+                                                  initial_bam_stat=initial_bam_stat)
     payload["mapped_mapq_above_60"] = 0
+    payload["record_read_group"] = sample
     atomic_write_json(report, payload)
 
 
@@ -1985,9 +2168,6 @@ def check_indexed_bam(bam: Path, report: Mapping) -> None:
 
 def check_biscuit_indexed_bam(bam: Path, samtools: str, report: Path, sample: str, producer: str) -> None:
     payload = _biscuit_bam_report(bam, samtools, report, sample, producer)
-    outside = payload.get("mapped_mapq_above_60")
-    if type(outside) is not int or outside != 0:
-        raise ValueError(f"BISCUIT report lacks a valid mapped MAPQ check: {report}. Rerun the producing rule.")
     check_indexed_bam(bam, payload)
 
 
@@ -2004,6 +2184,7 @@ def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, 
                            "duplicate_pairs", "postdedup_pairs"), 0)
     require_distinct_paths([Path(bam), Path(output)], label="TAPS BAM, index and alignment QC",
                            protected=_bam_index_paths(Path(bam)))
+    initial_bam_stat = Path(bam).stat()
     with pysam.AlignmentFile(bam, "rb") as source:
         header = source.header.to_dict()
         if header.get("HD", {}).get("SO") != "coordinate":
@@ -2041,7 +2222,8 @@ def write_taps_alignment_qc(bam: str, samtools: str, scratch: str, sample: str, 
                         counts["discordant_pairs"] += 1
                     else:
                         counts["quality_rejected_pairs"] += 1
-    binding = bind_bam_index(Path(bam), samtools, Path(scratch), build_threads=index_threads)
+    binding = bind_bam_index(Path(bam), samtools, Path(scratch), build_threads=index_threads,
+                             initial_bam_stat=initial_bam_stat)
     atomic_write_json(output, {"sample": sample, "backend": "rastair", "schema_version": 1,
                                "indexed_bam_sha256": binding,
                                "read_groups": header.get("RG", []), "programs": header.get("PG", []),
@@ -2308,7 +2490,66 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
     return count
 
 
-def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: list[str]) -> dict:
+def _rastair_vcf_cpg_evidence(vcf: str) -> Iterator[tuple]:
+    """Check native nucleotide record order at every locus and yield the evidence used by the BED writer."""
+    import pysam
+
+    with open(vcf, "rb") as handle, pysam.VariantFile(handle) as source:
+        expected = ((source.header.info, "CPG", 0, "Flag"), (source.header.info, "CPGnovo", 0, "Flag"),
+                    (source.header.info, "M5mC_Strands", 4, "Integer"), (source.header.info, "DP", 1, "Integer"),
+                    (source.header.formats, "DP", 1, "Integer"), (source.header.formats, "GT", 1, "String"))
+        for fields, key, number, kind in expected:
+            if key not in fields or (fields[key].number, fields[key].type) != (number, kind):
+                raise ValueError(f"Rastair VCF requires {key} with Number={number} and Type={kind}")
+        last_start_by_contig = {}
+        active_locus = None
+        covered_evidence = None
+        for row in source:
+            locus = row.rid, row.start
+            first_at_locus = locus != active_locus
+            # With --all, the main PASS record holds every called SNP. Separate indels can share its anchor.
+            passing_nucleotide = tuple(row.filter) == ("PASS",) and all(
+                allele in {"A", "C", "G", "T", "N"} for allele in row.alleles
+            )
+            if first_at_locus:
+                # Native header contig IDs can differ from traversal order. Positions within a contig increase.
+                if row.start <= last_start_by_contig.get(row.rid, -1):
+                    raise ValueError(f"Rastair native VCF revisits an earlier coordinate at {row.contig}:{row.pos}")
+                last_start_by_contig[row.rid] = row.start
+                active_locus = locus
+                covered_evidence = None
+                if not passing_nucleotide:
+                    raise ValueError(f"Rastair native VCF requires a main PASS nucleotide record first at {row.contig}:{row.pos}")
+            elif passing_nucleotide:
+                raise ValueError(f"Rastair native VCF reports an additional PASS nucleotide record at {row.contig}:{row.pos}")
+            in_reference = "CPG" in row.info
+            if not in_reference and "CPGnovo" not in row.info:
+                continue
+            # Rastair uses filtered INFO/DP for BED eligibility and sample FORMAT/DP for BED coverage.
+            filtered_depth = row.info.get("DP")
+            if filtered_depth is None or filtered_depth < 0:
+                raise ValueError(f"Rastair VCF lacks valid INFO/DP at {row.contig}:{row.pos}")
+            if not filtered_depth:
+                continue
+            sample = row.samples["sample"]
+            evidence = (row.contig, row.start, row.ref, "REF" if in_reference else "NEW",
+                        row.info.get("M5mC_Strands"), sample.get("DP"))
+            # Rejected ALT records repeat the pileup but remap GT to their own ALT list.
+            if covered_evidence is not None:
+                if evidence != covered_evidence:
+                    raise ValueError(f"Rastair native VCF records disagree on CpG evidence at {row.contig}:{row.pos}")
+                continue
+            alleles = sample.alleles or ()
+            if (not first_at_locus or len(alleles) != 2
+                    or any(a not in {"A", "C", "G", "T", "N"} for a in alleles)):
+                raise ValueError(f"Rastair native VCF requires a main PASS record with a diploid nucleotide GT "
+                                 f"at {row.contig}:{row.pos}")
+            covered_evidence = evidence
+            yield (*evidence, sorted(alleles))
+
+
+def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: list[str],
+                      vcf_evidence: Iterator[tuple]) -> dict:
     """Write integer inputs for the shared CpG writer and tally native rows and both control denominators."""
     import pysam
 
@@ -2373,19 +2614,25 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: 
             is_cpg = context.startswith("CG", pos - left) or (pos > 0 and context.startswith("CG"))
             if is_cpg != (origin == "REF"):
                 raise ValueError(f"{label}: Rastair CpG origin {origin} disagrees with FASTA: {chrom}:{pos}")
+            base = context[pos - left]
+            if is_cpg and strand != ("+" if base == "C" else "-"):
+                raise ValueError(f"{label}: Rastair strand disagrees with reference {base} at {chrom}:{pos}")
+            if next(vcf_evidence, None) != (chrom, pos, base, origin, (unmod, mod, no_snp, snp), depth,
+                                             sorted(genotype.split("/"))):
+                raise ValueError(f"{label}: CpG locus, strand counts, coverage or genotype disagree with native VCF at {chrom}:{pos + 1}")
             if origin == "NEW":
                 counts["excluded_variant_or_denovo_rows"] += 1
                 continue
-            base = context[pos - left]
             start = pos if base == "C" else pos - 1
-            if strand != ("+" if base == "C" else "-"):
-                raise ValueError(f"{label}: Rastair strand disagrees with reference {base} at {chrom}:{pos}")
             cpg_key = (chrom, start)
             if cpg_key != pending_key:
                 flush_cpg()
                 pending = []
                 pending_key = cpg_key
             pending.append((chrom, pos, mod, unmod, genotype, base))
+        extra = next(vcf_evidence, None)
+        if extra is not None:
+            raise ValueError(f"Rastair BED ends before the covered native VCF locus {extra[0]}:{extra[1] + 1}")
         flush_cpg()
     for name, value in controls.items():
         denominator = value["mod"] + value["unmod"]
@@ -2428,7 +2675,8 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
         snp = str(Path(directory) / "snps.vcf.gz")
         qc["snp_sites"] = emit_taps_snps(vcf, snp, sample, reference=reference)
         bam_contigs = [entry["SN"] for entry in qc["reference_sequences"]]
-        qc.update(_emit_rastair_bed(bed, reference, stream, bam_contigs=bam_contigs))
+        with closing(_rastair_vcf_cpg_evidence(vcf)) as evidence:
+            qc.update(_emit_rastair_bed(bed, reference, stream, bam_contigs=bam_contigs, vcf_evidence=evidence))
         stream.flush()
         # Invalidate old QC only once native files and the stream pass validation. The rule then publishes all four artifacts together.
         with publication_locks(locks):

@@ -1839,6 +1839,7 @@ else:
             ref = REFERENCE_GENOME,
             ref_fai = str(REFERENCE_FAI),
             bismark_genome = str(REFERENCE_BISMARK_GENOME),
+            bowtie2_launcher = str(PIPELINE_ROOT / "core/bismark/bowtie2"),
             bismark_indexes = [str(path) for path in REFERENCE_BISMARK_INDEX_PATHS]
         output:
             report = CELL_PATH_PATTERN.cutadapt_json,
@@ -1869,7 +1870,8 @@ else:
             bismark = BISMARK,
             protocol = PROTOCOL_POLICY.name,
             read_group = lambda wc: f"@RG\tID:{wc.demux_sample}\tSM:{wc.demux_sample}",
-            bowtie2_dir = str(Path(BOWTIE2).parent),
+            bowtie2 = BOWTIE2,
+            bowtie2_sam_option = "--sam-no-qname-trunc",
             alignment_instances = BISMARK_ALIGNMENT.instances,
             library_flag = BISMARK_ALIGNMENT.library_flag,
             alignment_flag = BISMARK_ALIGNMENT.index_flag,
@@ -1914,10 +1916,11 @@ else:
             fi
             echo "INFO: stage=bismark_align allocated_threads={threads} alignment_instances={params.alignment_instances} bowtie_threads_per_instance=$bthreads" >> {log:q}
             # A single-threaded instance omits --reorder. Set its OpenMP thread count explicitly to keep SAM and raw reads in sync.
-            OMP_NUM_THREADS=1 {params.bismark:q} align \
+            ALOPEX_BOWTIE2={params.bowtie2:q} ALOPEX_BOWTIE2_SAM_OPTION={params.bowtie2_sam_option:q} \
+                OMP_NUM_THREADS=1 {params.bismark:q} align \
                 --icpc \
                 --genome "$(dirname {input.bismark_genome:q})" \
-                --path_to_bowtie2 {params.bowtie2_dir:q} \
+                --path_to_bowtie2 "$(dirname {input.bowtie2_launcher:q})" \
                 --basename={wildcards.demux_sample:q} \
                 --output_dir "$out" --temp_dir "$tmpdir" \
                 "$@" {params.alignment_flag} {params.library_flag} {params.local_alignment_flag} \
@@ -2083,6 +2086,7 @@ else:
             reference_fai = str(REFERENCE_FAI) if IS_DROPLET else []
         output:
             cov = temp(CELL_PATH_PATTERN.droplet_umi_cov if IS_DROPLET else CELL_PATH_PATTERN.bismark_cov),
+            cov_identity = temp(CELL_PATH_PATTERN.bismark_dir / "{demux_sample}.coverage_identity.json"),
             extract_report = CELL_PATH_PATTERN.droplet_umi_qc if IS_DROPLET else CELL_PATH_PATTERN.bismark_extract_report,
             mbias = CELL_PATH_PATTERN.bismark_mbias
         log:
@@ -2098,7 +2102,9 @@ else:
             ),
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
-            scientific_identity = scientific_code_identity(() if IS_DROPLET else ('alopex.science.mask_bismark_extraction_overlap',), ('dna_pipeline_find_single_output',)),
+            scientific_identity = scientific_code_identity(
+                ('alopex.science.write_bismark_coverage_identity',) + (() if IS_DROPLET else ('alopex.science.mask_bismark_extraction_overlap',)),
+                ('dna_pipeline_find_single_output',)),
             umi_identity = DROPLET_UMI_IDENTITY,
             protocol = PROTOCOL_POLICY.name,
             bismark = BISMARK,
@@ -2149,12 +2155,14 @@ else:
                 extract_report=$(dna_pipeline_find_single_output "$out" '*splitting_report.txt')
                 mbias=$(dna_pipeline_find_single_output "$out" '*M-bias.txt')
             fi
-            {GZIP:q} -t "$cov" >> {log:q} 2>&1
-            test -s "$extract_report"
+            {GZIP:q} -dc "$cov" | {RULE_PYTHON:q} -m alopex seal-bismark-coverage \
+                --report "$extract_report" --identity "$tmp/coverage_identity.json" \
+                --sample={wildcards.demux_sample:q} --protocol {params.protocol:q}
             test -s "$mbias"
 
             {RULE_PYTHON:q} -m alopex atomic-publish \
                 --commit-last {output.cov:q} \
+                --file "$tmp/coverage_identity.json" {output.cov_identity:q} \
                 --file "$extract_report" {output.extract_report:q} \
                 --file "$mbias" {output.mbias:q} \
                 --file "$cov" {output.cov:q} \
@@ -2167,6 +2175,8 @@ else:
         input:
             demux_completion = current_demux_completion,
             cov = rules.bismark_extract.output.cov,
+            cov_identity = rules.bismark_extract.output.cov_identity,
+            report = rules.bismark_extract.output.extract_report,
             fai = str(REFERENCE_FAI)
         output:
             cpg = CELL_PATH_PATTERN.cpg
@@ -2180,7 +2190,9 @@ else:
             runtime = BISMARK_CELL_RULE_RUNTIME_MIN,
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
-            scientific_identity = scientific_code_identity((), ('dna_pipeline_emit_canonical_cpg',)),
+            scientific_identity = scientific_code_identity(('alopex.science.verified_bismark_coverage',),
+                ('dna_pipeline_check_coverage_percentage', 'dna_pipeline_emit_canonical_cpg')),
+            protocol = PROTOCOL_POLICY.name,
             cpg_base = CPG_COORDINATE_BASE,
             zstd = ZSTD,
             gzip = GZIP,
@@ -2202,8 +2214,10 @@ else:
             tmp_cpg="$(dna_pipeline_temporary {output.cpg:q})"
             cleanup_cpg_tmp() {{ rm -f -- "$tmp_cpg"; }}
             trap cleanup_cpg_tmp EXIT
-            {params.gzip:q} -t {input.cov:q}
             {params.gzip:q} -dc {input.cov:q} | \
+                {RULE_PYTHON:q} -m alopex read-bismark-coverage --report {input.report:q} \
+                    --identity {input.cov_identity:q} --sample={wildcards.demux_sample:q} --protocol {params.protocol:q} | \
+                dna_pipeline_check_coverage_percentage {params.protocol:q} {input.cov:q} | \
                 dna_pipeline_emit_canonical_cpg {params.zstd:q} {params.cpg_base} coverage "$tmp_cpg" {input.cov:q} {input.fai:q}
             {params.zstd:q} -q -t "$tmp_cpg"
             {RULE_PYTHON:q} -m alopex atomic-publish \

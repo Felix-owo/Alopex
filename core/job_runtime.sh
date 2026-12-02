@@ -317,6 +317,35 @@ dna_pipeline_run_bsconv_classification() {
     fi
 }
 
+# Check the redundant percentage while streaming recovered plate or Droplet coverage.
+dna_pipeline_check_coverage_percentage() {
+    local protocol="${1:?}" source="${2:?}"
+    LC_ALL=C awk -F '\t' -v PROTOCOL="$protocol" -v SOURCE="$source" '
+        function agrees(field, m, u,    depth, pct, expected, error) {
+            depth = m+u;
+            if (depth == 0 && (field == "." || field == "")) return 1;
+            if (field !~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/) return 0;
+            pct = field+0;
+            if (pct > 100) return 0;
+            if (depth <= 0 || m == 0) return pct == 0;
+            if (u == 0) return pct == 100;
+            expected = m/depth*100;
+            if (PROTOCOL == "cabernet") return pct == sprintf("%.15g", expected)+0;
+            # Python divides integer 100*m by integer depth and formats the quotient to eight decimals.
+            if (100*m <= 9007199254740991 && depth <= 9007199254740991)
+                return pct == sprintf("%.8f", 100*m/depth)+0;
+            # At larger depths binary rounding can move an eight-decimal halfway point by a few ulps.
+            error = pct-expected;
+            return pct == sprintf("%.8f", pct)+0 && error >= -5.00003e-9 && error <= 5.00003e-9;
+        }
+        !agrees($4, $5+0, $6+0) {
+            printf "ERROR: invalid coverage percentage at %s:%d: %s with counts %s/%s\n", SOURCE, NR, $4, $5, $6 > "/dev/stderr";
+            exit 1;
+        }
+        { print }
+    '
+}
+
 # Coverage uses one-based closed intervals and BED uses zero-based half-open intervals. Validate the single-site record before converting public coordinates.
 dna_pipeline_emit_canonical_cpg() {
     local zstd="${1:?}" base="${2:?}" format="${3:?}" out_tmp="${4:?}" source="${5:?}" fai="${6:?}"

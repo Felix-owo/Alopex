@@ -25,6 +25,7 @@ import zlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
+from itertools import islice
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
@@ -293,25 +294,44 @@ def raw_input_lock(project: Path, *, exclusive: bool) -> Iterator[int]:
         os.close(fd)
 
 
-_CASAVA_READ_FIELD = re.compile(rb"[12]:[YN]:[0-9]+:(?:[0-9]*|[ACGTN]+(?:\+[ACGTN]+)?)")
+_CASAVA_SEQUENCE_INDEX = re.compile(rb"[12]:[YN]:[0-9]+:([ACGTN]+(?:\+[ACGTN]+)?)")
 
 
-def _fastq_chunk_signature(path: str, *, prefix_only: bool) -> bytes:
-    """Hash ordered four-line FASTQ records as consumed by the demultiplexer."""
+def _casava_index(fields: list[bytes]) -> bytes:
+    # SAMtools can regenerate the filter/control fields and write 0 for a missing barcode.
+    match = _CASAVA_SEQUENCE_INDEX.fullmatch(fields[1]) if len(fields) > 1 else None
+    return match[1] if match else b""
+
+
+def _fastq_chunk_signature(path: str, mate: int, *, prefix_only: bool, droplet: bool = False) -> tuple[bytes, bytes]:
+    """Return the read digest and either the first sequence index or the digest of all ordered indexes."""
     digest = hashlib.sha256()
+    indexes = hashlib.sha256()
+    has_index = False
+    first_index = b""
+    mate_suffix = b"/1" if mate == 1 else b"/2"
+    seekgene = re.compile(mate_suffix + rb"(:[ACGTN]{17})\Z") if droplet else None
     remaining = 4096
     separator = 2
     try:
         with gzip.open(path, "rb") as compressed, io.BufferedReader(compressed) as stream:
             while lines := stream.readlines(remaining if prefix_only else 1024 * 1024):
+                if prefix_only and remaining == 4096 and lines[0].startswith(b"@"):
+                    first_index = _casava_index(lines[0].split(None, 2))
                 for i in range((separator - 2) % 4, len(lines), 4):
                     if lines[i].startswith(b"@"):
-                        # The ID includes any /mate or SeekGene CB. A CASAVA field carries mate and index metadata.
                         fields = lines[i].split(None, 2)
-                        header = fields[0]
-                        if len(fields) > 1 and _CASAVA_READ_FIELD.fullmatch(fields[1]):
-                            header += b" " + fields[1]
-                        lines[i] = header + b"\n"
+                        name = fields[0]
+                        # Droplet replay keeps the barcode and strips one mate marker before appending the fragment tag or UMI.
+                        if seekgene and (barcode := seekgene.search(name, 2)):
+                            name = name[:barcode.start()] + barcode[1]
+                        else:
+                            name = name.removesuffix(mate_suffix)
+                        lines[i] = name + b"\n"
+                        if not prefix_only:
+                            index = _casava_index(fields)
+                            indexes.update(index + b"\n")
+                            has_index = has_index or bool(index)
                 # A plus at the start of a quality line is a Phred score. Only line three is a separator.
                 for i in range(separator, len(lines), 4):
                     if lines[i].startswith(b"+"):
@@ -328,41 +348,71 @@ def _fastq_chunk_signature(path: str, *, prefix_only: bool) -> bytes:
                 remaining -= len(prefix)
                 if not remaining:
                     break
-            return b"" if prefix_only and remaining == 4096 else digest.digest()
+            if prefix_only:
+                return (b"" if remaining == 4096 else digest.digest()), first_index
+            return digest.digest(), indexes.digest() if has_index else b""
     except (OSError, EOFError, zlib.error) as exc:
         raise ValueError(f"Cannot read FASTQ chunk {path}: {exc}") from exc
 
 
-def reject_duplicate_fastq_chunks(samples: Mapping[str, Mapping[str, Sequence[str]]]) -> None:
+def _fastq_casava_indexes(path: str) -> Iterator[bytes]:
+    try:
+        with gzip.open(path, "rb") as compressed, io.BufferedReader(compressed) as stream:
+            for header in islice(stream, 0, None, 4):
+                yield _casava_index(header.split(None, 2)) if header.startswith(b"@") else b""
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ValueError(f"Cannot read FASTQ chunk {path}: {exc}") from exc
+
+
+def reject_duplicate_fastq_chunks(samples: Mapping[str, Mapping[str, Sequence[str]]], *, droplet: bool) -> None:
     """Reject repeated mates within a library and repeated nonempty pairs across libraries."""
-    by_prefix: dict[tuple[str, int, bytes] | tuple[bytes, bytes], list[tuple[str, ...]]] = {}
+    by_prefix: dict[tuple[str, int, bytes] | tuple[bytes, bytes], list[tuple[tuple[str, int], ...]]] = {}
+    first_indexes: dict[tuple[str, int], bytes] = {}
     multiple_libraries = len(samples) > 1
     for sample, mates in samples.items():
         multiple_chunks = len(mates["r1"]) > 1
         if not (multiple_chunks or multiple_libraries):
             continue
         for pair in zip(mates["r1"], mates["r2"], strict=True):
-            prefixes = tuple(_fastq_chunk_signature(path, prefix_only=True) for path in pair)
+            reads = tuple((path, mate) for mate, path in enumerate(pair, 1))
+            signatures = [_fastq_chunk_signature(*read, prefix_only=True, droplet=droplet) for read in reads]
+            prefixes = tuple(prefix for prefix, _ in signatures)
+            for read, (_, index) in zip(reads, signatures, strict=True):
+                first_indexes[read] = index
             if multiple_chunks:
-                for mate, (prefix, path) in enumerate(zip(prefixes, pair)):
-                    by_prefix.setdefault((sample, mate, prefix), []).append((path,))
+                for (path, mate), prefix in zip(reads, prefixes):
+                    by_prefix.setdefault((sample, mate, prefix), []).append(((path, mate),))
             if multiple_libraries and all(prefixes):
-                by_prefix.setdefault(prefixes, []).append(pair)
+                by_prefix.setdefault(prefixes, []).append(reads)
 
     @lru_cache(maxsize=None)
-    def digest(path: str) -> bytes:
-        return _fastq_chunk_signature(path, prefix_only=False)
+    def digest(path: str, mate: int) -> tuple[bytes, bytes]:
+        return _fastq_chunk_signature(path, mate, prefix_only=False, droplet=droplet)
+
+    def indexes_agree(left: tuple[str, int], right: tuple[str, int]) -> bool:
+        a, b = digest(*left)[1], digest(*right)[1]
+        if not a or not b or a == b:
+            return True
+        # A missing index is compatible with either value. Compare known indexes at the same record.
+        indexes = zip(_fastq_casava_indexes(left[0]), _fastq_casava_indexes(right[0]), strict=True)
+        return all(not (x and y and x != y) for x, y in indexes)
 
     for candidates in by_prefix.values():
         if len(candidates) < 2:
             continue
-        seen: dict[tuple[bytes, ...], tuple[str, ...]] = {}
-        for paths in candidates:
-            identity = tuple(digest(path) for path in paths)
-            if identity in seen:
-                first = " + ".join(seen[identity])
-                raise ValueError(f"Duplicate FASTQ contents after decoding records: {first} and {' + '.join(paths)}")
-            seen[identity] = paths
+        # Distinct sequenced indexes on the first read can rule out a match before a full scan.
+        indexes = [tuple(first_indexes[read] for read in group) for group in candidates]
+        if all(all(key) for key in indexes) and len(set(indexes)) == len(indexes):
+            continue
+        seen: dict[tuple[bytes, ...], list[tuple[tuple[str, int], ...]]] = {}
+        for reads in candidates:
+            identity = tuple(digest(*read)[0] for read in reads)
+            previous = seen.setdefault(identity, [])
+            for other in previous:
+                if all(indexes_agree(a, b) for a, b in zip(other, reads, strict=True)):
+                    paths = [" + ".join(path for path, _ in pair) for pair in (other, reads)]
+                    raise ValueError(f"Duplicate FASTQ contents after decoding records: {paths[0]} and {paths[1]}")
+            previous.append(reads)
 
 
 def _previous_fastq_output(raw: Path) -> Path | None:

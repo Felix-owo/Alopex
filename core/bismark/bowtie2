@@ -1,0 +1,3 @@
+#!/bin/sh
+# Bismark selects Bowtie 2 by directory. The alignment rule supplies the executable and SAM option.
+exec "${ALOPEX_BOWTIE2:?}" "${ALOPEX_BOWTIE2_SAM_OPTION:?}" "$@"

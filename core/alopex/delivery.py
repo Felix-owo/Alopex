@@ -1227,6 +1227,7 @@ _SOURCE_EXCLUDED_PARTS = {
 
 def _pipeline_source_identity(root: Path) -> Mapping[str, object]:
     records: list[dict[str, object]] = []
+    bowtie2_launcher = root / "core/bismark/bowtie2"
     for top in _SOURCE_ROOTS:
         base = root / top
         try:
@@ -1234,7 +1235,8 @@ def _pipeline_source_identity(root: Path) -> Mapping[str, object]:
         except FileNotFoundError:
             continue
         for path in sorted(iter_tree_files(base, exclude_names=_SOURCE_EXCLUDED_PARTS)):
-            if path.suffix.lower() not in _SOURCE_SUFFIXES and path.name != "Snakefile" and path.parent != root / "core/reference":
+            if (path.suffix.lower() not in _SOURCE_SUFFIXES and path.name != "Snakefile"
+                    and path != bowtie2_launcher and path.parent != root / "core/reference"):
                 continue
             if not stat.S_ISREG(path.stat().st_mode):
                 continue
@@ -1284,7 +1286,7 @@ def _fastq_inventory(
     if not discovered:
         raise ValueError(f"no paired FASTQ samples found under: {raw_dir}")
     records = fastq_inventory_records(discovered)
-    reject_duplicate_fastq_chunks(discovered)
+    reject_duplicate_fastq_chunks(discovered, droplet=protocol in DD_PROTOCOLS)
     return records
 
 
