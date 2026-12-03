@@ -37,13 +37,24 @@ struct ReadId<'a> {
     name: &'a [u8],
     mate: Option<u8>,
     barcode: Option<&'a [u8]>,
+    sample_index: Option<&'a [u8]>,
 }
 
 pub(super) fn is_read_id_whitespace(&byte: &u8) -> bool {
     matches!(byte, b' ' | b'\t'..=b'\r')
 }
 
-fn illumina_mate(field: &[u8]) -> Option<u8> {
+fn sequence_index(index: &[u8], sam_tag: bool) -> Option<&[u8]> {
+    let valid = |part: &[u8]| !part.is_empty() && part.iter().all(|b| b"ACGTN".contains(b));
+    index.splitn(2, |&b| b == b'+' || (sam_tag && b == b'-')).all(valid).then_some(index)
+}
+
+fn same_sample_index(left: &[u8], right: &[u8]) -> bool {
+    let separator = |b: &u8| matches!(b, b'+' | b'-');
+    left == right || left.split(separator).eq(right.split(separator))
+}
+
+fn illumina_read_field(field: &[u8]) -> Option<(u8, Option<&[u8]>)> {
     let [side @ (b'1' | b'2'), b':', b'Y' | b'N', b':', rest @ ..] = field else {
         return None;
     };
@@ -53,17 +64,22 @@ fn illumina_mate(field: &[u8]) -> Option<u8> {
     if control.is_empty() || !control.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    // The final field may be a sample number, a single or dual index, or blank. Use the mate marker for pairing.
-    let sample_number = index.iter().all(u8::is_ascii_digit);
-    let is_index = |s: &[u8]| !s.is_empty() && s.iter().all(|b| b"ACGTN".contains(b));
-    (sample_number || index.splitn(2, |&b| b == b'+').all(is_index)).then_some(*side)
+    // A sample number (including a regenerated 0) or an empty field supplies only the mate number.
+    if index.iter().all(u8::is_ascii_digit) {
+        return Some((*side, None));
+    }
+    sequence_index(index, false).map(|seq| (*side, Some(seq)))
 }
 
 fn parse_read_id(id: &[u8]) -> Result<ReadId<'_>> {
     // needletail's id() removes the FASTQ marker. Preserve any at-sign inside the read ID
     // so different molecules stay distinct. An initial blank means the read has no ID.
-    let mut fields = id.split(is_read_id_whitespace);
+    let mut fields = id.splitn(2, is_read_id_whitespace);
     let mut name = fields.next().unwrap_or_default();
+    let mut description = fields.next().unwrap_or_default();
+    while description.first().is_some_and(is_read_id_whitespace) {
+        description = &description[1..];
+    }
     let mut mate = None;
     let mut barcode = None;
     if name.ends_with(b"/1") || name.ends_with(b"/2") {
@@ -83,14 +99,29 @@ fn parse_read_id(id: &[u8]) -> Result<ReadId<'_>> {
     if name.is_empty() {
         anyhow::bail!("FASTQ read identifier is empty after normalization");
     }
-    if let Some(side) = fields.find(|field| !field.is_empty()).and_then(illumina_mate) {
+    let mut sample_index = None;
+    let first = description.split(is_read_id_whitespace).next().unwrap_or_default();
+    if let Some((side, index)) = illumina_read_field(first) {
         anyhow::ensure!(
             mate.is_none_or(|suffix| suffix == side),
             "Conflicting FASTQ mate markers in '{}'", String::from_utf8_lossy(id)
         );
         mate = Some(side);
+        sample_index = index;
     }
-    Ok(ReadId { name, mate, barcode })
+    // SAMtools separates auxiliary fields with tabs. Spaces inside CO or QT belong to that field.
+    if first.starts_with(b"BC:Z:") || first.len() < description.len() {
+        for field in description.split(|&b| b == b'\t') {
+            if let Some(index) = field.strip_prefix(b"BC:Z:").and_then(|s| sequence_index(s, true)) {
+                anyhow::ensure!(
+                    sample_index.is_none_or(|known| same_sample_index(known, index)),
+                    "Conflicting FASTQ sample indexes on the same read: '{}'", String::from_utf8_lossy(id)
+                );
+                sample_index = Some(index);
+            }
+        }
+    }
+    Ok(ReadId { name, mate, barcode, sample_index })
 }
 
 pub(super) fn validate_paired_read_ids(r1_id: &[u8], r2_id: &[u8]) -> Result<()> {
@@ -102,6 +133,13 @@ pub(super) fn validate_paired_read_ids(r1_id: &[u8], r2_id: &[u8]) -> Result<()>
             "Paired-end read-ID mismatch: R1 '{}' does not match R2 '{}' after normalization",
             String::from_utf8_lossy(r1_id),
             String::from_utf8_lossy(r2_id)
+        );
+    }
+    if let (Some(left), Some(right)) = (r1.sample_index, r2.sample_index) {
+        anyhow::ensure!(
+            same_sample_index(left, right),
+            "Conflicting FASTQ sample indexes for '{}': R1 '{}' and R2 '{}'",
+            String::from_utf8_lossy(r1.name), String::from_utf8_lossy(left), String::from_utf8_lossy(right)
         );
     }
     Ok(())

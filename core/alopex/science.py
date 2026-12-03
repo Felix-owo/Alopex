@@ -139,6 +139,8 @@ def _check_biscuit_record_proof(payload: Mapping, sample: str, report: Path) -> 
     outside = payload.get("mapped_mapq_above_60")
     if type(outside) is not int or outside != 0:
         raise ValueError(f"BISCUIT report lacks a valid mapped MAPQ check: {report}. Rerun the producing rule.")
+    if payload.get("pileup_read_fields_verified") is not True:
+        raise ValueError(f"BISCUIT report lacks the AS, QUAL and MC checks: {report}. Rerun the producing rule.")
 
 
 def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, object]:
@@ -166,7 +168,7 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     expected = common | backend_fields
     # The filtered BAM producer adds its binding after the standalone classification step.
     if "indexed_bam_sha256" in payload:
-        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60", "record_read_group"))
+        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60", "record_read_group", "pileup_read_fields_verified"))
     if set(payload) != expected:
         raise ValueError(
             f"High-CpH summary schema mismatch for {sample!r}: "
@@ -2085,18 +2087,40 @@ def _indexed_bam_identity(bam: Path) -> dict:
             for key, path in (("bam", bam), ("bai", _managed_bai(bam)))}
 
 
+_BISCUIT_MATE_CIGAR = re.compile(rb"MC:Z:(?=.*[M=X])(?:[1-9][0-9]*[MIDNSHP=X])+")
+_SAM_QUALITIES = re.compile(rb"[!-~]+")
+
+
 def _check_biscuit_bam_records(bam: Path, samtools: str, sample: str, threads: int) -> None:
-    # Keep every flag and every occurrence of RG. A lookup of the first tag would hide duplicates.
-    expected = f"RG:Z:{sample}\n".encode()
-    command = [samtools, "view", "-@", str(threads), "--keep-tag", "RG", bam]
+    expected_group = f"RG:Z:{sample}".encode()
+    command = [samtools, "view", "-@", str(threads), "--keep-tag", "RG,AS,MC", bam]
     process = subprocess.Popen(command, stdout=subprocess.PIPE)
     try:
         for line in process.stdout:
-            fields = line.split(b"\t", 11)
-            if len(fields) != 12 or fields[11] != expected:
+            fields = line.rstrip(b"\n").split(b"\t")
+            tags = {}
+            for tag in fields[11:]:
+                key = tag[:2]
+                if key in tags:
+                    label = "one read group" if key == b"RG" else f"one {key.decode()} tag"
+                    raise ValueError(f"{bam}: {fields[0]!r} requires exactly {label}. Rebuild the alignment from FASTQ.")
+                tags[key] = tag
+            if tags.get(b"RG") != expected_group:
                 raise ValueError(f"{bam}: {fields[0]!r} requires exactly one read group RG:Z:{sample}. Rebuild the alignment from FASTQ.")
-            if int(fields[4]) > 60 and not int(fields[1]) & 4:
+            flag = int(fields[1])
+            if flag & 4:
+                continue
+            if int(fields[4]) > 60:
                 raise ValueError(f"{bam}: mapped record {fields[0]!r} exceeds native MAPQ 60. Rebuild the alignment from FASTQ.")
+            score = tags.get(b"AS", b"")
+            if not score.startswith(b"AS:i:") or not score[5:].isdigit():
+                raise ValueError(f"{bam}: mapped record {fields[0]!r} requires a nonnegative integer AS. Rebuild the alignment from FASTQ.")
+            # Native secondary alignments may omit SEQ and QUAL. A one-base Q9 is also written as '*'.
+            seq, qual = fields[9], fields[10]
+            if (seq == b"*" and not flag & 256) or len(seq) != len(qual) or not _SAM_QUALITIES.fullmatch(qual):
+                raise ValueError(f"{bam}: mapped record {fields[0]!r} has missing or invalid SEQ/QUAL. Rebuild the alignment from FASTQ.")
+            if flag & 1 and not flag & 8 and not _BISCUIT_MATE_CIGAR.fullmatch(tags.get(b"MC", b"")):
+                raise ValueError(f"{bam}: {fields[0]!r} requires a mapped mate CIGAR (MC:Z). Rebuild the alignment from FASTQ.")
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, command)
     finally:
@@ -2157,6 +2181,7 @@ def index_bam_for_report(bam: Path, samtools: str, threads: int, report: Path, s
                                                   initial_bam_stat=initial_bam_stat)
     payload["mapped_mapq_above_60"] = 0
     payload["record_read_group"] = sample
+    payload["pileup_read_fields_verified"] = True
     atomic_write_json(report, payload)
 
 
@@ -2490,50 +2515,105 @@ def emit_taps_snps(vcf: str, output: str, sample: str, *, reference: str) -> int
     return count
 
 
-def _rastair_vcf_cpg_evidence(vcf: str) -> Iterator[tuple]:
-    """Check native nucleotide record order at every locus and yield the evidence used by the BED writer."""
+def _check_rastair_reference_strands(row, counts: tuple[int, ...]) -> None:
+    """Check allele-specific counts in a reference CpG with one unambiguous context."""
+    if row.ref == "C":
+        converted, informative, opposite = "T", "AS_SB_OT", "AS_SB_OB"
+    elif row.ref == "G":
+        converted, informative, opposite = "A", "AS_SB_OB", "AS_SB_OT"
+    else:
+        raise ValueError(f"Rastair reference CpG requires C or G at {row.contig}:{row.pos}")
+    for field, reference_count, converted_count in (
+        (informative, counts[0], counts[1]), (opposite, counts[2], counts[3])
+    ):
+        values = row.info.get(field)
+        if values is None or len(values) != len(row.alleles):
+            raise ValueError(f"Rastair VCF requires one {field} count per listed allele at {row.contig}:{row.pos}")
+        for allele, value in zip(row.alleles, values):
+            if (value is None or value < 0 or (allele == row.ref and value != reference_count)
+                    or (allele == converted and value != converted_count)):
+                raise ValueError(f"Rastair M5mC_Strands disagrees with {field} at {row.contig}:{row.pos}")
+
+
+def _rastair_vcf_cpg_evidence(vcf: str, reference: str) -> Iterator[tuple]:
+    """Check reference CpG membership at every native locus and yield its covered BED evidence."""
     import pysam
 
-    with open(vcf, "rb") as handle, pysam.VariantFile(handle) as source:
+    with open(vcf, "rb") as handle, pysam.VariantFile(handle) as source, pysam.FastaFile(reference) as fasta:
+        reference_lengths = dict(zip(fasta.references, fasta.lengths))
+        reference_bases = _TapsReferenceWindow(fasta)
         expected = ((source.header.info, "CPG", 0, "Flag"), (source.header.info, "CPGnovo", 0, "Flag"),
                     (source.header.info, "M5mC_Strands", 4, "Integer"), (source.header.info, "DP", 1, "Integer"),
                     (source.header.formats, "DP", 1, "Integer"), (source.header.formats, "GT", 1, "String"))
+        strand_fields = ("AS_SB_OT", "AS_SB_OB")
+        if any(key in source.header.info for key in strand_fields):
+            expected += tuple((source.header.info, key, "R", "Integer") for key in strand_fields)
         for fields, key, number, kind in expected:
             if key not in fields or (fields[key].number, fields[key].type) != (number, kind):
                 raise ValueError(f"Rastair VCF requires {key} with Number={number} and Type={kind}")
         last_start_by_contig = {}
-        active_locus = None
+        active_locus = main_depth = None
         covered_evidence = None
+        writes_allele_strands = None
         for row in source:
             locus = row.rid, row.start
             first_at_locus = locus != active_locus
             # With --all, the main PASS record holds every called SNP. Separate indels can share its anchor.
-            passing_nucleotide = tuple(row.filter) == ("PASS",) and all(
-                allele in {"A", "C", "G", "T", "N"} for allele in row.alleles
-            )
+            nucleotide = all(allele in {"A", "C", "G", "T", "N"} for allele in row.alleles)
+            passing_nucleotide = nucleotide and tuple(row.filter) == ("PASS",)
+            sample = row.samples["sample"]
+            depth = row.info.get("DP")
+            if depth is None or depth < 0 or sample.get("DP") != depth:
+                raise ValueError(f"Rastair INFO/DP and FORMAT/DP must report the same nonnegative depth "
+                                 f"at {row.contig}:{row.pos}")
             if first_at_locus:
                 # Native header contig IDs can differ from traversal order. Positions within a contig increase.
                 if row.start <= last_start_by_contig.get(row.rid, -1):
                     raise ValueError(f"Rastair native VCF revisits an earlier coordinate at {row.contig}:{row.pos}")
                 last_start_by_contig[row.rid] = row.start
-                active_locus = locus
+                active_locus, main_depth = locus, depth
                 covered_evidence = None
                 if not passing_nucleotide:
                     raise ValueError(f"Rastair native VCF requires a main PASS nucleotide record first at {row.contig}:{row.pos}")
+                if not 0 <= row.start < reference_lengths.get(row.contig, 0):
+                    raise ValueError(f"Rastair VCF coordinate is outside the calling FASTA at {row.contig}:{row.pos}")
+                left = max(0, row.start - 1)
+                end = min(row.start + 2, reference_lengths[row.contig])
+                context = reference_bases.fetch(row.contig, left, end).upper()
+                center = row.start - left
+                reference_base = context[center]
+                reference_cpg = context.startswith("CG", center) or (center == 1 and context.startswith("CG"))
             elif passing_nucleotide:
                 raise ValueError(f"Rastair native VCF reports an additional PASS nucleotide record at {row.contig}:{row.pos}")
+            elif nucleotide and depth != main_depth:
+                raise ValueError(f"Rastair nucleotide records disagree on pileup depth at {row.contig}:{row.pos}")
+            if nucleotide:
+                # Rastair declares these optional fields even when the minimal writer omits both.
+                has_ot = "AS_SB_OT" in row.info
+                if writes_allele_strands is None:
+                    writes_allele_strands = has_ot
+                if has_ot != writes_allele_strands or ("AS_SB_OB" in row.info) != has_ot:
+                    raise ValueError(f"Rastair allele-specific strand fields must occur together and consistently "
+                                     f"at {row.contig}:{row.pos}")
             in_reference = "CPG" in row.info
-            if not in_reference and "CPGnovo" not in row.info:
+            de_novo = "CPGnovo" in row.info
+            # Main and rejected nucleotide rows share the reference context. Indels at the same anchor omit it.
+            if in_reference != (nucleotide and reference_cpg):
+                raise ValueError(f"Rastair reference CpG flag disagrees with the calling FASTA at {row.contig}:{row.pos}")
+            if not (in_reference or de_novo):
                 continue
-            # Rastair uses filtered INFO/DP for BED eligibility and sample FORMAT/DP for BED coverage.
-            filtered_depth = row.info.get("DP")
-            if filtered_depth is None or filtered_depth < 0:
-                raise ValueError(f"Rastair VCF lacks valid INFO/DP at {row.contig}:{row.pos}")
-            if not filtered_depth:
+            if not nucleotide or row.ref != reference_base:
+                raise ValueError(f"Rastair CpG requires a nucleotide REF matching the calling FASTA at {row.contig}:{row.pos}")
+            counts = row.info.get("M5mC_Strands")
+            if (counts is None or len(counts) != 4 or any(v is None or v < 0 for v in counts)
+                    or sum(counts) > depth):
+                raise ValueError(f"Rastair VCF has invalid M5mC_Strands for depth {depth} at {row.contig}:{row.pos}")
+            # A reference CpG that is also de novo can use the other allele's C/G orientation.
+            if writes_allele_strands and in_reference and not de_novo:
+                _check_rastair_reference_strands(row, counts)
+            if depth == 0:
                 continue
-            sample = row.samples["sample"]
-            evidence = (row.contig, row.start, row.ref, "REF" if in_reference else "NEW",
-                        row.info.get("M5mC_Strands"), sample.get("DP"))
+            evidence = (row.contig, row.start, row.ref, "REF" if in_reference else "NEW", counts, depth)
             # Rejected ALT records repeat the pileup but remap GT to their own ALT list.
             if covered_evidence is not None:
                 if evidence != covered_evidence:
@@ -2548,16 +2628,14 @@ def _rastair_vcf_cpg_evidence(vcf: str) -> Iterator[tuple]:
             yield (*evidence, sorted(alleles))
 
 
-def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: list[str],
+def _emit_rastair_bed(bed: str, stream: TextIO, *, bam_contigs: list[str],
                       vcf_evidence: Iterator[tuple]) -> dict:
     """Write integer inputs for the shared CpG writer and tally native rows and both control denominators."""
-    import pysam
-
     counts = {"native_cpg_rows": 0, "canonical_cpg_rows": 0, "excluded_variant_or_denovo_rows": 0,
               "zero_observation_rows": 0}
     controls = {name: {"mod": 0, "unmod": 0, "sites": 0} for name in ("lambda", "pUC19")}
     required = {"#chr", "start", "end", "strand", "unmod", "mod", "no_snp", "snp", "coverage", "genotype", "cpg"}
-    with pysam.FastaFile(reference) as ref, Path(bed).open() as handle:
+    with Path(bed).open() as handle:
         reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
         fieldnames = next(reader, [])
         column = {name: i for i, name in enumerate(fieldnames)}
@@ -2567,7 +2645,6 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: 
         contigs = {name: i for i, name in enumerate(bam_contigs)}
         pending_key = None
         pending = []
-        reference_bases = _TapsReferenceWindow(ref)
 
         def flush_cpg() -> None:
             if any(gt != base + "/" + base for _, _, _, _, gt, base in pending):
@@ -2602,24 +2679,22 @@ def _emit_rastair_bed(bed: str, reference: str, stream: TextIO, *, bam_contigs: 
             if any(re.fullmatch(r"[0-9]+", value) is None for value in numeric):
                 raise ValueError(f"{label} has non-integer coordinates/counts (requires nonnegative ASCII integers)")
             pos, end, mod, unmod, no_snp, snp, depth = map(int, numeric)
-            chrom_length = ref.get_reference_length(chrom)
-            if end != pos + 1 or end > chrom_length or mod + unmod + no_snp + snp > depth:
+            if end != pos + 1 or mod + unmod + no_snp + snp > depth:
                 raise ValueError(f"{label}: Invalid Rastair coordinate/counts: {chrom}:{pos}")
             key = (contigs[chrom], pos)
             if previous is not None and key <= previous:
                 raise ValueError(f"{label} is not ordered or contains duplicate positions")
             previous = key
-            left = max(0, pos - 1)
-            context = reference_bases.fetch(chrom, left, min(end + 1, chrom_length)).upper()
-            is_cpg = context.startswith("CG", pos - left) or (pos > 0 and context.startswith("CG"))
-            if is_cpg != (origin == "REF"):
-                raise ValueError(f"{label}: Rastair CpG origin {origin} disagrees with FASTA: {chrom}:{pos}")
-            base = context[pos - left]
-            if is_cpg and strand != ("+" if base == "C" else "-"):
-                raise ValueError(f"{label}: Rastair strand disagrees with reference {base} at {chrom}:{pos}")
-            if next(vcf_evidence, None) != (chrom, pos, base, origin, (unmod, mod, no_snp, snp), depth,
-                                             sorted(genotype.split("/"))):
-                raise ValueError(f"{label}: CpG locus, strand counts, coverage or genotype disagree with native VCF at {chrom}:{pos + 1}")
+            evidence = next(vcf_evidence, None)
+            if evidence is None or evidence[:2] != (chrom, pos):
+                raise ValueError(f"{label}: CpG locus disagrees with native VCF at {chrom}:{pos + 1}")
+            _, _, base, native_origin, native_counts, native_depth, native_gt = evidence
+            if (origin, (unmod, mod, no_snp, snp), depth, sorted(genotype.split("/"))) != (
+                native_origin, native_counts, native_depth, native_gt
+            ):
+                raise ValueError(f"{label}: CpG origin, strand counts, coverage or genotype disagree with native VCF at {chrom}:{pos + 1}")
+            if origin == "REF" and strand != ("+" if base == "C" else "-"):
+                raise ValueError(f"{label}: Rastair strand disagrees with reference {base} at {chrom}:{pos + 1}")
             if origin == "NEW":
                 counts["excluded_variant_or_denovo_rows"] += 1
                 continue
@@ -2675,8 +2750,8 @@ def emit_rastair_cpg(bed: str, reference: str, alignment_qc: str, output_qc: str
         snp = str(Path(directory) / "snps.vcf.gz")
         qc["snp_sites"] = emit_taps_snps(vcf, snp, sample, reference=reference)
         bam_contigs = [entry["SN"] for entry in qc["reference_sequences"]]
-        with closing(_rastair_vcf_cpg_evidence(vcf)) as evidence:
-            qc.update(_emit_rastair_bed(bed, reference, stream, bam_contigs=bam_contigs, vcf_evidence=evidence))
+        with closing(_rastair_vcf_cpg_evidence(vcf, reference)) as evidence:
+            qc.update(_emit_rastair_bed(bed, stream, bam_contigs=bam_contigs, vcf_evidence=evidence))
         stream.flush()
         # Invalidate old QC only once native files and the stream pass validation. The rule then publishes all four artifacts together.
         with publication_locks(locks):

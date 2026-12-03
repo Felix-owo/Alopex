@@ -294,13 +294,38 @@ def raw_input_lock(project: Path, *, exclusive: bool) -> Iterator[int]:
         os.close(fd)
 
 
-_CASAVA_SEQUENCE_INDEX = re.compile(rb"[12]:[YN]:[0-9]+:([ACGTN]+(?:\+[ACGTN]+)?)")
+_CASAVA_SEQUENCE_INDEX = re.compile(rb"[12]:[YN]:[0-9]+:([ACGTN]+(?:\+[ACGTN]+)?)(?=\s|\Z)")
+_SAM_BARCODE = re.compile(rb"BC:Z:([ACGTN]+(?:[-+][ACGTN]+)?)")
 
 
-def _casava_index(fields: list[bytes]) -> bytes:
-    # SAMtools can regenerate the filter/control fields and write 0 for a missing barcode.
-    match = _CASAVA_SEQUENCE_INDEX.fullmatch(fields[1]) if len(fields) > 1 else None
-    return match[1] if match else b""
+def _fastq_sample_index(fields: list[bytes]) -> bytes:
+    if len(fields) < 2:
+        return b""
+    description = fields[1]
+    match = _CASAVA_SEQUENCE_INDEX.match(description)
+    index = match[1] if match else b""
+    if b"BC:Z:" in description:
+        # Auxiliary fields are tab-delimited. A Z field can contain spaces.
+        for field in description.rstrip(b"\r\n").split(b"\t"):
+            if tag := _SAM_BARCODE.fullmatch(field):
+                barcode = tag[1].replace(b"-", b"+")
+                if index and index != barcode:
+                    raise ValueError(f"Conflicting FASTQ sample indexes on the same read: {fields[0]!r}")
+                index = barcode
+    return index
+
+
+@lru_cache(maxsize=256)
+def _sample_indexes_compatible(left: bytes, right: bytes) -> bool:
+    """Can both annotations describe the same read after masking index cycles?"""
+    if not left or not right or left == right:
+        return True
+    a, b = left.split(b"+"), right.split(b"+")
+    if len(a) == len(b):
+        return all(x in y or y in x for x, y in zip(a, b, strict=True))
+    # A single retained index has no field identifying it as i7 or i5.
+    single, dual = (a[0], b) if len(a) == 1 else (b[0], a)
+    return any(single in part or part in single for part in dual)
 
 
 def _fastq_chunk_signature(path: str, mate: int, *, prefix_only: bool, droplet: bool = False) -> tuple[bytes, bytes]:
@@ -316,11 +341,9 @@ def _fastq_chunk_signature(path: str, mate: int, *, prefix_only: bool, droplet: 
     try:
         with gzip.open(path, "rb") as compressed, io.BufferedReader(compressed) as stream:
             while lines := stream.readlines(remaining if prefix_only else 1024 * 1024):
-                if prefix_only and remaining == 4096 and lines[0].startswith(b"@"):
-                    first_index = _casava_index(lines[0].split(None, 2))
                 for i in range((separator - 2) % 4, len(lines), 4):
                     if lines[i].startswith(b"@"):
-                        fields = lines[i].split(None, 2)
+                        fields = lines[i].split(None, 1)
                         name = fields[0]
                         # Droplet replay keeps the barcode and strips one mate marker before appending the fragment tag or UMI.
                         if seekgene and (barcode := seekgene.search(name, 2)):
@@ -329,9 +352,11 @@ def _fastq_chunk_signature(path: str, mate: int, *, prefix_only: bool, droplet: 
                             name = name.removesuffix(mate_suffix)
                         lines[i] = name + b"\n"
                         if not prefix_only:
-                            index = _casava_index(fields)
+                            index = _fastq_sample_index(fields)
                             indexes.update(index + b"\n")
                             has_index = has_index or bool(index)
+                        elif i == 0 and remaining == 4096:
+                            first_index = _fastq_sample_index(fields)
                 # A plus at the start of a quality line is a Phred score. Only line three is a separator.
                 for i in range(separator, len(lines), 4):
                     if lines[i].startswith(b"+"):
@@ -355,11 +380,11 @@ def _fastq_chunk_signature(path: str, mate: int, *, prefix_only: bool, droplet: 
         raise ValueError(f"Cannot read FASTQ chunk {path}: {exc}") from exc
 
 
-def _fastq_casava_indexes(path: str) -> Iterator[bytes]:
+def _fastq_sample_indexes(path: str) -> Iterator[bytes]:
     try:
         with gzip.open(path, "rb") as compressed, io.BufferedReader(compressed) as stream:
             for header in islice(stream, 0, None, 4):
-                yield _casava_index(header.split(None, 2)) if header.startswith(b"@") else b""
+                yield _fastq_sample_index(header.split(None, 1)) if header.startswith(b"@") else b""
     except (OSError, EOFError, zlib.error) as exc:
         raise ValueError(f"Cannot read FASTQ chunk {path}: {exc}") from exc
 
@@ -393,17 +418,23 @@ def reject_duplicate_fastq_chunks(samples: Mapping[str, Mapping[str, Sequence[st
         a, b = digest(*left)[1], digest(*right)[1]
         if not a or not b or a == b:
             return True
-        # A missing index is compatible with either value. Compare known indexes at the same record.
-        indexes = zip(_fastq_casava_indexes(left[0]), _fastq_casava_indexes(right[0]), strict=True)
-        return all(not (x and y and x != y) for x, y in indexes)
+        indexes = zip(_fastq_sample_indexes(left[0]), _fastq_sample_indexes(right[0]), strict=True)
+        return all(_sample_indexes_compatible(x, y) for x, y in indexes)
 
     for candidates in by_prefix.values():
         if len(candidates) < 2:
             continue
-        # Distinct sequenced indexes on the first read can rule out a match before a full scan.
-        indexes = [tuple(first_indexes[read] for read in group) for group in candidates]
-        if all(all(key) for key in indexes) and len(set(indexes)) == len(indexes):
-            continue
+        indexes = {tuple(first_indexes[read] for read in group) for group in candidates}
+        if len(indexes) == len(candidates):
+            if len(indexes) == 2:
+                left, right = indexes
+                if any(not _sample_indexes_compatible(x, y) for x, y in zip(left, right, strict=True)):
+                    continue
+            elif all(all(key) for key in indexes):
+                # Distinct first indexes of a common layout distinguish all candidates in one pass.
+                layouts = {tuple(tuple(map(len, index.split(b"+"))) for index in key) for key in indexes}
+                if len(layouts) == 1:
+                    continue
         seen: dict[tuple[bytes, ...], list[tuple[tuple[str, int], ...]]] = {}
         for reads in candidates:
             identity = tuple(digest(*read)[0] for read in reads)

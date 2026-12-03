@@ -1223,6 +1223,49 @@ mod tests {
     }
 
     #[test]
+    fn paired_cluster_indexes_agree_when_both_mates_report_sequences() {
+        for (left, right) in [
+            (&b"cluster 1:N:0:ACGT"[..], &b"cluster 2:Y:18:ACGT"[..]),
+            (b"cluster 1:N:0:ACNT+TGCA", b"cluster 2:N:0:ACNT+TGCA"),
+            (b"cluster 1:N:0:ACGT", b"cluster 2:N:0:0"),
+            (b"cluster 1:N:0:3", b"cluster 2:N:0:7"),
+            (b"cluster 1:N:0:ACGT", b"cluster free text"),
+        ] {
+            validate_paired_read_ids(left, right).unwrap();
+        }
+        for (left, right) in [
+            (&b"cluster 1:N:0:ACGT"[..], &b"cluster 2:N:0:ACGA"[..]),
+            (b"cluster 1:N:0:ACGT+TGCA", b"cluster 2:N:0:ACGA+TGCA"),
+            (b"cluster 1:N:0:ACGT+TGCA", b"cluster 2:N:0:ACGT+TGCC"),
+        ] {
+            let error = validate_paired_read_ids(left, right).unwrap_err();
+            assert!(error.to_string().contains("Conflicting FASTQ sample indexes"));
+        }
+    }
+
+    #[test]
+    fn samtools_sample_barcodes_identify_mates_and_agree_with_casava() {
+        for (left, right) in [
+            (&b"read\tRG:Z:lane\tBC:Z:ACNT-TGCA"[..], &b"read 2:N:0:ACNT+TGCA"[..]),
+            (b"read 1:N:0:ACGT+TGCA\tBC:Z:ACGT-TGCA\tQT:Z:IIII IIII", b"read BC:Z:ACGT+TGCA"),
+            (b"read\tBC:Z:0", b"read\tBC:Z:TGCA"),
+            (b"read\tCO:Z:comment BC:Z:ACGT\tCB:Z:AAAA\tRX:Z:CCCC", b"read\tBC:Z:TGCA"),
+            (b"read text BC:Z:ACGT", b"read\tBC:Z:TGCA"),
+        ] {
+            validate_paired_read_ids(left, right).unwrap();
+        }
+        for (left, right) in [
+            (&b"read\tRG:Z:lane\tBC:Z:ACGT-TGCA"[..], &b"read\tBC:Z:ACGT-TGCT"[..]),
+            (b"read BC:Z:ACGT", b"read 2:N:0:CG"),
+            (b"read \x0b\tBC:Z:ACNT", b"read BC:Z:ACGT"),
+            (b"read 1:N:0:ACGT\tBC:Z:TGCA", b"read"),
+            (b"read", b"read\tBC:Z:ACGT\tBC:Z:ACNT"),
+        ] {
+            assert!(validate_paired_read_ids(left, right).unwrap_err().to_string().contains("Conflicting FASTQ sample indexes"));
+        }
+    }
+
+    #[test]
     fn parsed_fastq_ids_keep_literal_at_and_reject_blank_identifiers() {
         let input = b"@read/1 lane\nACGT\n+\nIIII\n@@read/1 lane\nACGT\n+\nIIII\n@read/1/1 lane\nACGT\n+\nIIII\n";
         let mut reader = needletail::parse_fastx_reader(&input[..]).unwrap();
