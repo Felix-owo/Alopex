@@ -78,6 +78,7 @@ from .maintenance import (
     verify_route_outputs,
     write_envs_section_spec,
 )
+from .reviewed import export_reviewed_droplet
 from .runtime import (
     read_controller_progress,
 )
@@ -237,6 +238,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         stage_droplet.add_argument("--" + field, required=True)
     stage_droplet.add_argument("--protocol", choices=DD_PROTOCOLS, required=True)
     stage_droplet.add_argument("--threads", type=int, required=True)
+    review = commands.add_parser("export-reviewed-droplet", help="Export exact pairs for additional, independently reviewed cells.")
+    for field in ("primary-report", "reviewed-cells", "output"):
+        review.add_argument("--" + field, required=True)
+    review.add_argument("--spool", help="Reuse the staged pairs for the same raw library.")
+    review.add_argument("--threads", type=int, default=4)
     write_metadata = commands.add_parser("write-demux-metadata", help="Write MultiQC data and the manifest within the demux transaction.")
     for arg in ("report_path", "mqc_path", "manifest_path", "dna_dir",
                 "pipeline_mode", "route_id", "downstream_dna", "raw_sample", "cell_manifest_path"):
@@ -500,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "stage-droplet-reads":
             stage_droplet_reads(args.r1, args.r2, args.spool, args.counts, args.structure,
                                 binary=args.binary, decoder_python=args.decoder_python, threads=args.threads, protocol=args.protocol)
+        elif command == "export-reviewed-droplet":
+            export_reviewed_droplet(args.primary_report, args.reviewed_cells, args.output, spool=args.spool, threads=args.threads)
         elif command == "write-cell-manifest":
             write_initial_cell_manifest(
                 args.project_manifest, args.barcode_map, args.out_tsv,

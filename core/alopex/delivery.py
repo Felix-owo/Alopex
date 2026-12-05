@@ -78,6 +78,7 @@ from .io import (
     sha256_bytes,
     sha256_file,
     stable_file_identity,
+    staged_native_outputs,
     write_tsv_atomic,
 )
 from .runtime import (
@@ -287,6 +288,7 @@ def write_final_sample_manifest(
         initial_cell_manifest,
         cells,
         expected_runs,
+        results,
     )
     _require_declared_routes(cells)
     _apply_cell_metrics(
@@ -384,11 +386,27 @@ def _require_declared_routes(cells: dict[str, dict[str, object]]) -> None:
                 )
 
 
+def _stage_demux_evidence(results: Path, run_id: str, committed: Mapping) -> None:
+    """Keep the report and sparse recovery list available after FASTQ and state reclamation."""
+    folder = Path("QC_Results/demux") / run_id
+    _check_result_directories(results, folder / "report.json", label="demux evidence")
+    names = ("report.json.ambiguities.jsonl.gz", "report.json")
+    identities = [committed[key] for key in ("ambiguities", "report")]
+    sources = [Path(record["path"]) for record in identities]
+    outputs = [results / folder / name for name in names]
+    with staged_native_outputs(sources, outputs) as candidates:
+        for source, candidate, identity in zip(sources, candidates, identities, strict=True):
+            shutil.copyfile(source, candidate)
+            if candidate.stat().st_size != identity["size_bytes"] or sha256_file(candidate) != identity["sha256"]:
+                raise ValueError(f"Demux evidence changed after completion for {run_id}: {source}")
+
+
 def _merge_committed_generations(
     demux_state: Path,
     initial_cell_manifest: str,
     cells: dict[str, dict[str, object]],
     expected_runs: dict[str, dict[str, str]],
+    results: Path,
 ) -> dict[str, tuple[str, str]]:
     cell_mates = {}
     for run_id, expected_run in sorted(expected_runs.items()):
@@ -413,6 +431,7 @@ def _merge_committed_generations(
                 f"Demux completion {completion} declares run_id={committed.get('run_id')!r}; "
                 f"expected {run_id!r}"
             )
+        _stage_demux_evidence(results, run_id, committed)
         for demux in committed["_rows"]:
             cell_id = str(demux.get("demux_sample", "") or "").strip()
             if not cell_id or cell_id == "__SUMMARY__":
@@ -1736,6 +1755,12 @@ def _staged_output_inventory(results: Path, *, previous: Mapping[str, object]) -
             if SAMPLE_ID_RE.fullmatch(sample_id) is None or sample_id in seen:
                 raise ValueError(f"{location}: invalid or duplicate sample_id: {sample_id!r}")
             seen.add(sample_id)
+            if row.get("dna_raw_sample"):
+                run_id = row["project_sample_id"]
+                if SAMPLE_ID_RE.fullmatch(run_id) is None or run_id in {".", ".."}:
+                    raise ValueError(f"{location}: invalid demux library ID")
+                folder = Path("QC_Results/demux") / run_id
+                declared.update((folder / "report.json", folder / "report.json.ambiguities.jsonl.gz"))
             status = row["analysis_status"]
             if status == "PASS":
                 if not row["cpg_path"].strip():

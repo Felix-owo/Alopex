@@ -341,6 +341,10 @@ fn io_plan_rejects_aliases_without_creating_or_changing_files() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PlateRescue { Off, Paired, Balanced }
+
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about = "High-throughput DNA FASTQ demultiplexer")]
 pub(crate) struct Args {
@@ -360,6 +364,9 @@ pub(crate) struct Args {
 
     #[arg(long, help = "Directory for staged Droplet read pairs, used for replay and molecule evidence.")]
     pub(crate) droplet_spool: Option<PathBuf>,
+
+    #[arg(long, requires = "droplet_spool", conflicts_with = "evidence_pairs", hide = true)]
+    pub(crate) droplet_exact_only: bool,
 
     #[arg(long, requires_all = ["evidence_output", "droplet_spool"], conflicts_with_all = ["r1", "r2"])]
     pub(crate) evidence_pairs: Option<PathBuf>,
@@ -398,6 +405,9 @@ pub(crate) struct Args {
         help = "Number of fixed spacer bases between the DNA barcode and ME motif."
     )]
     pub(crate) dna_w_spacer_len: usize,
+
+    #[arg(long, value_enum, help = "Plate boundary rescue: off, paired, or balanced (default for plates)")]
+    pub(crate) plate_rescue: Option<PlateRescue>,
 
     #[arg(
         long = "mode",

@@ -238,6 +238,7 @@ fn writer_loop(
     writeback: Option<WritebackGuard>,
     completion: Receiver<bool>,
 ) -> Result<u64> {
+    let mut ledger = boundaries::Ledger::open(&paths)?;
     let mut writers = WriterCache::new(
         &paths,
         max_pairs,
@@ -257,6 +258,7 @@ fn writer_loop(
             insert_completed_chunk(&mut pending, &mut next_chunk_id, chunk_id, buffer)?
         {
             let write_start = std::time::Instant::now();
+            ledger.append(&buffer, &paths)?;
             fate_counts.add_assign(buffer.fates);
             for (key, bucket) in buffer.map.iter_mut() {
                 if bucket.count == 0 {
@@ -324,7 +326,7 @@ fn writer_loop(
             .context("Missing demux input completion")?,
         "Demux input processing failed"
     );
-    write_report(&paths, &cell_rows, &stats, fate_counts)?;
+    ledger.publish(&paths, &cell_rows, &stats, fate_counts)?;
     Ok(matched_reads)
 }
 
@@ -337,6 +339,7 @@ fn writer_loop_parallel(
     writeback: Option<WritebackGuard>,
     completion: Receiver<bool>,
 ) -> Result<u64> {
+    let mut ledger = boundaries::Ledger::open(&paths)?;
     let partitions = writer_shards(paths.mode);
     let mut senders = Vec::new();
     let mut workers = Vec::new();
@@ -384,6 +387,7 @@ fn writer_loop_parallel(
     let processing = (|| -> Result<()> {
         for (id, buffer) in rx {
             for mut buffer in insert_completed_chunk(&mut pending, &mut next, id, buffer)? {
+                ledger.append(&buffer, &paths)?;
                 fates.add_assign(buffer.fates);
                 let mut groups: Vec<Vec<(BucketKey, FastqBucket)>> =
                     (0..partitions).map(|_| Vec::new()).collect();
@@ -453,7 +457,7 @@ fn writer_loop_parallel(
             .context("Missing demux input completion")?,
         "Demux input processing failed"
     );
-    write_report(&paths, &rows, &stats, fates)?;
+    ledger.publish(&paths, &rows, &stats, fates)?;
     Ok(matched)
 }
 
@@ -525,11 +529,13 @@ fn create_fastq_writers(
     }
 }
 
-fn write_report(
+pub(super) fn write_report(
     paths: &OutputPaths,
     cell_rows: &[CellRow],
     stats: &AHashMap<BucketKey, u64>,
     fate_counts: FateCounts,
+    diagnostics: &boundaries::Summary,
+    destination: &Path,
 ) -> Result<()> {
     let mut rows = cell_rows.to_vec();
     rows.sort_by(|a, b| {
@@ -572,11 +578,14 @@ fn write_report(
     let input_read_pairs = fate_counts.input_read_pairs();
     let matched_reads = fate_counts.matched_read_pairs();
     let report = DemuxReport {
-        schema_version: 4,
+        schema_version: 6,
+        plate_rescue: (!paths.mode.is_droplet()).then_some(plate_rescue::Report { policy: paths.plate_rescue, counts: diagnostics.rescued }),
+        boundary_diagnostics: diagnostics,
+        plate_well_agreement: diagnostics.plate_wells(paths.mode, matched_reads),
         build_version: env!("CARGO_PKG_VERSION").to_string(),
         source_revision: BUILD_SOURCE_REVISION.to_string(),
         mode: paths.mode.as_str().to_owned(),
-        retention_policy: "matched_read_pairs".to_string(),
+        retention_policy: if paths.droplet_exact_only { "reviewed_exact_pairs" } else { "matched_read_pairs" }.to_string(),
         retention_threshold: paths.min_matched_read_pairs,
         input_fastq_pairs: paths.input_fastq_pairs,
         input_read_pairs,
@@ -586,7 +595,7 @@ fn write_report(
         samples: sample_stats,
     };
     ensure_parent_dir(&paths.json_report, "--json-report")?;
-    let file = File::create(&paths.json_report)
+    let file = File::create(destination)
         .with_context(|| format!("Cannot create JSON report: {}", paths.json_report.display()))?;
     serde_json::to_writer_pretty(file, &report).context("Failed writing JSON report")?;
     Ok(())
@@ -627,6 +636,7 @@ fn report_cell_order_has_transitive_numeric_then_text_order() {
         })
         .collect();
     let paths = OutputPaths {
+        sources: Vec::new(),
         dna_out_dir: root.join("dna"),
         json_report: root.join("report.json"),
         sample_name: "Sort".to_string(),
@@ -636,6 +646,8 @@ fn report_cell_order_has_transitive_numeric_then_text_order() {
             .collect(),
         min_matched_read_pairs: 1,
         mode: DemuxMode::DnaOnly,
+        plate_rescue: PlateRescue::Balanced,
+        droplet_exact_only: false,
         input_fastq_pairs: 1,
     };
     for reverse in [false, true] {
@@ -645,7 +657,7 @@ fn report_cell_order_has_transitive_numeric_then_text_order() {
             if reverse {
                 input.reverse();
             }
-            write_report(&paths, &input, &AHashMap::new(), FateCounts::default()).unwrap();
+            write_report(&paths, &input, &AHashMap::new(), FateCounts::default(), &boundaries::Summary::default(), &paths.json_report).unwrap();
             let report: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&paths.json_report).unwrap()).unwrap();
             let observed: Vec<&str> = report["samples"]
@@ -725,13 +737,20 @@ pub(super) fn prepare_output_roots(config: &Config, spool: Option<&Path>, rows: 
     let directories = vec![("--dna-out-dir", config.dna_out_dir.as_path())];
 
     crate::cli::validate_io_paths(&inputs, &directories,
-        &[("--json-report", config.json_report.as_path())])?;
+        &[("--json-report", config.json_report.as_path()), ("ambiguity ledger", &boundaries::path(&config.json_report))])?;
     let names: Vec<_> = rows.iter().map(|row| format!("{}_{}", config.sample_name,
         if config.mode.is_droplet() { &row.dna_barcode } else { &row.plate_id })).collect();
     for (_, root) in &directories {
         validate_cell_output_names(root, &names)?;
     }
     ensure_parent_dir(&config.json_report, "--json-report")?;
+    if config.droplet_exact_only {
+        anyhow::ensure!(!config.json_report.try_exists()? && !boundaries::path(&config.json_report).try_exists()?,
+            "Reviewed output report or ambiguity list already exists");
+        ensure_parent_dir(&config.dna_out_dir, "--dna-out-dir")?;
+        std::fs::create_dir(&config.dna_out_dir).context("Reviewed FASTQs require a new output directory")?;
+        return Ok(());
+    }
     for (label, path) in directories {
         let root = materialize_output_root(path, label)?;
         if root.exists() {

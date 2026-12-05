@@ -2285,14 +2285,14 @@
       "real_pairs": 1050,
       "synthetic_dna_pairs": 40,
       "dna_input_read_pairs": 1090,
-      "dna_matched_read_pairs": 1077,
+      "dna_matched_read_pairs": 1078,
       "cells": {
         "mm10_cabernet_A1": {
           "dna_reads": 538,
           "dna_status": "Pass"
         },
         "mm10_cabernet_B1": {
-          "dna_reads": 537,
+          "dna_reads": 538,
           "dna_status": "Pass"
         },
         "mm10_cabernet_C1": {

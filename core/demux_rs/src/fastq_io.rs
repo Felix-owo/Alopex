@@ -191,6 +191,7 @@ pub(super) fn read_fastq_pairs(
             r1_path.display(),
             r2_path.display()
         );
+        let mut ordinal = 0u64;
         let mut reader1 = parse_fastx_file(r1_path)
             .with_context(|| format!("R1 open failed: {}", r1_path.display()))?;
         let mut reader2 = parse_fastx_file(r2_path)
@@ -214,6 +215,10 @@ pub(super) fn read_fastq_pairs(
                     validate_fastq_quality(r1_seq.as_ref(), r1_qual)?;
                     validate_fastq_quality(r2_seq.as_ref(), r2_qual)?;
 
+                    ordinal += 1;
+                    if ordinal == 1 || current_chunk.count == 0 {
+                        current_chunk.sources.push((current_chunk.count, lane_index + 1, ordinal));
+                    }
                     current_chunk.push_pair(
                         r1.id(),
                         r1_seq.as_ref(),

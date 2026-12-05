@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.7.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.7 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.7), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.8.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.8 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.8), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.7.tar.gz &&
-  cd Alopex-v19.7
+  tar -xzf Alopex-v19.8.tar.gz &&
+  cd Alopex-v19.8
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.
@@ -157,7 +157,8 @@ Open `03_results/QC_Results/multiqc_report.html` for the QC overview. A finished
 │   │   └── <Sample_ID>.cpg.tsv.zst
 │   ├── QC_Results/
 │   │   ├── sample_manifest.tsv
-│   │   └── multiqc_report.html
+│   │   ├── multiqc_report.html
+│   │   └── demux/<project_sample_id>/  # Per-library demultiplexing report
 │   └── SNP/                            # TAPS or Cabernet/BISCUIT with SNP output enabled
 ├── 04_logs/
 │   ├── controller/                     # Workflow progress and errors
@@ -182,6 +183,7 @@ Open `03_results/QC_Results/multiqc_report.html` for the QC overview. A finished
 | `run_manifest.json` | The run status, input and reference identities, CpG coordinate convention, and file inventory with checksums. |
 | `QC_Results/sample_manifest.tsv` | Processing and QC status, read counts, and paths to available outputs. Look up a cell by `sample_id` and its library by `project_sample_id`. Rows with `NOT_ANALYZED` status have empty CpG and SNP paths. |
 | `QC_Results/multiqc_report.html` | Read counts and QC for the processing route, including trimming, mapping, conversion, and methylation bias where applicable. Above 1,000 active cells, the per-cell charts use the same reproducible subset of 1,000 cells. Library summaries still cover the full library. |
+| `QC_Results/demux/<project_sample_id>/` | Open `report.json` for assigned reads, plate supplementation by R2 or R1 quality, and unresolved layouts. Use the adjacent `report.json.ambiguities.jsonl.gz` to recover original physical pairs by input chunk and ordinal. |
 | `CpG/<Sample_ID>.cpg.tsv.zst` | A compressed table for each released cell with `chrom`, `pos`, `methyl`, and `unmethyl`. The two count columns are integers. |
 | `SNP/` | TAPS writes `<Sample_ID>.snps.vcf.gz`. Cabernet with BISCUIT writes `<Sample_ID>.snps.bed.gz` when `common.biscuit.generate_snp` is enabled. Both outputs include tabix indexes. |
 
@@ -191,7 +193,7 @@ The CpG tables keep the two strands of a CpG dyad separate. Positions default to
 
 When final BAMs are retained, look under `02_work/bismark/` for `<Sample_ID>.processed.bam`, `02_work/biscuit/` for `<Sample_ID>.dna.bam`, or `02_work/rastair/` for `<Sample_ID>.marked.bam`. TAPS keeps its marked BAM and index by default. The other protocols keep final BAMs when `retention.keep_final_bam` is enabled.
 
-For DD-MET3 and DD-MET5, `02_work/demux/calling/<library>/calling.json` records barcode calls, thresholds, and diagnostics.
+For DD-MET3 and DD-MET5, `02_work/demux/calling/<library>/calling.json` records barcode calls, thresholds, and diagnostics. DD-MET5 also records a separate abundance review and candidate barcode lists.
 
 ---
 

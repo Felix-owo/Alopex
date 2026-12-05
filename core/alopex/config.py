@@ -268,6 +268,7 @@ properties:
         required:
         - min_matched_read_pairs
         - dna_w_spacer_len
+        - plate_rescue
       high_cph:
         $ref: '#/$defs/high_cph'
         required:
@@ -316,6 +317,10 @@ $defs:
         type: integer
         minimum: 0
         maximum: 18446744073709551615
+      plate_rescue:
+        description: "Supplement only complete, same-well plate layout ties."
+        type: string
+        enum: ['off', paired, balanced]
       dna_w_spacer_len:
         description: "Number of W spacer bases between the DNA barcode and ME motif. Match the library preparation."
         type: integer
@@ -409,6 +414,7 @@ slurm:
 
 common:
   demux:
+    plate_rescue: balanced       # Plate only. paired requires an R2 junction; off keeps unique native calls.
     min_matched_read_pairs: 10   # Minimum matched read pairs per cell barcode. Use 0 to disable the cutoff.
     dna_w_spacer_len: 0          # Number of W spacer bases between the DNA barcode and ME motif. Match the library preparation.
   high_cph:
@@ -461,6 +467,7 @@ CONFIG_SECTION_DEFAULTS: dict[str, dict[str, object]] = {
         "demux": {
             "min_matched_read_pairs": 10,
             "dna_w_spacer_len": 0,
+            "plate_rescue": "balanced",
         },
         "high_cph": {
             "excluded_contigs": ["pUC19", "lambda", "chrM"],
@@ -488,7 +495,7 @@ CONFIG_SECTION_DEFAULTS: dict[str, dict[str, object]] = {
 
 _DD_FIXED_CONFIG = {
     "methylation_backend": "bismark",
-    "demux": {"dna_w_spacer_len": 0},
+    "demux": {"dna_w_spacer_len": 0, "plate_rescue": "off"},
     "bismark": {"library_type": "non_directional"},
 }
 _PROTOCOL_FIXED_CONFIG = {
@@ -1202,6 +1209,7 @@ class DemuxCompletion(TypedDict, total=False):
     cell_ids_sha256: str
     manifest: FileIdentity
     report: FileIdentity
+    ambiguities: FileIdentity
     multiqc: FileIdentity
     initial_cell_manifest: FileIdentity
     dna_dir: str

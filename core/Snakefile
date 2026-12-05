@@ -267,6 +267,7 @@ BISMARK_CONFIG = PROTOCOL_CONFIG.get("bismark", {})
 
 DEMUX_MIN_MATCHED_READ_PAIRS = int(DEMUX_CONFIG["min_matched_read_pairs"])
 DNA_W_SPACER_LEN = int(DEMUX_CONFIG["dna_w_spacer_len"])
+PLATE_RESCUE = DEMUX_CONFIG["plate_rescue"]
 
 KEEP_FINAL_BAM = bool(config["retention"]["keep_final_bam"])
 
@@ -781,6 +782,7 @@ checkpoint demux:
     output:
         completion = update(DEMUX_COMPLETION_PATTERN),
         json_report = update(DEMUX_STATE_DIR / "{sample}" / "report.json"),
+        ambiguities = update(DEMUX_STATE_DIR / "{sample}" / "report.json.ambiguities.jsonl.gz"),
         json_mqc = update(DEMUX_STATE_DIR / "{sample}" / "demux_mqc.json"),
         manifest = update(DEMUX_STATE_DIR / "{sample}" / "manifest.tsv"),
     params:
@@ -793,6 +795,7 @@ checkpoint demux:
         input_fastq_pairs = lambda wc: len(RAW_SAMPLES_MAP[wc.sample]["r1"]),
         min_matched_read_pairs = DEMUX_MIN_MATCHED_READ_PAIRS,
         dna_w_spacer_len = DNA_W_SPACER_LEN,
+        plate_rescue_args = "" if IS_DROPLET else "--plate-rescue " + shlex.quote(PLATE_RESCUE),
         demux_mode = lambda wc: DEMUX_RUN_ROUTES[wc.sample].demux_mode,
         pipeline_mode = PROTOCOL_POLICY.name,
         calling_identity = DROPLET_CALLING_IDENTITY,
@@ -863,6 +866,7 @@ checkpoint demux:
         demux_backup_path() {{
             case "$1" in
                 "$dna_final") printf '%s/DNA' "$recovery_dir" ;;
+                {output.ambiguities:q}) printf '%s/report.json.ambiguities.jsonl.gz' "$recovery_dir" ;;
                 {output.json_report:q}) printf '%s/report.json' "$recovery_dir" ;;
                 {output.json_mqc:q}) printf '%s/demux_mqc.json' "$recovery_dir" ;;
                 {output.manifest:q}) printf '%s/manifest.tsv' "$recovery_dir" ;;
@@ -890,6 +894,7 @@ checkpoint demux:
             # A conditional call from EXIT suppresses implicit errexit. Preserve backups when any member fails to restore.
             # Stop before moving more entries or restoring completion for a partially recovered group.
             restore_demux_path "$dna_final" || return $?
+            restore_demux_path {output.ambiguities:q} || return $?
             restore_demux_path {output.json_report:q} || return $?
             restore_demux_path {output.json_mqc:q} || return $?
             restore_demux_path {output.manifest:q} || return $?
@@ -907,6 +912,7 @@ checkpoint demux:
         if [[ -e "$completion_backup" || -e "$completion_backup.absent" ]]; then
             if [[ -e "$completion_final" ]]; then
                 discard_demux_backup "$dna_final"
+                discard_demux_backup {output.ambiguities:q}
                 discard_demux_backup {output.json_report:q}
                 discard_demux_backup {output.json_mqc:q}
                 discard_demux_backup {output.manifest:q}
@@ -928,6 +934,7 @@ checkpoint demux:
                 fi
             fi
             rm -rf -- "$dna_tmp"
+            if [[ -n "$report_tmp" ]]; then rm -f -- "$report_tmp.ambiguities.jsonl.gz"; fi
             rm -f -- "$report_tmp" "$mqc_tmp" "$manifest_tmp" "$completion_tmp"
             if (( demux_scratch_active == 1 )); then dna_pipeline_cleanup_scratch || true; fi
             return "$exit_status"
@@ -969,7 +976,7 @@ checkpoint demux:
               --sample-name={params.sample_name:q} \
               --min-matched-read-pairs {params.min_matched_read_pairs} \
               --dna-w-spacer-len {params.dna_w_spacer_len} \
-              --mode {params.demux_mode:q} \
+              {params.plate_rescue_args} --mode {params.demux_mode:q} \
               --threads "$worker_threads" \
               "$@"
         }}
@@ -1007,11 +1014,13 @@ checkpoint demux:
         publish_in_progress=1
         backup_demux_path "$completion_final"
         backup_demux_path "$dna_final"
+        backup_demux_path {output.ambiguities:q}
         backup_demux_path {output.json_report:q}
         backup_demux_path {output.json_mqc:q}
         backup_demux_path {output.manifest:q}
 
         mv "$dna_tmp" "$dna_final"
+        mv "$report_tmp.ambiguities.jsonl.gz" {output.ambiguities:q}
         mv "$report_tmp" {output.json_report:q}
         mv "$mqc_tmp" {output.json_mqc:q}
         mv "$manifest_tmp" {output.manifest:q}
@@ -1030,6 +1039,7 @@ checkpoint demux:
 
         publish_in_progress=0
         discard_demux_backup "$dna_final"
+        discard_demux_backup {output.ambiguities:q}
         discard_demux_backup {output.json_report:q}
         discard_demux_backup {output.json_mqc:q}
         discard_demux_backup {output.manifest:q}
@@ -1078,6 +1088,7 @@ if METHYLATION_BACKEND == "biscuit":
             scientific_identity = scientific_code_identity(('alopex.science.write_dupsifter_mqc', 'alopex.science.index_bam_for_report'), ('dna_pipeline_run_cutadapt', 'dna_pipeline_bwa_mate_names')),
             reference_identity = ACTIVE_REFERENCE_DIGEST,
             demux_spacer_len = DNA_W_SPACER_LEN,
+            plate_rescue = PLATE_RESCUE,
             calling_identity = DROPLET_CALLING_IDENTITY,
             raw_fastq_identity = cell_raw_fastq_identity,
             demux_mode = lambda wc: DEMUX_RUN_ROUTES[current_demux_match(wc.demux_sample)[0].parent.name].demux_mode,
@@ -1706,6 +1717,7 @@ elif METHYLATION_BACKEND == "rastair":
             scientific_identity = scientific_code_identity(('alopex.science.write_taps_alignment_qc', 'alopex.science.taps_bwa_insert_model', 'alopex.science.TAPS_BWA_BATCH_BASES'), ('dna_pipeline_run_cutadapt', 'dna_pipeline_bwa_mate_names')),
             reference_identity = ACTIVE_REFERENCE_DIGEST,
             demux_spacer_len = DNA_W_SPACER_LEN,
+            plate_rescue = PLATE_RESCUE,
             calling_identity = DROPLET_CALLING_IDENTITY,
             raw_fastq_identity = cell_raw_fastq_identity,
             demux_mode = lambda wc: DEMUX_RUN_ROUTES[current_demux_match(wc.demux_sample)[0].parent.name].demux_mode,
@@ -1858,6 +1870,7 @@ else:
             scientific_identity = scientific_code_identity((), ('dna_pipeline_run_cutadapt', 'dna_pipeline_find_single_output')),
             reference_identity = ACTIVE_REFERENCE_DIGEST,
             demux_spacer_len = DNA_W_SPACER_LEN,
+            plate_rescue = PLATE_RESCUE,
             calling_identity = DROPLET_CALLING_IDENTITY,
             raw_fastq_identity = cell_raw_fastq_identity,
             demux_mode = lambda wc: DEMUX_RUN_ROUTES[current_demux_match(wc.demux_sample)[0].parent.name].demux_mode,
@@ -2368,7 +2381,9 @@ rule final_sample_manifest:
     output:
         manifest = STAGED_RESULTS_DIR / "QC_Results" / "sample_manifest.tsv",
         pair_qc = temp(FINAL_SAMPLE_PAIR_QC),
-        cutadapt_qc = temp(FINAL_SAMPLE_CUTADAPT_QC)
+        cutadapt_qc = temp(FINAL_SAMPLE_CUTADAPT_QC),
+        demux_evidence = expand(str(STAGED_RESULTS_DIR / "QC_Results/demux/{sample}/{member}"),
+                                sample=DEMUX_RUN_IDS, member=("report.json", "report.json.ambiguities.jsonl.gz"))
     log:
         LOGS_DIR / "rules/final_sample_manifest.log"
     conda: ENVIRONMENT_YAML
@@ -2421,6 +2436,7 @@ rule delivery_ready:
     input:
         multiqc_report = rules.multiqc.output.report,
         sample_manifest = rules.final_sample_manifest.output.manifest,
+        demux_evidence = rules.final_sample_manifest.output.demux_evidence,
         deliverables = current_pipeline_output_targets,
         run_snapshot = RUN_SNAPSHOT_DEP
     output:

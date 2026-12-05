@@ -92,7 +92,7 @@ fn prepare_replay_block(
     let mut timing = ReplayTimings::default();
     let start = Instant::now();
     let selected: Result<Vec<_>> = block
-        .segments
+        .segments[..readers.len() - 1]
         .par_iter()
         .enumerate()
         .map(|(shard, segment)| {
@@ -146,6 +146,36 @@ fn prepare_replay_block(
         acc.fates.input_read_pairs() == block.pairs,
         "replay pair conservation"
     );
+    let evidence = decode(readers.last().unwrap(), block.segments.last().unwrap())?;
+    let mut tail = evidence.as_slice();
+    let mut previous = None;
+    while !tail.is_empty() {
+        anyhow::ensure!(tail.len() >= 5, "truncated ambiguous spool record");
+        let ordinal = u32::from_le_bytes(tail[..4].try_into()?);
+        let len = usize::from(tail[4]);
+        anyhow::ensure!(
+            len <= droplet::EVIDENCE_PREFIX
+                && u64::from(ordinal) < block.pairs
+                && previous.is_none_or(|p| p < ordinal),
+            "invalid ambiguous spool ordinal or length"
+        );
+        let prefix = tail
+            .get(5..5 + len)
+            .context("truncated ambiguous spool prefix")?;
+        let observation = droplet::diagnose(prefix, mode, &indices[0])?;
+        acc.boundaries.push(boundaries::Row {
+            source: block.source,
+            pair: block.first_pair + u64::from(ordinal),
+            observation,
+        });
+        ordinals.push(ordinal);
+        previous = Some(ordinal);
+        tail = &tail[5 + len..];
+    }
+    anyhow::ensure!(
+        acc.boundaries.len() as u64 == block.base_ambiguous,
+        "ambiguous spool count mismatch"
+    );
     ordinals.sort_unstable();
     anyhow::ensure!(ordinals.windows(2).all(|w| w[0] != w[1]), "duplicate spool ordinal");
     records.sort_unstable_by_key(|r| r.0);
@@ -194,10 +224,10 @@ pub(crate) fn run(
     let (manifest, blocks) = blocks(spool)?;
     anyhow::ensure!(
         config.mode.is_droplet() && manifest.mode == config.mode.as_str()
-            && manifest.input_fastq_pairs == paths.input_fastq_pairs,
+            && manifest.input_fastq_pairs == paths.input_fastq_pairs && manifest.sources == paths.sources,
         "replay input mismatch"
     );
-    let readers = (0..manifest.shards)
+    let readers = (0..=manifest.shards)
         .map(|shard| File::open(spool.join(format!("{shard:04}.pack"))))
         .collect::<std::io::Result<Vec<_>>>()?;
     let max_raw = blocks
@@ -221,12 +251,6 @@ pub(crate) fn run(
             drop(buffer);
         }
     });
-    let final_report = paths.json_report.clone();
-    let private_report = final_report.with_extension("droplet_stage.partial");
-    let paths = OutputPaths {
-        json_report: private_report.clone(),
-        ..paths
-    };
     let (tx_completion, rx_completion) = bounded(1);
     let writer = spawn_writer(rx, tx_recycle, paths, rows, rx_completion);
     let start = Instant::now();
@@ -300,12 +324,6 @@ pub(crate) fn run(
     processing?;
     written?;
     drained?;
-    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&private_report)?)?;
-    anyhow::ensure!(
-        report["input_read_pairs"].as_u64() == Some(manifest.pairs),
-        "final replay pair mismatch"
-    );
-    std::fs::rename(private_report, final_report)?;
     eprintln!(
         "DROPLET_REPLAY_PROFILE {}",
         serde_json::json!({

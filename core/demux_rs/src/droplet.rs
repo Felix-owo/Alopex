@@ -91,47 +91,82 @@ fn distance(anchor: &[u8], observed: &[u8], ct: bool) -> usize {
     best
 }
 
-pub(super) fn extract(seq: &[u8], mode: DemuxMode) -> std::result::Result<Layout<'_>, TerminalFate> {
+struct BestLayouts {
+    score: usize,
+    positions: [(usize, usize); 9],
+    count: usize,
+}
+
+fn best_layouts(seq: &[u8], mode: DemuxMode) -> std::result::Result<BestLayouts, TerminalFate> {
     // DD-MET3 has a fixed B17 followed by 7F, 17L, ME and the 9-base gap.
     // Its fragment tag is part of the insert and must stay in the emitted R1.
     let met3 = mode == DemuxMode::DdMet3;
     let (anchor, starts) = if met3 {
-        (b"TTGCTGTCGTCCGTCGTTGCTCGTAGATGTGTATAAGAGACAG".as_slice(), 17..=17)
+        (
+            b"TTGCTGTCGTCCGTCGTTGCTCGTAGATGTGTATAAGAGACAG".as_slice(),
+            17..=17,
+        )
     } else {
         (ANCHOR, 28..=30)
     };
     if seq.len() < starts.start() + anchor.len() - 1 {
         return Err(TerminalFate::Short);
     }
-    let mut best = 3;
-    let mut boundary = None;
-    let mut ambiguous = false;
+    let mut best = BestLayouts {
+        score: 3,
+        positions: [(0, 0); 9],
+        count: 0,
+    };
     for start in starts {
-        for length in anchor.len()-1..=anchor.len()+1 {
+        for length in anchor.len() - 1..=anchor.len() + 1 {
             let end = start + length;
-            if end > seq.len() {
+            let Some(observed) = seq.get(start..end) else {
+                continue;
+            };
+            let score = distance(anchor, observed, true).min(distance(anchor, observed, false));
+            if score > 2 || score > best.score {
                 continue;
             }
-            let score = distance(anchor, &seq[start..end], true).min(distance(anchor, &seq[start..end], false));
-            if score > 2 {
-                continue;
+            if score < best.score {
+                best.score = score;
+                best.count = 0;
             }
-            if score < best {
-                best = score;
-                boundary = Some((start, end));
-                ambiguous = false;
-            } else if score == best && boundary != Some((start, end)) {
-                ambiguous = true;
-            }
+            best.positions[best.count] = (start, end);
+            best.count += 1;
         }
     }
-    if ambiguous {
+    if best.count == 0 {
+        return Err(TerminalFate::Unmatched);
+    }
+    Ok(best)
+}
+
+pub(super) fn extract(
+    seq: &[u8],
+    mode: DemuxMode,
+) -> std::result::Result<Layout<'_>, TerminalFate> {
+    let best = best_layouts(seq, mode)?;
+    if best.count > 1 {
         return Err(TerminalFate::Ambiguous);
     }
-    let (start, end) = boundary.ok_or(TerminalFate::Unmatched)?;
+    let (start, end) = best.positions[0];
+    layout_at(seq, mode, start, end)
+}
+
+fn layout_at(
+    seq: &[u8],
+    mode: DemuxMode,
+    start: usize,
+    end: usize,
+) -> std::result::Result<Layout<'_>, TerminalFate> {
+    let met3 = mode == DemuxMode::DdMet3;
     let trim_start = end + 9;
     let (barcode_start, umi) = if met3 {
-        (0, seq.get(trim_start..trim_start + 12).ok_or(TerminalFate::Short)?)
+        (
+            0,
+            seq.get(trim_start..trim_start + 12)
+                .ok_or(TerminalFate::Short)?,
+        )
     } else {
         if start < 29 || trim_start >= seq.len() {
             return Err(TerminalFate::Short);
@@ -147,6 +182,120 @@ pub(super) fn extract(seq: &[u8], mode: DemuxMode) -> std::result::Result<Layout
         umi,
         barcode_start,
         trim_start,
+    })
+}
+
+// A bounded original prefix is sufficient for every supported anchor, CB, tag and first insert base.
+pub(super) const EVIDENCE_PREFIX: usize = 96;
+
+#[test]
+fn tied_endpoints_keep_library_umi_and_distinguish_fragment_tag_positions() {
+    let cb = "AAAAAAAAAAAAAAAAA";
+    let umi = b"TGCATGCATGCA";
+    let gap_and_insert = b"NNNNNNNNNTCGATCGATCGATCGATCGA";
+    for (mode, prefix, anchor) in [
+        (DemuxMode::DdMet3, cb.as_bytes().to_vec(), b"TTGCTGTCGTCCGTCGTTGCTCGTAGATGTGTATAAGAGACAG".as_slice()),
+        (DemuxMode::DdMet5, [cb.as_bytes(), umi].concat(), ANCHOR),
+    ] {
+        let seq = [prefix.as_slice(), &anchor[..anchor.len()-1], gap_and_insert].concat();
+        assert_eq!(extract(&seq, mode), Err(TerminalFate::Ambiguous));
+        let index = BarcodeIndex::from_barcodes([cb], 17, mode);
+        let evidence = diagnose(&seq, mode, &index).unwrap();
+        assert_eq!(evidence.barcode.as_deref(), Some(cb));
+        assert!(evidence.candidates.windows(2).any(|w| w[0].insert_start != w[1].insert_start));
+        for hit in evidence.candidates {
+            assert_eq!(hit.barcode_start, Some(0));
+            if mode == DemuxMode::DdMet3 {
+                assert_eq!(hit.tag_start, Some(hit.insert_start));
+                assert_eq!(evidence.reason, "fragment_tag_tie");
+            } else {
+                assert_eq!(hit.tag_start, Some(17));
+                assert_eq!(hit.tag.as_deref().map(str::as_bytes), Some(umi.as_slice()));
+                assert_eq!(evidence.reason, "insert_start_tie");
+            }
+        }
+    }
+}
+
+pub(super) fn diagnose(
+    seq: &[u8],
+    mode: DemuxMode,
+    index: &BarcodeIndex,
+) -> Result<boundaries::Observation> {
+    let best =
+        best_layouts(seq, mode).map_err(|_| anyhow::anyhow!("invalid ambiguous spool prefix"))?;
+    anyhow::ensure!(
+        best.count > 1,
+        "spooled candidate no longer has tied best layouts"
+    );
+    let met3 = mode == DemuxMode::DdMet3;
+    let mut candidates = Vec::with_capacity(best.count);
+    for &(start, end) in &best.positions[..best.count] {
+        let trim = end + 9;
+        let cb_start = if met3 { Some(0) } else { start.checked_sub(29) };
+        let tag_start = if met3 { trim } else { start - 12 };
+        let field = |offset: usize, length, alphabet: &[u8]| {
+            seq.get(offset..offset + length)
+                .filter(|v| v.iter().all(|b| alphabet.contains(b)))
+                .map(|v| std::str::from_utf8(v).unwrap().to_owned())
+        };
+        candidates.push(boundaries::Candidate {
+            edits: best.score as u32,
+            anchor_start: start,
+            insert_start: trim,
+            complete: layout_at(seq, mode, start, end).is_ok(),
+            barcode_start: cb_start,
+            barcode: cb_start.and_then(|i| field(i, 17, b"ACGT")),
+            tag_start: Some(tag_start),
+            tag: field(tag_start, 12, b"ACGTN"),
+            barcode_match: None,
+        });
+    }
+    let first = &candidates[0];
+    let same_cb = first.barcode.is_some()
+        && candidates
+            .iter()
+            .all(|c| (c.barcode_start, &c.barcode) == (first.barcode_start, &first.barcode));
+    let complete = candidates.iter().all(|c| c.complete);
+    let same_tag = candidates
+        .iter()
+        .all(|c| (c.tag_start, &c.tag) == (first.tag_start, &first.tag));
+    let reason = if !complete {
+        "incomplete_layout"
+    } else if !same_cb {
+        "cb_position_tie"
+    } else if !same_tag && met3 {
+        "fragment_tag_tie"
+    } else if !same_tag {
+        "umi_position_tie"
+    } else {
+        "insert_start_tie"
+    };
+    let mut barcode = None;
+    if same_cb && (met3 || complete) {
+        let observed = first.barcode.as_ref().unwrap();
+        let status = match index.lookup(observed.as_bytes()) {
+            BarcodeMatch::Unique { id } => {
+                barcode = Some(id.to_owned());
+                if id == observed {
+                    "exact"
+                } else {
+                    "unique_h1"
+                }
+            }
+            BarcodeMatch::Ambiguous => "multiple_called",
+            BarcodeMatch::None => "uncalled",
+        };
+        for c in &mut candidates {
+            c.barcode_match = Some(status);
+        }
+    }
+    Ok(boundaries::Observation {
+        reason,
+        barcode,
+        candidates,
+        exact_priority: false,
+        low_q: false,
     })
 }
 

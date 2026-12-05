@@ -1,10 +1,12 @@
 //! Demultiplexing entrypoint, shared record types, and plate processing. Submodules handle Droplet stages.
 mod barcode_map;
+mod boundaries;
 mod cli;
 mod compression;
 mod droplet;
 mod fastq_io;
 mod matcher;
+mod plate_rescue;
 mod output;
 mod writeback;
 
@@ -16,7 +18,7 @@ use output::*;
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
 use clap::Parser;
-use cli::{Args, DemuxMode};
+use cli::{Args, DemuxMode, PlateRescue};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use libdeflate::{CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -52,6 +54,8 @@ struct Config {
     threads: usize,
     dna_w_spacer_len: usize,
     mode: DemuxMode,
+    plate_rescue: PlateRescue,
+    droplet_exact_only: bool,
     chunk_size: usize,
 }
 
@@ -109,6 +113,8 @@ impl Config {
             threads: args.threads,
             dna_w_spacer_len: args.dna_w_spacer_len,
             mode: args.mode,
+            plate_rescue: args.plate_rescue.unwrap_or(PlateRescue::Balanced),
+            droplet_exact_only: args.droplet_exact_only,
             chunk_size: DEFAULT_CHUNK_SIZE,
         })
     }
@@ -143,12 +149,15 @@ impl BucketKey {
 
 #[derive(Debug, Clone)]
 struct OutputPaths {
+    sources: Vec<(PathBuf, PathBuf)>,
     dna_out_dir: PathBuf,
     json_report: PathBuf,
     sample_name: String,
     dna_cell_ids: AHashMap<String, String>,
     min_matched_read_pairs: u64,
     mode: DemuxMode,
+    plate_rescue: PlateRescue,
+    droplet_exact_only: bool,
     input_fastq_pairs: usize,
 }
 
@@ -200,7 +209,10 @@ impl FateCounts {
 }
 
 #[derive(Serialize)]
-struct DemuxReport {
+struct DemuxReport<'a> {
+    plate_rescue: Option<plate_rescue::Report>,
+    boundary_diagnostics: &'a boundaries::Summary,
+    plate_well_agreement: Option<boundaries::PlateWellAgreement>,
     schema_version: u32,
     build_version: String,
     source_revision: String,
@@ -227,6 +239,8 @@ struct SampleStats {
 }
 
 struct InputChunk {
+    // Each span locates a contiguous run of pairs in their original FASTQ chunk.
+    sources: Vec<(usize, usize, u64)>,
     r1_seqs: Vec<u8>,
     r1_quals: Vec<u8>,
     r1_ids: Vec<u8>,
@@ -243,6 +257,7 @@ struct InputChunk {
 impl InputChunk {
     fn new(capacity: usize) -> Self {
         Self {
+            sources: Vec::new(),
             r1_seqs: Vec::with_capacity(capacity * 150),
             r1_quals: Vec::with_capacity(capacity * 150),
             r1_ids: Vec::with_capacity(capacity * 50),
@@ -258,6 +273,7 @@ impl InputChunk {
     }
 
     fn clear(&mut self) {
+        self.sources.clear();
         self.r1_seqs.clear();
         self.r1_quals.clear();
         self.r1_ids.clear();
@@ -269,6 +285,12 @@ impl InputChunk {
         self.r2_offsets.truncate(1);
         self.r2_id_offsets.truncate(1);
         self.count = 0;
+    }
+
+    fn source_pair(&self, index: usize) -> Result<(usize, u64)> {
+        let end = self.sources.partition_point(|(offset, _, _)| *offset <= index);
+        let &(offset, lane, first) = self.sources[..end].last().context("missing FASTQ source")?;
+        Ok((lane, first + (index - offset) as u64))
     }
 
     fn push_pair(
@@ -325,6 +347,9 @@ impl FastqBucket {
 }
 
 struct AccumulationBuffer {
+    boundaries: Vec<boundaries::Row>,
+    matched_all_wells_agree: u64,
+    rescued: plate_rescue::Counts,
     map: AHashMap<BucketKey, FastqBucket>,
     fates: FateCounts,
 }
@@ -356,6 +381,9 @@ fn insert_completed_chunk<T>(
 impl AccumulationBuffer {
     fn new() -> Self {
         Self {
+            boundaries: Vec::new(),
+            matched_all_wells_agree: 0,
+            rescued: Default::default(),
             map: AHashMap::with_capacity(128),
             fates: FateCounts::default(),
         }
@@ -369,6 +397,9 @@ impl AccumulationBuffer {
         for bucket in self.map.values_mut() {
             bucket.clear();
         }
+        self.matched_all_wells_agree = 0;
+        self.rescued = Default::default();
+        self.boundaries.clear();
         self.fates = FateCounts::default();
     }
 }
@@ -389,6 +420,7 @@ enum BarcodeMatch<'a> {
 type DistMap = AHashMap<Vec<u8>, MatchCandidate>;
 
 struct BarcodeIndex {
+    plate_barcodes: Vec<String>,
     candidates: DistMap,
     barcode_len: usize,
 }
@@ -400,6 +432,7 @@ impl BarcodeIndex {
         mode: DemuxMode,
     ) -> Self {
         let mut candidates = DistMap::new();
+        let mut plate_barcodes = Vec::new();
         for id in barcodes {
             let key = id.as_bytes();
             Self::insert_candidate(&mut candidates, key.to_vec(), id, 0);
@@ -414,10 +447,11 @@ impl BarcodeIndex {
             }
             // Only plate layouts admit loss of the first barcode base. Each index holds one full length.
             if !mode.is_droplet() {
+                plate_barcodes.push(id.to_owned());
                 Self::insert_candidate(&mut candidates, key[1..].to_vec(), id, 0);
             }
         }
-        Self { candidates, barcode_len }
+        Self { candidates, barcode_len, plate_barcodes }
     }
 
     fn lookup(&self, seq: &[u8]) -> BarcodeMatch<'_> {
@@ -479,6 +513,7 @@ enum TerminalFate {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ProcResult<'a> {
+    all_wells_agree: bool,
     trim_start: usize,
     category: &'a str,
     fate: TerminalFate,
@@ -487,6 +522,7 @@ struct ProcResult<'a> {
 impl<'a> ProcResult<'a> {
     fn unmatched() -> Self {
         Self {
+            all_wells_agree: false,
             trim_start: 0,
             category: "unmatched",
             fate: TerminalFate::Unmatched,
@@ -503,6 +539,7 @@ impl<'a> ProcResult<'a> {
     fn assigned(assigned_barcode: &'a str, trim_start: usize) -> Self {
         Self {
             trim_start,
+            all_wells_agree: false,
             category: assigned_barcode,
             fate: TerminalFate::DnaAssigned,
         }
@@ -535,6 +572,7 @@ fn run() -> Result<()> {
         return droplet::stage::run();
     }
     let args = Args::parse();
+    anyhow::ensure!(!args.mode.is_droplet() || args.plate_rescue.is_none(), "--plate-rescue applies only to plate protocols");
     let droplet_spool = args.droplet_spool.clone();
     anyhow::ensure!(
         droplet_spool.is_none() || args.mode.is_droplet(),
@@ -587,6 +625,11 @@ fn run() -> Result<()> {
                     .iter()
                     .filter(move |row| row.dna_barcode.len() == dna_bc_len)
                     .map(|row| row.dna_barcode.as_str());
+                if config.droplet_exact_only {
+                    let candidates = dna_barcodes.map(|id| (id.as_bytes().to_vec(),
+                        MatchCandidate::Unique { id: id.to_owned(), distance: 0 })).collect();
+                    return Ok(BarcodeIndex { candidates, barcode_len: dna_bc_len, plate_barcodes: Vec::new() });
+                }
                 let mut index = BarcodeIndex::from_barcodes(dna_barcodes, dna_bc_len, config.mode);
                 if config.mode.is_droplet() {
                     droplet::protect_design(&mut index)?;
@@ -613,12 +656,17 @@ fn run() -> Result<()> {
         })
         .collect::<AHashMap<_, _>>();
     let paths = OutputPaths {
+        sources: config.r1.iter().zip(&config.r2)
+            .map(|(r1, r2)| Ok((r1.canonicalize()?, r2.canonicalize()?)))
+            .collect::<Result<_>>()?,
         dna_out_dir: config.dna_out_dir.clone(),
         json_report: config.json_report.clone(),
         sample_name: config.sample_name.clone(),
         dna_cell_ids,
         min_matched_read_pairs: config.min_matched_read_pairs,
         mode: config.mode,
+        plate_rescue: config.plate_rescue,
+        droplet_exact_only: config.droplet_exact_only,
         input_fastq_pairs: config.r1.len(),
     };
 
@@ -667,6 +715,7 @@ fn run_pipeline(
         dna_indices,
         dna_lut,
         config.dna_w_spacer_len,
+        config.plate_rescue,
     );
 
     let (tx_completion, rx_completion) = bounded(1);
@@ -728,6 +777,7 @@ fn spawn_worker(
     dna_indices: Arc<Vec<BarcodeIndex>>,
     dna_lut: &'static [u8; 256],
     dna_w_spacer_len: usize,
+    rescue: PlateRescue,
 ) -> JoinHandle<Result<()>> {
     std::thread::spawn(move || {
         rx_work.into_iter().par_bridge().try_for_each_with(
@@ -745,6 +795,7 @@ fn spawn_worker(
                     dna_indexes,
                     dna_lut,
                     *spacer_len,
+                    rescue,
                 )?;
                 compress_accumulation(&mut acc_buf)?;
                 input_chunk.clear();
@@ -767,6 +818,7 @@ fn process_chunk(
     dna_indices: &[BarcodeIndex],
     dna_lut: &'static [u8; 256],
     dna_w_spacer_len: usize,
+    rescue: PlateRescue,
 ) -> Result<()> {
     for i in 0..input.count {
         let r1_start = input.r1_offsets[i];
@@ -783,17 +835,39 @@ fn process_chunk(
             acc.fates.record(TerminalFate::Short);
             continue;
         }
-        let result = process_read(
+        let mut result = process_read(
             r1_seq,
             dna_indices,
             dna_lut,
             dna_w_spacer_len,
         );
+        if result.fate == TerminalFate::Ambiguous {
+            let (source, pair) = input.source_pair(i)?;
+            let observation = plate_boundary(
+                r1_seq,
+                &input.r1_quals[r1_start..r1_end],
+                dna_indices,
+                dna_lut,
+                dna_w_spacer_len,
+            )?;
+            if let Some((id, cut, mechanism)) = plate_rescue::resolve(
+                &observation, rescue, dna_indices, dna_lut, dna_w_spacer_len,
+                (r1_seq, &input.r1_quals[r1_start..r1_end]),
+                (&input.r2_seqs[r2_start..r2_end], &input.r2_quals[r2_start..r2_end]),
+            ) {
+                result = ProcResult::assigned(id, cut);
+                result.all_wells_agree = true;
+                acc.rescued.record(mechanism);
+            } else {
+                acc.boundaries.push(boundaries::Row { source, pair, observation });
+            }
+        }
         acc.fates.record(result.fate);
         if result.fate != TerminalFate::DnaAssigned {
             acc.bucket_mut(BucketKey::Unmatched).count += 1;
             continue;
         }
+        acc.matched_all_wells_agree += u64::from(result.all_wells_agree);
         let bucket = acc.bucket_mut(BucketKey::Dna(result.category.to_string()));
         bucket.count += 1;
 

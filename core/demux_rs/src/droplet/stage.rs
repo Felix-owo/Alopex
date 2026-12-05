@@ -349,12 +349,14 @@ struct Staged {
 }
 fn stage_batch(id: u64, input: InputChunk, shards: usize, mode: DemuxMode) -> Result<Staged> {
     let started = Instant::now();
-    let mut raw: Vec<Vec<u8>> = (0..shards).map(|_| Vec::new()).collect();
+    let mut raw: Vec<Vec<u8>> = (0..=shards).map(|_| Vec::new()).collect();
     let mut counts: AHashMap<[u8; 17], droplet::BarcodeCount> = AHashMap::new();
     let mut metrics = droplet::CountMetrics::default();
     let mut block = Block {
         id,
         pairs: input.count as u64,
+        source: input.sources[0].1,
+        first_pair: input.sources[0].2,
         base_ambiguous: 0,
         base_unmatched: 0,
         base_short: 0,
@@ -416,6 +418,11 @@ fn stage_batch(id: u64, input: InputChunk, shards: usize, mode: DemuxMode) -> Re
                     block.base_short += 1;
                 } else if fate == TerminalFate::Ambiguous {
                     block.base_ambiguous += 1;
+                    let prefix = &seq[..seq.len().min(droplet::EVIDENCE_PREFIX)];
+                    let evidence = &mut raw[shards];
+                    append_u32(evidence, i)?;
+                    evidence.push(prefix.len() as u8);
+                    evidence.extend_from_slice(prefix);
                 } else {
                     block.base_unmatched += 1;
                 }
@@ -618,6 +625,7 @@ fn produce_parallel(
         std::thread::spawn(move || read_mate(r2, 2, batch, rapid2, decoder_threads, tx2, free2));
     let mut total = 0u64;
     let mut block = 0u64;
+    let mut lane_counts = vec![0u64; args.r1.len()];
     let started = Instant::now();
     let mut receive = 0.0;
     let mut downstream = 0.0;
@@ -642,6 +650,8 @@ fn produce_parallel(
                     let at = Instant::now();
                     let mut chunk = recycle.recv()?;
                     chunk.count = a.count;
+                    chunk.sources.push((0, a.lane + 1, lane_counts[a.lane] + 1));
+                    lane_counts[a.lane] += a.count as u64;
                     total += a.count as u64;
                     a.swap_into(&mut chunk, 1);
                     b.swap_into(&mut chunk, 2);
@@ -731,7 +741,7 @@ pub(crate) fn run() -> Result<()> {
     let spool_recycle = tx_recycle.clone();
     let spool_writer = std::thread::spawn(move || -> Result<u64> {
         let writeback = writeback::WritebackGuard::start(mode, shards)?;
-        let mut writers: Vec<_> = (0..shards)
+        let mut writers: Vec<_> = (0..=shards)
             .map(|i| {
                 let file = File::create(spool_path.join(format!("{i:04}.pack")))?;
                 Ok(BufWriter::with_capacity(
@@ -741,7 +751,7 @@ pub(crate) fn run() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut index = BufWriter::new(File::create(spool_path.join("index.jsonl"))?);
-        let mut offsets = vec![0u64; shards];
+        let mut offsets = vec![0u64; shards + 1];
         let mut next = 0u64;
         let mut write_seconds = 0.0;
         for (mut block, data, mut input) in rx_spool {
@@ -854,6 +864,9 @@ pub(crate) fn run() -> Result<()> {
         blocks: next,
         pairs: total,
         input_fastq_pairs: args.r1.len(),
+        sources: args.r1.iter().zip(&args.r2)
+            .map(|(r1, r2)| Ok((r1.canonicalize()?, r2.canonicalize()?)))
+            .collect::<Result<_>>()?,
     };
     let temp = args.spool.join("manifest.json.tmp");
     std::fs::write(&temp, serde_json::to_vec_pretty(&manifest)?)?;

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::FileExt;
 
-pub(super) const SPOOL_VERSION: u32 = 3;
+pub(super) const SPOOL_VERSION: u32 = 4;
 
 #[derive(Serialize, serde::Deserialize, Clone)]
 pub(super) struct Segment {
@@ -17,6 +17,8 @@ pub(super) struct Segment {
 pub(super) struct Block {
     pub(super) id: u64,
     pub(super) pairs: u64,
+    pub(super) source: usize,
+    pub(super) first_pair: u64,
     pub(super) base_ambiguous: u64,
     pub(super) base_unmatched: u64,
     pub(super) base_short: u64,
@@ -30,6 +32,7 @@ pub(super) struct Manifest {
     pub(super) blocks: u64,
     pub(super) pairs: u64,
     pub(super) input_fastq_pairs: usize,
+    pub(super) sources: Vec<(PathBuf, PathBuf)>,
 }
 pub(super) fn shard(barcode: &[u8], n: usize) -> usize {
     let mut h = 0xcbf29ce484222325u64;
@@ -90,7 +93,7 @@ pub(super) fn walk(
         previous = Some(ordinal);
         let barcode = &data[at + 4..at + 21];
         anyhow::ensure!(
-            barcode.iter().all(|b| b"ACGT".contains(b)) && shard(barcode, block.segments.len()) == shard_id,
+            barcode.iter().all(|b| b"ACGT".contains(b)) && shard(barcode, block.segments.len() - 1) == shard_id,
             "invalid spool barcode or shard"
         );
         anyhow::ensure!(
@@ -148,15 +151,39 @@ pub(super) fn walk(
 pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(spool.join("manifest.json"))?)?;
     anyhow::ensure!(manifest.version == SPOOL_VERSION, "unsupported spool format; restage the original paired FASTQs");
-    anyhow::ensure!(manifest.shards > 0, "spool has no shards");
+    anyhow::ensure!(manifest.shards > 0 && manifest.shards < usize::MAX, "spool has no shards");
+    anyhow::ensure!(
+        manifest.sources.len() == manifest.input_fastq_pairs,
+        "invalid spool sources"
+    );
+    let mut last_source = 0;
+    let mut next_pair = 1u64;
     let mut out = Vec::new();
     let mut total = 0u64;
     for line in BufReader::new(File::open(spool.join("index.jsonl"))?).lines() {
         let block: Block = serde_json::from_str(&line?)?;
         anyhow::ensure!(
-            block.id == out.len() as u64 && block.segments.len() == manifest.shards,
+            block.id == out.len() as u64 && block.segments.len() == manifest.shards + 1,
             "invalid block sequence"
         );
+        anyhow::ensure!(
+            block.pairs > 0
+                && block.source > 0
+                && block.source >= last_source
+                && block.source <= manifest.sources.len(),
+            "invalid spool source lane"
+        );
+        if last_source != block.source {
+            next_pair = 1;
+            last_source = block.source;
+        }
+        anyhow::ensure!(
+            block.first_pair == next_pair,
+            "nonconsecutive spool source ordinals"
+        );
+        next_pair = next_pair
+            .checked_add(block.pairs)
+            .context("source pair overflow")?;
         total = total.checked_add(block.pairs).context("spool pair count overflow")?;
         let rejected = block.base_short.checked_add(block.base_unmatched)
             .and_then(|n| n.checked_add(block.base_ambiguous));
@@ -170,7 +197,7 @@ pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
         out.len() as u64 == manifest.blocks && total == manifest.pairs,
         "invalid spool totals"
     );
-    for shard in 0..manifest.shards {
+    for shard in 0..=manifest.shards {
         let mut offset = 0u64;
         for block in &out {
             let segment = &block.segments[shard];
