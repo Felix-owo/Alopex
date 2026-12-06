@@ -2,11 +2,12 @@
 use super::spool::*;
 use crate::compression::compress_stage_shards;
 use crate::*;
+use needletail::FastxReader;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 struct StageArgs {
     #[arg(long, value_enum, default_value_t = DemuxMode::DdMet5)]
     mode: DemuxMode,
@@ -529,6 +530,7 @@ fn read_mate(
     let mut parse_seconds = 0.0;
     let mut total = 0u64;
     for (lane, path) in paths.into_iter().enumerate() {
+        let before_lane = total;
         ensure_fastq_input(&path, if mate == 1 { "R1" } else { "R2" })?;
         let mut child = DecoderChild(None);
         let decoder_threads = decoder_threads.to_string();
@@ -549,7 +551,7 @@ fn read_mate(
             .spawn()?;
         let output = process.stdout.take().context("missing rapidgzip stdout")?;
         child.0 = Some(process);
-        let mut reader = needletail::parse_fastx_reader(output)?;
+        let mut reader = fastq_records(output).with_context(|| format!("R{mate} open failed: {}", path.display()))?;
         let mut ended = false;
         while !ended {
             let mut chunk = recycle.try_recv().unwrap_or_else(|_| MateBatch::new());
@@ -597,6 +599,12 @@ fn read_mate(
                 path.display()
             );
         }
+        if total == before_lane {
+            // rapidgzip can return success for a damaged empty member. Check
+            // its gzip trailer before declaring this source to have zero pairs.
+            anyhow::ensure!(open_gzip_fastq(&path)?.next().transpose()?.is_none(),
+                "rapidgzip returned no records for nonempty R{mate}: {}", path.display());
+        }
     }
     eprintln!(
         "DROPLET_READER_PROFILE {}",
@@ -608,7 +616,7 @@ fn produce_parallel(
     args: &StageArgs,
     recycle: Receiver<InputChunk>,
     tx: Sender<(u64, InputChunk)>,
-) -> Result<u64> {
+) -> Result<Vec<u64>> {
     let (tx1, rx1) = bounded(2);
     let (tx2, rx2) = bounded(2);
     let (pool1, free1) = crossbeam_channel::unbounded();
@@ -645,6 +653,7 @@ fn produce_parallel(
                         validate_paired_read_ids(
                             &a.ids[a.id_offsets[i]..a.id_offsets[i + 1]],
                             &b.ids[b.id_offsets[i]..b.id_offsets[i + 1]],
+                            true,
                         )?;
                     }
                     let at = Instant::now();
@@ -683,7 +692,7 @@ fn produce_parallel(
         "DROPLET_PAIR_PROFILE {}",
         serde_json::json!({"pairs":total,"blocks":block,"wall_seconds":started.elapsed().as_secs_f64(),"receive_wait_seconds":receive,"downstream_wait_seconds":downstream})
     );
-    Ok(total)
+    Ok(lane_counts)
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -706,6 +715,7 @@ pub(crate) fn run() -> Result<()> {
     crate::cli::validate_io_paths(&inputs, &[("--spool", args.spool.as_path())],
         &[("--counts-output", args.counts_output.as_path()),
           ("--count-metrics", args.count_metrics.as_path())])?;
+    let sources = fastq_sources(&args.r1, &args.r2)?;
     let compute_threads = args.threads.saturating_sub(13).max(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(compute_threads)
@@ -720,11 +730,7 @@ pub(crate) fn run() -> Result<()> {
     }
     let shards = args.shards;
     let mode = args.mode;
-    let reader_args = StageArgs::parse_from({
-        let mut a: Vec<_> = std::env::args_os().collect();
-        a.remove(1);
-        a
-    });
+    let reader_args = args.clone();
     let reader = std::thread::spawn(move || produce_parallel(&reader_args, rx_recycle, tx_work));
     let worker = std::thread::spawn(move || -> Result<()> {
         rx_work
@@ -843,9 +849,11 @@ pub(crate) fn run() -> Result<()> {
     anyhow::ensure!(written?? == next, "spool block count mismatch");
     consumed?;
     anyhow::ensure!(pending.is_empty(), "missing staged block");
-    let total = read_result??;
+    let source_read_pairs = read_result??;
+    let total: u64 = source_read_pairs.iter().sum();
     work_result??;
     anyhow::ensure!(total == metrics.input_reads, "stage count mismatch");
+    anyhow::ensure!(sources == fastq_sources(&args.r1, &args.r2)?, "raw FASTQs changed during staging");
     let at = Instant::now();
     write_compact_counts(
         fixed_counts,
@@ -864,9 +872,8 @@ pub(crate) fn run() -> Result<()> {
         blocks: next,
         pairs: total,
         input_fastq_pairs: args.r1.len(),
-        sources: args.r1.iter().zip(&args.r2)
-            .map(|(r1, r2)| Ok((r1.canonicalize()?, r2.canonicalize()?)))
-            .collect::<Result<_>>()?,
+        source_read_pairs,
+        sources,
     };
     let temp = args.spool.join("manifest.json.tmp");
     std::fs::write(&temp, serde_json::to_vec_pretty(&manifest)?)?;

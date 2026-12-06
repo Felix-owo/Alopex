@@ -149,7 +149,7 @@ impl BucketKey {
 
 #[derive(Debug, Clone)]
 struct OutputPaths {
-    sources: Vec<(PathBuf, PathBuf)>,
+    sources: Vec<(FastqSource, FastqSource)>,
     dna_out_dir: PathBuf,
     json_report: PathBuf,
     sample_name: String,
@@ -158,7 +158,6 @@ struct OutputPaths {
     mode: DemuxMode,
     plate_rescue: PlateRescue,
     droplet_exact_only: bool,
-    input_fastq_pairs: usize,
 }
 
 impl OutputPaths {
@@ -210,6 +209,8 @@ impl FateCounts {
 
 #[derive(Serialize)]
 struct DemuxReport<'a> {
+    input_sources: &'a [(FastqSource, FastqSource)],
+    source_read_pairs: &'a [u64],
     plate_rescue: Option<plate_rescue::Report>,
     boundary_diagnostics: &'a boundaries::Summary,
     plate_well_agreement: Option<boundaries::PlateWellAgreement>,
@@ -607,7 +608,6 @@ fn run() -> Result<()> {
 
     let cell_rows = load_barcode_map(&config.barcode_map, config.mode)?;
     let dna_bc_lengths = resolve_barcode_lengths(&cell_rows);
-    prepare_output_roots(&config, droplet_spool.as_deref(), &cell_rows)?;
     let dna_bc_lengths_label = dna_bc_lengths
         .iter()
         .map(usize::to_string)
@@ -656,9 +656,7 @@ fn run() -> Result<()> {
         })
         .collect::<AHashMap<_, _>>();
     let paths = OutputPaths {
-        sources: config.r1.iter().zip(&config.r2)
-            .map(|(r1, r2)| Ok((r1.canonicalize()?, r2.canonicalize()?)))
-            .collect::<Result<_>>()?,
+        sources: fastq_sources(&config.r1, &config.r2)?,
         dna_out_dir: config.dna_out_dir.clone(),
         json_report: config.json_report.clone(),
         sample_name: config.sample_name.clone(),
@@ -667,12 +665,12 @@ fn run() -> Result<()> {
         mode: config.mode,
         plate_rescue: config.plate_rescue,
         droplet_exact_only: config.droplet_exact_only,
-        input_fastq_pairs: config.r1.len(),
     };
 
     if let Some(spool) = droplet_spool {
         return droplet::replay::run(&config, cell_rows, dna_indices, paths, &spool);
     }
+    prepare_output_roots(&config, None, &cell_rows)?;
     run_pipeline(config, cell_rows, dna_indices, paths)
 }
 
@@ -719,6 +717,7 @@ fn run_pipeline(
     );
 
     let (tx_completion, rx_completion) = bounded(1);
+    let input_sources = paths.sources.clone();
     let writer_handle = spawn_writer(rx_write, tx_acc_recycle, paths, cell_rows, rx_completion);
 
     let read_result = read_fastq_pairs(
@@ -728,7 +727,10 @@ fn run_pipeline(
         &rx_input_recycle,
         &rx_acc_recycle,
         &tx_work,
-    );
+    ).and_then(|counts| {
+        anyhow::ensure!(fastq_sources(&config.r1, &config.r2)? == input_sources, "raw FASTQs changed during demultiplexing");
+        Ok(counts)
+    });
     drop(tx_work);
 
     if read_result.is_err() {
@@ -740,7 +742,10 @@ fn run_pipeline(
         Ok(result) => result,
         Err(err) => Err(err),
     };
-    let _ = tx_completion.send(read_result.is_ok() && worker_result.is_ok());
+    let read_result = read_result.map(|counts| {
+        if worker_result.is_ok() { let _ = tx_completion.send(counts); }
+    });
+    drop(tx_completion);
     let writer_result = match join_thread(writer_handle, "writer") {
         Ok(result) => result,
         Err(err) => Err(err),
@@ -820,6 +825,7 @@ fn process_chunk(
     dna_w_spacer_len: usize,
     rescue: PlateRescue,
 ) -> Result<()> {
+    let cabernet = dna_lut[b'G' as usize] == b'A';
     for i in 0..input.count {
         let r1_start = input.r1_offsets[i];
         let r1_end = input.r1_offsets[i + 1];
@@ -841,24 +847,52 @@ fn process_chunk(
             dna_lut,
             dna_w_spacer_len,
         );
-        if result.fate == TerminalFate::Ambiguous {
+        let r1 = (r1_seq, &input.r1_quals[r1_start..r1_end]);
+        let r2 = (&input.r2_seqs[r2_start..r2_end], &input.r2_quals[r2_start..r2_end]);
+        let evidence = match result.fate {
+            TerminalFate::DnaAssigned | TerminalFate::Ambiguous =>
+                plate_rescue::junction(dna_indices, dna_w_spacer_len, cabernet, r1, r2),
+            _ => plate_rescue::MateEvidence::Absent,
+        };
+        let (primary_conflict, different_cut) = if result.fate == TerminalFate::DnaAssigned {
+            let conflict = evidence.conflict(result.category, Some(result.trim_start));
+            let correction = evidence.single().and_then(|j| {
+                j.cut().filter(|&cut| cut != result.trim_start).map(|cut| (j, cut))
+            });
+            (conflict, correction)
+        } else { (None, None) };
+        if result.fate == TerminalFate::Ambiguous || primary_conflict.is_some() || different_cut.is_some() {
             let (source, pair) = input.source_pair(i)?;
-            let observation = plate_boundary(
-                r1_seq,
-                &input.r1_quals[r1_start..r1_end],
-                dna_indices,
-                dna_lut,
-                dna_w_spacer_len,
-            )?;
-            if let Some((id, cut, mechanism)) = plate_rescue::resolve(
-                &observation, rescue, dna_indices, dna_lut, dna_w_spacer_len,
-                (r1_seq, &input.r1_quals[r1_start..r1_end]),
-                (&input.r2_seqs[r2_start..r2_end], &input.r2_quals[r2_start..r2_end]),
+            let mut observation = plate_boundary(r1.0, r1.1, dna_indices, dna_lut, dna_w_spacer_len)?;
+            let conflict = if result.fate == TerminalFate::Ambiguous {
+                observation.barcode.as_deref().and_then(|cb| evidence.conflict(cb, None))
+            } else { primary_conflict };
+            if let Some(conflict) = conflict {
+                if !conflict.is_cut() { observation.barcode = None; }
+                observation.r2_conflict = Some(conflict);
+                result = ProcResult::rejected(TerminalFate::Ambiguous);
+            } else if let Some((j, cut)) = different_cut {
+                let same_well = j.barcode == Some(result.category);
+                let keep_primary = same_well
+                    && plate_rescue::supports_primary_cut(&observation, result.category, r1.1, result.trim_start)
+                    && j.supported_r1_extension(result.trim_start, dna_w_spacer_len, r1, r2).is_some();
+                if !keep_primary {
+                    if same_well && plate_rescue::supports_primary_cut(&observation, result.category, r1.1, cut) {
+                        result.trim_start = cut;
+                        acc.rescued.primary_retrimmed += 1;
+                    } else {
+                        observation.r2_conflict = Some(j.conflict(Some(cut)));
+                        result = ProcResult::rejected(TerminalFate::Ambiguous);
+                    }
+                }
+            } else if let Some((id, cut, mechanism)) = plate_rescue::resolve(
+                &observation, rescue, dna_indices, dna_lut, dna_w_spacer_len, r1, r2, &evidence,
             ) {
                 result = ProcResult::assigned(id, cut);
                 result.all_wells_agree = true;
                 acc.rescued.record(mechanism);
-            } else {
+            }
+            if result.fate == TerminalFate::Ambiguous {
                 acc.boundaries.push(boundaries::Row { source, pair, observation });
             }
         }
@@ -1259,17 +1293,17 @@ mod tests {
 
     #[test]
     fn paired_read_ids_normalize_mate_suffix_and_description() {
-        validate_paired_read_ids(b"read-1/1 lane", b"read-1/2 other")
+        validate_paired_read_ids(b"read-1/1 lane", b"read-1/2 other", false)
             .expect("paired IDs should normalize");
-        validate_paired_read_ids(b"read-1", b"read-1").unwrap();
-        validate_paired_read_ids(b"read-1/1", b"read-1").unwrap();
-        validate_paired_read_ids(b"read-1/1\x0blane A", b"read-1/2\x0blane B").unwrap();
+        validate_paired_read_ids(b"read-1", b"read-1", false).unwrap();
+        validate_paired_read_ids(b"read-1/1", b"read-1", false).unwrap();
+        validate_paired_read_ids(b"read-1/1\x0blane A", b"read-1/2\x0blane B", false).unwrap();
         for (left, right) in [
             (b"read-1/2".as_slice(), b"read-1/1".as_slice()),
             (b"read-1/1", b"read-1/1"),
             (b"read-1/2", b"read-1/2"),
         ] {
-            assert!(validate_paired_read_ids(left, right).is_err());
+            assert!(validate_paired_read_ids(left, right, false).is_err());
         }
     }
 
@@ -1283,7 +1317,7 @@ mod tests {
             (b"cluster 2:N:0:free-text", b"cluster/2 other"),
             (b"cluster/1:AAAGAAGAAGAATAGAG 1:N:0:1", b"cluster/2:AAAGAAGAAGAATAGAG"),
         ] {
-            validate_paired_read_ids(left, right).unwrap();
+            validate_paired_read_ids(left, right, false).unwrap();
         }
         for (left, right) in [
             (&b"cluster 2:N:0:1"[..], &b"cluster 1:N:0:1"[..]),
@@ -1292,7 +1326,7 @@ mod tests {
             (b"cluster/1 2:N:0:1", b"cluster/2"),
             (b"cluster/1:AAAGAAGAAGAATAGAG", b"cluster/2:AAAGAAGAAGAATAGAG 1:N:0:1"),
         ] {
-            assert!(validate_paired_read_ids(left, right).is_err());
+            assert!(validate_paired_read_ids(left, right, false).is_err());
         }
     }
 
@@ -1305,14 +1339,14 @@ mod tests {
             (b"cluster 1:N:0:3", b"cluster 2:N:0:7"),
             (b"cluster 1:N:0:ACGT", b"cluster free text"),
         ] {
-            validate_paired_read_ids(left, right).unwrap();
+            validate_paired_read_ids(left, right, false).unwrap();
         }
         for (left, right) in [
             (&b"cluster 1:N:0:ACGT"[..], &b"cluster 2:N:0:ACGA"[..]),
             (b"cluster 1:N:0:ACGT+TGCA", b"cluster 2:N:0:ACGA+TGCA"),
             (b"cluster 1:N:0:ACGT+TGCA", b"cluster 2:N:0:ACGT+TGCC"),
         ] {
-            let error = validate_paired_read_ids(left, right).unwrap_err();
+            let error = validate_paired_read_ids(left, right, false).unwrap_err();
             assert!(error.to_string().contains("Conflicting FASTQ sample indexes"));
         }
     }
@@ -1326,7 +1360,7 @@ mod tests {
             (b"read\tCO:Z:comment BC:Z:ACGT\tCB:Z:AAAA\tRX:Z:CCCC", b"read\tBC:Z:TGCA"),
             (b"read text BC:Z:ACGT", b"read\tBC:Z:TGCA"),
         ] {
-            validate_paired_read_ids(left, right).unwrap();
+            validate_paired_read_ids(left, right, false).unwrap();
         }
         for (left, right) in [
             (&b"read\tRG:Z:lane\tBC:Z:ACGT-TGCA"[..], &b"read\tBC:Z:ACGT-TGCT"[..]),
@@ -1335,7 +1369,7 @@ mod tests {
             (b"read 1:N:0:ACGT\tBC:Z:TGCA", b"read"),
             (b"read", b"read\tBC:Z:ACGT\tBC:Z:ACNT"),
         ] {
-            assert!(validate_paired_read_ids(left, right).unwrap_err().to_string().contains("Conflicting FASTQ sample indexes"));
+            assert!(validate_paired_read_ids(left, right, false).unwrap_err().to_string().contains("Conflicting FASTQ sample indexes"));
         }
     }
 
@@ -1361,16 +1395,16 @@ mod tests {
             names,
             [b"@read:UMI".to_vec(), b"@@read:UMI".to_vec(), b"@read/1:UMI".to_vec()]
         );
-        assert!(validate_paired_read_ids(b"@read/1", b"read/2").is_err());
-        assert!(validate_paired_read_ids(b"read/1", b"@read/2").is_err());
+        assert!(validate_paired_read_ids(b"@read/1", b"read/2", false).is_err());
+        assert!(validate_paired_read_ids(b"read/1", b"@read/2", false).is_err());
         for id in [b"".as_slice(), b" read", b"\tread", b"/1"] {
-            assert!(validate_paired_read_ids(id, id).is_err());
+            assert!(validate_paired_read_ids(id, id, false).is_err());
         }
     }
 
     #[test]
     fn paired_read_id_mismatch_is_rejected() {
-        let error = validate_paired_read_ids(b"read-1/1", b"read-2/2")
+        let error = validate_paired_read_ids(b"read-1/1", b"read-2/2", false)
             .expect_err("different molecule IDs must fail");
         assert!(error.to_string().contains("read-ID mismatch"));
     }
@@ -1379,7 +1413,7 @@ mod tests {
     fn annotated_read_ids_require_matching_stem_barcode_and_mate_direction() {
         let left = b"molecule/1:AAAGAAGAAGAATAGAG";
         let right = b"molecule/2:AAAGAAGAAGAATAGAG";
-        validate_paired_read_ids(left, right).unwrap();
+        validate_paired_read_ids(left, right, false).unwrap();
         for other in [
             &b"other/2:AAAGAAGAAGAATAGAG"[..],
             b"molecule/2:AAAGAAGAAGAATAGAN",
@@ -1387,9 +1421,25 @@ mod tests {
             b"molecule:AAAGAAGAAGAATAGAG",
             b"molecule/2:AAAGAAGAAGAATAGA",
         ] {
-            assert!(validate_paired_read_ids(left, other).is_err());
+            assert!(validate_paired_read_ids(left, other, false).is_err());
         }
-        assert!(validate_paired_read_ids(right, left).is_err());
+        assert!(validate_paired_read_ids(right, left, false).is_err());
+    }
+
+    #[test]
+    fn droplet_mixed_headers_preserve_the_whole_annotated_name() {
+        let supplier = b"cluster/1:AAAGAAGAAGAATAGAG 1:N:0:ACGT";
+        for mate in [b"cluster:AAAGAAGAAGAATAGAG".as_slice(),
+                     b"cluster:AAAGAAGAAGAATAGAG/2\tBC:Z:ACGT"] {
+            validate_paired_read_ids(supplier, mate, true).unwrap();
+        }
+        validate_paired_read_ids(b"cluster:AAAGAAGAAGAATAGAG/1",
+                                 b"cluster/2:AAAGAAGAAGAATAGAG", true).unwrap();
+        for mate in [b"cluster:AAAGAAGAAGAATAGAN/2".as_slice(), b"cluster/2",
+                     b"cluster:AAAGAAGAAGAATAGAG/1", b"cluster/2:AAAGAAGAAGAATAGAG/2",
+                     b"cluster:AAAGAAGAAGAATAGAG/2\tBC:Z:TGCA"] {
+            assert!(validate_paired_read_ids(supplier, mate, true).is_err());
+        }
     }
 
     #[test]

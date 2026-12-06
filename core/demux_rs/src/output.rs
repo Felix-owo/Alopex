@@ -53,7 +53,7 @@ pub(super) fn spawn_writer(
     tx_acc_recycle: Sender<AccumulationBuffer>,
     paths: OutputPaths,
     cell_rows: Vec<CellRow>,
-    completion: Receiver<bool>,
+    completion: Receiver<Vec<u64>>,
 ) -> JoinHandle<Result<u64>> {
     std::thread::spawn(move || {
         let buckets = paths.dna_cell_ids.len();
@@ -236,7 +236,7 @@ fn writer_loop(
     cell_rows: Vec<CellRow>,
     max_pairs: usize,
     writeback: Option<WritebackGuard>,
-    completion: Receiver<bool>,
+    completion: Receiver<Vec<u64>>,
 ) -> Result<u64> {
     let mut ledger = boundaries::Ledger::open(&paths)?;
     let mut writers = WriterCache::new(
@@ -320,13 +320,7 @@ fn writer_loop(
             fate_matched
         );
     }
-    anyhow::ensure!(
-        completion
-            .recv()
-            .context("Missing demux input completion")?,
-        "Demux input processing failed"
-    );
-    ledger.publish(&paths, &cell_rows, &stats, fate_counts)?;
+    ledger.publish(&paths, &cell_rows, &stats, fate_counts, completion)?;
     Ok(matched_reads)
 }
 
@@ -337,7 +331,7 @@ fn writer_loop_parallel(
     rows: Vec<CellRow>,
     max_pairs: usize,
     writeback: Option<WritebackGuard>,
-    completion: Receiver<bool>,
+    completion: Receiver<Vec<u64>>,
 ) -> Result<u64> {
     let mut ledger = boundaries::Ledger::open(&paths)?;
     let partitions = writer_shards(paths.mode);
@@ -451,13 +445,7 @@ fn writer_loop_parallel(
         "DROPLET_WRITER_PROFILE {}",
         serde_json::json!({"partitions":partitions,"chunks":dispatch,"dispatch_wait_seconds":queue_seconds})
     );
-    anyhow::ensure!(
-        completion
-            .recv()
-            .context("Missing demux input completion")?,
-        "Demux input processing failed"
-    );
-    ledger.publish(&paths, &rows, &stats, fates)?;
+    ledger.publish(&paths, &rows, &stats, fates, completion)?;
     Ok(matched)
 }
 
@@ -535,6 +523,7 @@ pub(super) fn write_report(
     stats: &AHashMap<BucketKey, u64>,
     fate_counts: FateCounts,
     diagnostics: &boundaries::Summary,
+    source_read_pairs: &[u64],
     destination: &Path,
 ) -> Result<()> {
     let mut rows = cell_rows.to_vec();
@@ -578,7 +567,9 @@ pub(super) fn write_report(
     let input_read_pairs = fate_counts.input_read_pairs();
     let matched_reads = fate_counts.matched_read_pairs();
     let report = DemuxReport {
-        schema_version: 6,
+        schema_version: 8,
+        input_sources: &paths.sources,
+        source_read_pairs,
         plate_rescue: (!paths.mode.is_droplet()).then_some(plate_rescue::Report { policy: paths.plate_rescue, counts: diagnostics.rescued }),
         boundary_diagnostics: diagnostics,
         plate_well_agreement: diagnostics.plate_wells(paths.mode, matched_reads),
@@ -587,7 +578,7 @@ pub(super) fn write_report(
         mode: paths.mode.as_str().to_owned(),
         retention_policy: if paths.droplet_exact_only { "reviewed_exact_pairs" } else { "matched_read_pairs" }.to_string(),
         retention_threshold: paths.min_matched_read_pairs,
-        input_fastq_pairs: paths.input_fastq_pairs,
+        input_fastq_pairs: paths.sources.len(),
         input_read_pairs,
         usable_read_pairs,
         matched_reads,
@@ -648,7 +639,6 @@ fn report_cell_order_has_transitive_numeric_then_text_order() {
         mode: DemuxMode::DnaOnly,
         plate_rescue: PlateRescue::Balanced,
         droplet_exact_only: false,
-        input_fastq_pairs: 1,
     };
     for reverse in [false, true] {
         for shift in 0..rows.len() {
@@ -657,7 +647,7 @@ fn report_cell_order_has_transitive_numeric_then_text_order() {
             if reverse {
                 input.reverse();
             }
-            write_report(&paths, &input, &AHashMap::new(), FateCounts::default(), &boundaries::Summary::default(), &paths.json_report).unwrap();
+            write_report(&paths, &input, &AHashMap::new(), FateCounts::default(), &boundaries::Summary::default(), &[], &paths.json_report).unwrap();
             let report: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&paths.json_report).unwrap()).unwrap();
             let observed: Vec<&str> = report["samples"]

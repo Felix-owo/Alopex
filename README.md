@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.8.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.8 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.8), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.9.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.9 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.9), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.8.tar.gz &&
-  cd Alopex-v19.8
+  tar -xzf Alopex-v19.9.tar.gz &&
+  cd Alopex-v19.9
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.

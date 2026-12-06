@@ -75,6 +75,7 @@ from .io import (
     atomic_write_json,
     canonical_json_bytes,
     iter_tree_files,
+    output_file_state,
     sha256_bytes,
     sha256_file,
     stable_file_identity,
@@ -1691,11 +1692,6 @@ def _staged_file_state(observed: os.stat_result, *, include_ctime: bool = False)
     if include_ctime:
         state["ctime_ns"] = observed.st_ctime_ns
     return state
-
-
-def output_file_state(observed: os.stat_result) -> tuple[int, ...]:
-    """Recheck one previously validated regular file for delivery or downstream use."""
-    return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns
 
 
 def _output_state_digest(record: Mapping[str, object], state: tuple[int, ...]) -> str:

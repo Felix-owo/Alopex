@@ -1,6 +1,29 @@
 use super::*;
-use needletail::parse_fastx_file;
+use flate2::read::MultiGzDecoder;
+use needletail::{parser::FastqReader, FastxReader};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(super) struct FastqSource {
+    pub path: PathBuf,
+    size_bytes: u64,
+    mtime_ns: i64,
+}
+
+impl FastqSource {
+    fn read(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
+        let stat = path.metadata()?;
+        let time = i128::from(stat.mtime()) * 1_000_000_000 + i128::from(stat.mtime_nsec());
+        Ok(Self { path, size_bytes: stat.len(), mtime_ns: time.try_into()? })
+    }
+}
+
+pub(super) fn fastq_sources(r1: &[PathBuf], r2: &[PathBuf]) -> Result<Vec<(FastqSource, FastqSource)>> {
+    r1.iter().zip(r2).map(|(a, b)| Ok((FastqSource::read(a)?, FastqSource::read(b)?))).collect()
+}
 
 pub(super) fn write_fastq_record(
     output: &mut Vec<u8>,
@@ -124,11 +147,19 @@ fn parse_read_id(id: &[u8]) -> Result<ReadId<'_>> {
     Ok(ReadId { name, mate, barcode, sample_index })
 }
 
-pub(super) fn validate_paired_read_ids(r1_id: &[u8], r2_id: &[u8]) -> Result<()> {
+pub(super) fn validate_paired_read_ids(r1_id: &[u8], r2_id: &[u8], droplet: bool) -> Result<()> {
     let r1 = parse_read_id(r1_id)?;
     let r2 = parse_read_id(r2_id)?;
-    if r1.name != r2.name || r1.barcode != r2.barcode
-        || r1.mate == Some(b'2') || r2.mate == Some(b'1') {
+    // Droplet replay emits stem:CB17 for either position of the optional mate marker.
+    let same_annotation = |stem: &[u8], cb: &[u8], name: &[u8]| {
+        name.strip_prefix(stem).and_then(|suffix| suffix.strip_prefix(b":")) == Some(cb)
+    };
+    let same_name = match (r1.barcode, r2.barcode) {
+        (Some(cb), None) if droplet => same_annotation(r1.name, cb, r2.name),
+        (None, Some(cb)) if droplet => same_annotation(r2.name, cb, r1.name),
+        (a, b) => r1.name == r2.name && a == b,
+    };
+    if !same_name || r1.mate == Some(b'2') || r2.mate == Some(b'1') {
         anyhow::bail!(
             "Paired-end read-ID mismatch: R1 '{}' does not match R2 '{}' after normalization",
             String::from_utf8_lossy(r1_id),
@@ -157,6 +188,20 @@ pub(super) fn validate_fastq_quality(seq: &[u8], qual: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn fastq_records<R: Read + Send>(decoded: R) -> Result<impl FastxReader> {
+    let mut input = BufReader::new(decoded);
+    match input.fill_buf()?.first() {
+        None | Some(b'@') => (),
+        Some(b'>') => anyhow::bail!("FASTA input is missing quality scores; expected FASTQ"),
+        _ => anyhow::bail!("Expected a FASTQ header beginning with @"),
+    }
+    Ok(FastqReader::new(input))
+}
+
+pub(super) fn open_gzip_fastq(path: &Path) -> Result<impl FastxReader> {
+    fastq_records(MultiGzDecoder::new(std::fs::File::open(path)?))
+}
+
 pub(super) fn read_fastq_pairs(
     r1_paths: &[PathBuf],
     r2_paths: &[PathBuf],
@@ -164,7 +209,7 @@ pub(super) fn read_fastq_pairs(
     rx_input_recycle: &Receiver<InputChunk>,
     rx_acc_recycle: &Receiver<AccumulationBuffer>,
     tx_work: &Sender<WorkChunk>,
-) -> Result<u64> {
+) -> Result<Vec<u64>> {
     if r1_paths.is_empty() || r1_paths.len() != r2_paths.len() {
         anyhow::bail!(
             "FASTQ lane list mismatch: R1={} R2={}",
@@ -180,6 +225,7 @@ pub(super) fn read_fastq_pairs(
         .recv()
         .context("Accumulation buffer pool closed before reading started")?;
     let mut total = 0u64;
+    let mut source_read_pairs = Vec::with_capacity(r1_paths.len());
     let mut chunk_id = 0u64;
     let start_time = Instant::now();
 
@@ -192,9 +238,9 @@ pub(super) fn read_fastq_pairs(
             r2_path.display()
         );
         let mut ordinal = 0u64;
-        let mut reader1 = parse_fastx_file(r1_path)
+        let mut reader1 = open_gzip_fastq(r1_path)
             .with_context(|| format!("R1 open failed: {}", r1_path.display()))?;
-        let mut reader2 = parse_fastx_file(r2_path)
+        let mut reader2 = open_gzip_fastq(r2_path)
             .with_context(|| format!("R2 open failed: {}", r2_path.display()))?;
 
         loop {
@@ -206,7 +252,7 @@ pub(super) fn read_fastq_pairs(
                     let r2 = r2_result.with_context(|| {
                         format!("Error reading R2 record from {}", r2_path.display())
                     })?;
-                    validate_paired_read_ids(r1.id(), r2.id())?;
+                    validate_paired_read_ids(r1.id(), r2.id(), false)?;
                     let r1_seq = r1.seq();
                     let is_usable = r1_seq.as_ref().len() >= MIN_R1_LEN;
                     let r2_seq = r2.seq();
@@ -271,6 +317,7 @@ pub(super) fn read_fastq_pairs(
                 }
             }
         }
+        source_read_pairs.push(ordinal);
     }
 
     if current_chunk.count > 0 {
@@ -284,5 +331,5 @@ pub(super) fn read_fastq_pairs(
         total,
         r1_paths.len()
     );
-    Ok(total)
+    Ok(source_read_pairs)
 }

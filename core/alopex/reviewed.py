@@ -36,10 +36,7 @@ def export_reviewed_droplet(primary_report: str, reviewed_cells: str, output: st
     modes = {get_protocol(p).demux_mode: p for p in DD_PROTOCOLS}
     if report["mode"] not in modes:
         raise ValueError("A Droplet primary demux report is required")
-    samples = {r["sample_name"] for r in report["samples"]}
-    if len(samples) != 1:
-        raise ValueError("The primary report must identify one raw library")
-    sample = samples.pop()
+    sample = report["samples"][0]["sample_name"]
     primary_cells = {r["dna_barcode"] for r in report["samples"]}
     design = droplet_design_barcodes()
     barcodes = set()
@@ -60,6 +57,16 @@ def export_reviewed_droplet(primary_report: str, reviewed_cells: str, output: st
     ledger = Path(str(primary) + ".ambiguities.jsonl.gz")
     with gzip.open(ledger, "rt", encoding="utf-8") as stream:
         sources = demux_ledger_sources(stream, ledger, report)
+
+    def check_raw_sources() -> None:
+        for lane in report["input_sources"]:
+            for mate in lane:
+                path = Path(mate["path"])
+                stat = path.stat()
+                if (str(path.resolve()), stat.st_size, stat.st_mtime_ns) != (mate["path"], mate["size_bytes"], mate["mtime_ns"]):
+                    raise ValueError(f"Raw FASTQ changed since primary demultiplexing: {path}")
+
+    check_raw_sources()
     existing = Path(spool).resolve(strict=True) if spool is not None else None
     if existing is not None and dest.resolve().is_relative_to(existing):
         raise ValueError("The reviewed export would be inside the input spool")
@@ -76,7 +83,8 @@ def export_reviewed_droplet(primary_report: str, reviewed_cells: str, output: st
                                 decoder_python=str(PIPELINE_ROOT / "conda/current/bismark/bin/python"))
         manifest = json.loads((staged / "manifest.json").read_bytes())
         if (manifest["version"] != DROPLET_SPOOL_VERSION or manifest["mode"] != report["mode"]
-                or manifest["sources"] != sources or manifest["pairs"] != report["input_read_pairs"]):
+                or manifest["sources"] != report["input_sources"] or manifest["source_read_pairs"] != report["source_read_pairs"]
+                or manifest["pairs"] != report["input_read_pairs"]):
             raise ValueError("Staged pairs disagree with the primary demux library or raw inputs")
         selected = work / "reviewed.csv"
         with selected.open("w", newline="") as stream:
@@ -96,11 +104,12 @@ def export_reviewed_droplet(primary_report: str, reviewed_cells: str, output: st
         counts = _parse_demux_report(json.loads(supplementary.read_bytes()), supplementary,
                                      retention_policy="reviewed_exact_pairs")
         if (any(counts[key] != report[key] for key in
-                ("mode", "input_fastq_pairs", "input_read_pairs", "retention_threshold"))
+                ("mode", "input_sources", "source_read_pairs", "input_read_pairs", "retention_threshold"))
                 or {r["sample_name"] for r in counts["samples"]} != {sample}
                 or {r["dna_barcode"] for r in counts["samples"]} != barcodes):
             raise ValueError("Reviewed replay output disagrees with the requested library or cells")
         written = sum(r["dna_read_count"] for r in counts["samples"] if r["dna_status"] == "Pass")
+        check_raw_sources()
         if [file_identity(path) for path in (primary, review)] != evidence:
             raise ValueError("The primary report or reviewed cell list changed during export")
         receipt = {"sample_name": sample, "protocol": modes[report["mode"]], "raw_pairs": counts["input_read_pairs"],

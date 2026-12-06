@@ -202,6 +202,7 @@ pub(super) fn plate_boundary(
         barcode: if same { id.clone() } else { None },
         exact_priority,
         low_q,
+        r2_conflict: None,
         candidates: hits,
     })
 }

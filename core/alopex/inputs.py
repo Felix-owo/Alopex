@@ -22,7 +22,7 @@ import time
 import uuid
 import warnings
 import zlib
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from itertools import islice
@@ -66,6 +66,7 @@ from .io import (
     _read_json,
     atomic_write_json,
     iter_tree_files,
+    output_file_state,
     render_tsv,
     sha256_bytes,
     stat_if_present,
@@ -1122,12 +1123,12 @@ def verify_demux_binary_revision(binary_path: str | Path, expected_revision: str
         )
 
 
-DEMUX_REPORT_SCHEMA_VERSION = 6
+DEMUX_REPORT_SCHEMA_VERSION = 8
 
 
 _REPORT_FIELDS = {
     "schema_version", "build_version", "source_revision", "mode",
-    "retention_policy", "retention_threshold", "input_fastq_pairs",
+    "retention_policy", "retention_threshold", "input_fastq_pairs", "input_sources", "source_read_pairs",
     "input_read_pairs", "usable_read_pairs", "matched_reads", "read_fates", "samples", "boundary_diagnostics", "plate_well_agreement", "plate_rescue",
 }
 
@@ -1162,6 +1163,8 @@ class DemuxReportSample(TypedDict):
 
 
 class BoundaryDiagnostics(TypedDict):
+    r2_barcode_conflicts: int
+    r2_cut_conflicts: int
     reasons: dict[str, int]
     identified_pairs: int
     exact_barcode_candidates: int
@@ -1172,9 +1175,18 @@ class PlateRescueReport(TypedDict):
     policy: str
     paired: int
     r1_quality: int
+    primary_retrimmed: int
+
+
+class FastqSource(TypedDict):
+    path: str
+    size_bytes: int
+    mtime_ns: int
 
 
 class DemuxReport(TypedDict):
+    input_sources: list[list[FastqSource]]
+    source_read_pairs: list[int]
     plate_rescue: PlateRescueReport | None
     boundary_diagnostics: BoundaryDiagnostics
     plate_well_agreement: dict[str, int] | None
@@ -1198,7 +1210,7 @@ def cell_status(reads: int, threshold: int) -> str:
 
 
 def read_demux_report(path: str | Path) -> DemuxReport:
-    """Load a complete schema 6 report and require all fields explicitly."""
+    """Load the current native report and validate its source and read accounting."""
 
     source = Path(path)
     if not source.is_file():
@@ -1208,6 +1220,12 @@ def read_demux_report(path: str | Path) -> DemuxReport:
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid demux report JSON {source}: {exc}") from exc
     return _parse_demux_report(raw, source)
+
+
+def _validate_source_read_pairs(value: object, lanes: int, total: int, source: Path) -> None:
+    if (not isinstance(value, list) or len(value) != lanes
+            or sum(_integer(n, "source_read_pairs", source) for n in value) != total):
+        raise ValueError(f"Invalid demux source_read_pairs: {source}")
 
 
 def _parse_demux_report(raw: object, source: Path, *, retention_policy: str = "matched_read_pairs") -> DemuxReport:
@@ -1234,6 +1252,18 @@ def _parse_demux_report(raw: object, source: Path, *, retention_policy: str = "m
     }
     if counts["input_fastq_pairs"] < 1:
         raise ValueError(f"input_fastq_pairs must be at least 1: {source}")
+    sources = report["input_sources"]
+    if not isinstance(sources, list) or len(sources) != counts["input_fastq_pairs"]:
+        raise ValueError(f"Invalid demux input_sources: {source}")
+    _validate_source_read_pairs(report["source_read_pairs"], len(sources), counts["input_read_pairs"], source)
+    for lane in sources:
+        if not isinstance(lane, list) or len(lane) != 2:
+            raise ValueError(f"Invalid FASTQ mate pair in input_sources: {source}")
+        for mate in lane:
+            record = _object(mate, set(FastqSource.__annotations__), "input_sources", source)
+            if not Path(_text(record["path"], "input_sources.path", source)).is_absolute() or type(record["mtime_ns"]) is not int:
+                raise ValueError(f"Invalid FASTQ path or modification time in input_sources: {source}")
+            _integer(record["size_bytes"], "input_sources.size_bytes", source)
     fate = _object(report["read_fates"], _FATE_FIELDS, "read_fates", source)
     fates = {key: _integer(fate[key], f"read_fates.{key}", source) for key in _FATE_FIELDS}
     if counts["input_read_pairs"] != sum(fates.values()):
@@ -1244,19 +1274,20 @@ def _parse_demux_report(raw: object, source: Path, *, retention_policy: str = "m
         raise ValueError(f"Demux report matched/read-fate accounting is inconsistent: {source}")
     diag = _object(report["boundary_diagnostics"], set(BoundaryDiagnostics.__annotations__), "boundary_diagnostics", source)
     reasons = diag["reasons"]
-    allowed = ({"fragment_tag_tie", "insert_start_tie", "incomplete_layout"} if mode == "dna-only-dd-met3"
-               else {"cb_position_tie", "umi_position_tie", "insert_start_tie", "incomplete_layout"} if mode in dd_modes
+    allowed = ({"fragment_tag_tie", "incomplete_layout"} if mode == "dna-only-dd-met3"
+               else {"cb_position_tie", "insert_start_tie", "incomplete_layout"} if mode in dd_modes
                else {"all_layouts_one_well", "best_layouts_one_well", "best_layouts_multiple_wells"})
     if not isinstance(reasons, dict) or set(reasons) - allowed:
         raise ValueError(f"Invalid ambiguity reasons for {mode}: {source}")
     total = sum(_integer(v, str(k), source) for k, v in reasons.items())
     if total > fates["ambiguous"] or (mode not in dd_modes and total != fates["ambiguous"]):
         raise ValueError(f"Demux ambiguity accounting is inconsistent: {source}")
-    for k in ("identified_pairs", "exact_barcode_candidates", "low_quality_me_candidates"):
+    for k in ("identified_pairs", "exact_barcode_candidates", "low_quality_me_candidates", "r2_barcode_conflicts", "r2_cut_conflicts"):
         if _integer(diag[k], k, source) > total:
             raise ValueError(f"Demux ambiguity count exceeds candidate pairs: {k} in {source}")
     if mode in dd_modes:
-        if report["plate_well_agreement"] is not None or report["plate_rescue"] is not None:
+        if (report["plate_well_agreement"] is not None or report["plate_rescue"] is not None
+                or any(diag[k] for k in ("r2_barcode_conflicts", "r2_cut_conflicts", "exact_barcode_candidates", "low_quality_me_candidates"))):
             raise ValueError(f"Droplet report contains plate well counts: {source}")
     else:
         agreement = _object(report["plate_well_agreement"], allowed, "plate_well_agreement", source)
@@ -1264,15 +1295,17 @@ def _parse_demux_report(raw: object, source: Path, *, retention_policy: str = "m
         rescue = _object(report["plate_rescue"], set(PlateRescueReport.__annotations__), "plate_rescue", source)
         paired = _integer(rescue["paired"], "plate_rescue.paired", source)
         quality = _integer(rescue["r1_quality"], "plate_rescue.r1_quality", source)
+        retrimmed = _integer(rescue["primary_retrimmed"], "plate_rescue.primary_retrimmed", source)
         if (rescue["policy"] not in ("off", "paired", "balanced")
-                or paired + quality > categories["all_layouts_one_well"] - reasons.get("all_layouts_one_well", 0)
+                or paired + quality + retrimmed > categories["all_layouts_one_well"] - reasons.get("all_layouts_one_well", 0)
                 or (paired and rescue["policy"] == "off") or (quality and rescue["policy"] != "balanced")):
             raise ValueError(f"Demux plate rescue accounting is inconsistent: {source}")
         if (sum(categories.values()) != counts["matched_reads"] + total
                 or any(categories[k] < reasons.get(k, 0) for k in allowed)
                 or categories["best_layouts_multiple_wells"] != reasons.get("best_layouts_multiple_wells", 0)):
             raise ValueError(f"Demux plate well accounting is inconsistent: {source}")
-    if mode not in dd_modes and diag["identified_pairs"] != total - reasons.get("best_layouts_multiple_wells", 0):
+    if mode not in dd_modes and (diag["r2_cut_conflicts"] > diag["identified_pairs"]
+            or diag["identified_pairs"] + diag["r2_barcode_conflicts"] != total - reasons.get("best_layouts_multiple_wells", 0)):
         raise ValueError(f"Demux identified well accounting is inconsistent: {source}")
     samples = report["samples"]
     if not isinstance(samples, list) or not samples:
@@ -1448,7 +1481,7 @@ def _validate_droplet_stage_paths(inputs: Sequence[str | Path], spool: Path,
                 logger.warning("Droplet output namespace probe cleanup failed; preserved %s: %s", probe, cleanup_error)
 
 
-DROPLET_SPOOL_VERSION = 4
+DROPLET_SPOOL_VERSION = 6
 
 
 def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spool: str | Path,
@@ -1485,6 +1518,7 @@ def stage_droplet_reads(r1: Sequence[str | Path], r2: Sequence[str | Path], spoo
             raise ValueError("Droplet stage wrote an unsupported spool format. Rebuild the demultiplexer with Doctor.")
         if plan.get("mode") != get_protocol(protocol).demux_mode or plan["input_fastq_pairs"] != len(r1) or plan["pairs"] != metrics["input_reads"]:
             raise ValueError("Droplet staged pair accounting differs from structure counts")
+        _validate_source_read_pairs(plan.get("source_read_pairs"), len(r1), metrics["input_reads"], staged / "manifest.json")
         metrics["protocol"] = protocol
         metrics["tag_source"] = DD_CONSENSUS[protocol].source
         if protocol == "DD-MET3":
@@ -2139,6 +2173,39 @@ def _validate_cell_status(
         )
 
 
+def _demux_report_fields(report: DemuxReport) -> dict[str, str]:
+    pairs = report["input_read_pairs"]
+    assigned = report["matched_reads"]
+    return {
+        "demux_mode": report["mode"],
+        "demux_report_schema_version": str(report["schema_version"]),
+        "demux_build_version": report["build_version"],
+        "demux_source_revision": report["source_revision"],
+        "retention_policy": report["retention_policy"],
+        "retention_threshold": str(report["retention_threshold"]),
+        "input_fastq_pairs": str(report["input_fastq_pairs"]),
+        "input_read_pairs": str(pairs),
+        "usable_read_pairs": str(report["usable_read_pairs"]),
+        "matched_reads": str(assigned),
+        "unmatched_reads": str(report["read_fates"]["unmatched"]),
+        "ambiguous_reads": str(report["read_fates"]["ambiguous"]),
+        "short_reads": str(report["read_fates"]["short"]),
+        "unassigned_rate": f"{(pairs - assigned) / pairs if pairs else 0.0:.6f}",
+    }
+
+
+def _demux_cell_fields(sample: DemuxReportSample) -> dict[str, str]:
+    return {
+        "demux_sample": sample["cell_sample_id"],
+        "project_sample_id": sample["sample_name"],
+        "plate_id": sample["plate_id"],
+        "cell_order": sample["cell_order"],
+        "dna_barcode": sample["dna_barcode"],
+        "dna_reads": str(sample["dna_read_count"]),
+        "dna_status": sample["dna_status"],
+    }
+
+
 def write_demux_manifest(
     report: DemuxReport,
     out_tsv: str,
@@ -2150,15 +2217,11 @@ def write_demux_manifest(
     cell_manifest_path: str,
 ) -> None:
     """Convert the Rust report to the canonical checkpoint manifest."""
-    rep = report
-    report_schema = rep["schema_version"]
-    report_project_ids = {sample["sample_name"] for sample in rep["samples"]}
-    project_sample_id_for_report = next(iter(report_project_ids))
     validate_demux_report_against_cell_manifest(
-        rep, cell_manifest_path, project_sample_id_for_report
+        report, cell_manifest_path, report["samples"][0]["sample_name"]
     )
 
-    demux_mode = rep["mode"]
+    demux_mode = report["mode"]
     policy = get_protocol(pipeline_mode)
     route = get_raw_route(route_id, policy.name)
     if demux_mode != route.demux_mode:
@@ -2175,83 +2238,24 @@ def write_demux_manifest(
         )
     if SAMPLE_ID_RE.fullmatch(str(raw_sample)) is None:
         raise ValueError(f"raw_sample has an invalid identity: {raw_sample!r}")
-    input_fastq_pairs = rep["input_fastq_pairs"]
-    input_pairs = rep["input_read_pairs"]
-    usable_pairs = rep["usable_read_pairs"]
-    matched_reads = rep["matched_reads"]
-    fate = rep["read_fates"]
-    unmatched_reads = fate["unmatched"]
-    ambiguous_reads = fate["ambiguous"]
-    short_reads = fate["short"]
-    unassigned_reads = max(input_pairs - matched_reads, 0)
-    unmatched_rate = (unassigned_reads / input_pairs) if input_pairs else 0.0
-
-    rows: list[dict[str, object]] = []
-    for sample in rep["samples"]:
-        project_sample_id = sample["sample_name"]
-        plate_id = sample["plate_id"]
+    shared = {
+        **_demux_report_fields(report),
+        "raw_sample": raw_sample,
+        "pipeline_mode": policy.name,
+        "route_id": route.route_id,
+        "downstream_dna": "true" if route.downstream_dna else "false",
+        "high_cph_role": route.high_cph_role,
+    }
+    rows = []
+    for sample in report["samples"]:
         cell_sample_id = sample["cell_sample_id"]
-        dna_bc = sample["dna_barcode"]
         dna_dir = Path(dna_out_dir) / cell_sample_id
-        rows.append(
-            {
-                "demux_sample": cell_sample_id,
-                "project_sample_id": project_sample_id,
-                "raw_sample": raw_sample,
-                "pipeline_mode": policy.name,
-                "route_id": route.route_id,
-                "demux_mode": demux_mode,
-                "downstream_dna": "true" if route.downstream_dna else "false",
-                "demux_report_schema_version": report_schema,
-                "demux_build_version": rep["build_version"],
-                "demux_source_revision": rep["source_revision"],
-                "retention_policy": rep["retention_policy"],
-                "retention_threshold": rep["retention_threshold"],
-                "high_cph_role": route.high_cph_role,
-                "plate_id": plate_id,
-                "cell_order": sample["cell_order"],
-                "dna_barcode": dna_bc,
-                "dna_reads": sample["dna_read_count"],
-                "input_fastq_pairs": input_fastq_pairs,
-                "input_read_pairs": input_pairs,
-                "usable_read_pairs": usable_pairs,
-                "matched_reads": matched_reads,
-                "unmatched_reads": unmatched_reads,
-                "ambiguous_reads": ambiguous_reads,
-                "short_reads": short_reads,
-                "unassigned_rate": f"{unmatched_rate:.6f}",
-                "dna_r1": str(dna_dir / f"{cell_sample_id}_R1.fastq.gz"),
-                "dna_r2": str(dna_dir / f"{cell_sample_id}_R2.fastq.gz"),
-                "dna_status": sample["dna_status"],
-            }
-        )
-
-    summary = {field: "" for field in DEMUX_MANIFEST_FIELDS}
-    summary.update(
-        {
-            "demux_sample": "__SUMMARY__",
-            "raw_sample": raw_sample,
-            "pipeline_mode": policy.name,
-            "route_id": route.route_id,
-            "demux_mode": demux_mode,
-            "downstream_dna": "true" if route.downstream_dna else "false",
-            "demux_report_schema_version": report_schema,
-            "demux_build_version": rep["build_version"],
-            "demux_source_revision": rep["source_revision"],
-            "retention_policy": rep["retention_policy"],
-            "retention_threshold": rep["retention_threshold"],
-            "high_cph_role": route.high_cph_role,
-            "input_fastq_pairs": input_fastq_pairs,
-            "input_read_pairs": input_pairs,
-            "usable_read_pairs": usable_pairs,
-            "matched_reads": matched_reads,
-            "unmatched_reads": unmatched_reads,
-            "ambiguous_reads": ambiguous_reads,
-            "short_reads": short_reads,
-            "unassigned_rate": f"{unmatched_rate:.6f}",
-        }
-    )
-    rows.append(summary)
+        rows.append({
+            **shared, **_demux_cell_fields(sample),
+            "dna_r1": str(dna_dir / f"{cell_sample_id}_R1.fastq.gz"),
+            "dna_r2": str(dna_dir / f"{cell_sample_id}_R2.fastq.gz"),
+        })
+    rows.append({**dict.fromkeys(DEMUX_MANIFEST_FIELDS, ""), **shared, "demux_sample": "__SUMMARY__"})
     write_tsv_atomic(out_tsv, rows, DEMUX_MANIFEST_FIELDS)
     read_demux_manifest(out_tsv)
 
@@ -2464,13 +2468,13 @@ def write_run_metadata(
     )
 
 
-DEMUX_COMPLETION_SCHEMA = 2
+DEMUX_COMPLETION_SCHEMA = 3
 
 
-_CONTENT_VERIFIED_KEYS = ("manifest", "initial_cell_manifest", "ambiguities")
+_CONTENT_VERIFIED_KEYS = ("manifest", "initial_cell_manifest", "ambiguities", "report")
 
 
-_EXISTENCE_KEYS = ("report", "multiqc")
+_EXISTENCE_KEYS = ("multiqc",)
 
 
 def _cell_set_digest(cell_ids: list[str]) -> str:
@@ -2565,7 +2569,7 @@ def _load_committed_completion(
         raise ValueError(f"Demux completion manifest root must be an object: {completion_file}")
     if (_integer(value.get("schema_version"), "schema_version", completion_file) != DEMUX_COMPLETION_SCHEMA
             or value.get("status") != "committed"):
-        raise ValueError(f"Demux generation is not a committed schema-2 generation: {completion_file}")
+        raise ValueError(f"Expected committed demux schema_version {DEMUX_COMPLETION_SCHEMA}: {completion_file}")
     _integer(value.get("cell_count"), "cell_count", completion_file)
     generation = _text(value.get("generation_id"), "generation_id", completion_file)
     if re.fullmatch(r"[0-9a-f]{32}", generation) is None:
@@ -2603,18 +2607,131 @@ def _load_committed_completion(
 
 def demux_ledger_sources(stream: TextIO, path: Path, report: DemuxReport) -> list[list[str]]:
     header = json.loads(stream.readline())
-    sources = header["sources"]
-    if (header["schema_version"] != 1 or header["mode"] != report["mode"]
-            or not isinstance(sources, list) or len(sources) != report["input_fastq_pairs"]
-            or any(not isinstance(pair, list) or len(pair) != 2 or
-                   any(not isinstance(p, str) or not Path(p).is_absolute() for p in pair) for pair in sources)):
+    if (header["schema_version"] != 3 or header["mode"] != report["mode"]
+            or header["sources"] != report["input_sources"]):
         raise ValueError(f"Invalid ambiguity ledger sources: {path}")
-    return sources
+    return [[mate["path"] for mate in lane] for lane in report["input_sources"]]
+
+
+def _check_droplet_boundary(
+    row: dict, met3: bool, lookup: Callable[[str], tuple[str | None, str]], path: Path,
+) -> None:
+    candidates = row["candidates"]
+    for candidate in candidates:
+        anchor = _integer(candidate.get("anchor_start"), "candidate.anchor_start", path)
+        cut = _integer(candidate.get("insert_start"), "candidate.insert_start", path)
+        tag_start = _integer(candidate.get("tag_start"), "candidate.tag_start", path)
+        cb_start = candidate.get("barcode_start")
+        if cb_start is not None:
+            _integer(cb_start, "candidate.barcode_start", path)
+        expected_cb_start = 0 if met3 else (anchor - 29 if anchor >= 29 else None)
+        if (cb_start != expected_cb_start or tag_start != (cut if met3 else anchor - 12)
+                or type(candidate.get("complete")) is not bool):
+            raise ValueError(f"Invalid Droplet barcode or tag layout at {row['source']}/{row['pair']}: {path}")
+    first = candidates[0]
+    observed = first.get("barcode")
+    stable = observed is not None and all(
+        (c.get("barcode"), c.get("barcode_start")) == (observed, first["barcode_start"])
+        for c in candidates
+    )
+    complete = all(c["complete"] for c in candidates)
+    if not complete:
+        reason = "incomplete_layout"
+    elif met3:
+        reason = "fragment_tag_tie"
+    else:
+        reason = "insert_start_tie" if stable else "cb_position_tie"
+    barcode = method = None
+    if stable and (met3 or complete):
+        if not isinstance(observed, str) or re.fullmatch(r"[ACGT]{17}", observed) is None:
+            raise ValueError(f"Invalid observed Droplet barcode: {path}")
+        barcode, method = lookup(observed)
+    if (row["reason"] != reason or row["barcode"] != barcode or row.get("r2_conflict") is not None
+            or any(c.get("barcode_match") != method for c in candidates)):
+        raise ValueError(f"Droplet ambiguity disagrees with its barcode layouts at {row['source']}/{row['pair']}: {path}")
+
+
+def _check_plate_boundary(row: dict, cells: dict[str, str], path: Path) -> str | None:
+    barcode, cell, candidates = row["barcode"], row["cell"], row["candidates"]
+    reason, conflict = row["reason"], row.get("r2_conflict")
+    if any(type(c.get("edits")) is not int or not 0 <= c["edits"] <= 3
+           or not isinstance(c.get("barcode"), str) or c["barcode"] not in cells for c in candidates):
+        raise ValueError(f"Invalid plate ambiguity candidate at {row['source']}/{row['pair']}: {path}")
+    best = min(c["edits"] for c in candidates)
+    best_layouts = [c for c in candidates if c["edits"] == best]
+    best_codes = {c["barcode"] for c in best_layouts}
+    expected_code = next(iter(best_codes)) if len(best_codes) == 1 else None
+    expected_reason = ("best_layouts_multiple_wells" if expected_code is None else
+                       "all_layouts_one_well" if all(c["barcode"] == expected_code for c in candidates)
+                       else "best_layouts_one_well")
+    # A foreign R2 barcode removes the R1 identity. A cut conflict retains the well.
+    if reason != expected_reason or ((barcode is not None or conflict is None) and barcode != expected_code):
+        raise ValueError(f"Plate ambiguity disagrees with its candidate wells at {row['source']}/{row['pair']}: {path}")
+    if conflict is not None:
+        cut_conflict = cell is not None
+        fields = {"barcode", "me_start"}
+        alternatives = cut_conflict and isinstance(conflict, dict) and "alternative_insert_starts" in conflict
+        if cut_conflict:
+            fields.add("alternative_insert_starts" if alternatives else "insert_start")
+        witness = _object(conflict, fields, "r2_conflict", path)
+        me_start = _integer(witness["me_start"], "r2_conflict.me_start", path)
+        if len(best_codes) != 1:
+            raise ValueError(f"Invalid conflicting R2 barcode: {path}")
+        if cut_conflict:
+            if alternatives:
+                values = witness["alternative_insert_starts"]
+                if not isinstance(values, list) or not 2 <= len(values) <= 29:
+                    raise ValueError(f"Invalid conflicting R2 cut alternatives: {path}")
+                cuts = [_integer(v, "r2_conflict.alternative_insert_starts", path) for v in values]
+                if cuts != sorted(set(cuts)) or witness["barcode"] != barcode:
+                    raise ValueError(f"Invalid conflicting R2 cut alternatives: {path}")
+            else:
+                cuts = [_integer(witness["insert_start"], "r2_conflict.insert_start", path)]
+            primary_cuts = {_integer(c["insert_start"], "candidate.insert_start", path) for c in best_layouts}
+            if (witness["barcode"] not in (None, barcode) or barcode not in best_codes or me_start < 44
+                    or len(primary_cuts) != 1 or not primary_cuts.isdisjoint(cuts)):
+                raise ValueError(f"Invalid conflicting R2 cut: {path}")
+            # The R1 layouts record the barcode end and ME start on this same read.
+            spacers = set()
+            for layout in best_layouts:
+                match = layout.get("barcode_match")
+                if match not in ("exact", "substitution", "suffix"):
+                    raise ValueError(f"Invalid conflicting R2 cut barcode layout: {path}")
+                observed_length = len(barcode) - int(match == "suffix")
+                barcode_start = _integer(layout.get("barcode_start"), "candidate.barcode_start", path)
+                anchor = _integer(layout.get("anchor_start"), "candidate.anchor_start", path)
+                spacers.add(anchor - barcode_start - observed_length)
+            if len(spacers) != 1:
+                raise ValueError(f"Inconsistent spacer for conflicting R2 cut: {path}")
+            spacer = spacers.pop()
+            placements = primary_cuts.union(cuts)
+            if not 0 <= spacer <= 20 or not all(26 <= cut - spacer <= 54 for cut in placements):
+                raise ValueError(f"Invalid conflicting R2 cut window: {path}")
+            return "r2_cut_conflicts"
+        if witness["barcode"] not in cells or witness["barcode"] in best_codes:
+            raise ValueError(f"Invalid conflicting R2 barcode: {path}")
+        return "r2_barcode_conflicts"
+    return None
 
 
 def _check_boundary_rows(path: Path, report: DemuxReport) -> None:
     cells = {r["dna_barcode"]: r["cell_sample_id"] for r in report["samples"]}
-    totals = {"identified_pairs": 0, "exact_barcode_candidates": 0, "low_quality_me_candidates": 0}
+    droplet = report["plate_well_agreement"] is None
+
+    @lru_cache(maxsize=4096)
+    def droplet_match(observed: str) -> tuple[str | None, str]:
+        if observed in cells:
+            return observed, "exact"
+        if report["retention_policy"] == "reviewed_exact_pairs" or observed in droplet_design_barcodes():
+            return None, "uncalled"
+        matches = [neighbor for i, base in enumerate(observed) for alt in "AGT" if alt != base
+                   if (neighbor := observed[:i] + alt + observed[i + 1:]) in cells]
+        if len(matches) == 1:
+            return matches[0], "unique_h1"
+        return None, "multiple_called" if matches else "uncalled"
+
+    totals = dict.fromkeys(("identified_pairs", "exact_barcode_candidates", "low_quality_me_candidates",
+                            "r2_barcode_conflicts", "r2_cut_conflicts"), 0)
     reasons: dict[str, int] = {}
     previous = (0, 0)
     with gzip.open(path, "rt", encoding="utf-8") as stream:
@@ -2622,14 +2739,22 @@ def _check_boundary_rows(path: Path, report: DemuxReport) -> None:
         for line in stream:
             row = json.loads(line)
             source, pair = (_integer(row[k], k, path) for k in ("source", "pair"))
-            if not (0 < source <= len(sources) and pair > 0 and (source, pair) > previous):
+            if not (0 < source <= len(sources) and 0 < pair <= report["source_read_pairs"][source - 1]
+                    and (source, pair) > previous):
                 raise ValueError(f"Invalid ambiguity source order: {path}")
             previous = (source, pair)
             barcode, cell = row["barcode"], row["cell"]
+            conflict = row.get("r2_conflict")
+            candidates = row["candidates"]
             if ((barcode is None) != (cell is None) or (barcode is not None and cells.get(barcode) != cell)
-                    or not isinstance(row["candidates"], list) or len(row["candidates"]) < 2):
+                    or not isinstance(candidates, list) or len(candidates) < (1 if conflict is not None else 2)
+                    or any(not isinstance(c, dict) for c in candidates)):
                 raise ValueError(f"Invalid ambiguity cell or candidate layouts: {path}")
             reason = row["reason"]
+            if droplet:
+                _check_droplet_boundary(row, report["mode"] == "dna-only-dd-met3", droplet_match, path)
+            elif key := _check_plate_boundary(row, cells, path):
+                totals[key] += 1
             reasons[reason] = reasons.get(reason, 0) + 1
             totals["identified_pairs"] += int(cell is not None)
             for field, key in (("exact_priority", "exact_barcode_candidates"), ("low_q", "low_quality_me_candidates")):
@@ -2652,14 +2777,25 @@ def write_demux_completion(
     cell_manifest_path: str,
 ) -> None:
     """Write the commit boundary for one complete published demux generation."""
+    boundary_path = Path(str(report_path) + ".ambiguities.jsonl.gz")
+    members = (manifest_path, report_path, boundary_path, cell_manifest_path, mqc_path)
+    before = [output_file_state(Path(path).stat()) for path in members]
     rows = read_demux_manifest(manifest_path)
     validate_demux_manifest_against_cell_manifest(
         manifest_path, cell_manifest_path, project_sample_id, rows=rows
     )
     _validate_committed_fastqs(rows, Path(dna_dir))
     cell_ids = [row["demux_sample"] for row in rows if row["demux_sample"] != "__SUMMARY__"]
-    boundary_path = Path(str(report_path) + ".ambiguities.jsonl.gz")
     report = read_demux_report(report_path)
+    if any(rows[-1][key] != value for key, value in _demux_report_fields(report).items()):
+        raise ValueError(f"Demux report and manifest disagree on the library settings or counts: {report_path}")
+    samples = {sample["cell_sample_id"]: sample for sample in report["samples"]}
+    if set(samples) != set(cell_ids):
+        raise ValueError(f"Demux report and manifest identify different cells: {report_path}")
+    for row in rows[:-1]:
+        cell = row["demux_sample"]
+        if any(row[key] != value for key, value in _demux_cell_fields(samples[cell]).items()):
+            raise ValueError(f"Demux report and manifest disagree for cell {cell}: {report_path}")
     _check_boundary_rows(boundary_path, report)
     completion: DemuxCompletion = {
         "schema_version": DEMUX_COMPLETION_SCHEMA,
@@ -2676,8 +2812,10 @@ def write_demux_completion(
         "initial_cell_manifest": file_identity(cell_manifest_path),
         "dna_dir": str(Path(dna_dir).resolve()),
     }
-    output = Path(out_json)
-    atomic_write_json(output, completion)
+    for path, original in zip(members, before, strict=True):
+        if output_file_state(Path(path).stat()) != original:
+            raise ValueError(f"Demux file changed while validating completion: {path}")
+    atomic_write_json(Path(out_json), completion)
 
 
 def validate_demux_completion(
@@ -2885,7 +3023,10 @@ def write_demux_mqc(
     }
     if rescue := rep["plate_rescue"]:
         summary.update(Plate_Rescue_Policy=rescue["policy"], R2_Confirmed_Pairs=rescue["paired"],
-                       R1_Quality_Rescued_Pairs=rescue["r1_quality"])
+                       R1_Quality_Rescued_Pairs=rescue["r1_quality"],
+                       R2_Retrimmed_Primary_Pairs=rescue["primary_retrimmed"],
+                       Conflicting_R2_Barcode_Pairs=rep["boundary_diagnostics"]["r2_barcode_conflicts"],
+                       Conflicting_R2_Cut_Pairs=rep["boundary_diagnostics"]["r2_cut_conflicts"])
     if pipeline_mode in DD_PROTOCOLS:
         calling = _read_json(Path(calling_metrics), "Droplet calling")
         structure = _read_json(Path(structure_metrics), "Droplet structure")

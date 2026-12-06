@@ -257,18 +257,15 @@ pub(super) fn diagnose(
             .iter()
             .all(|c| (c.barcode_start, &c.barcode) == (first.barcode_start, &first.barcode));
     let complete = candidates.iter().all(|c| c.complete);
-    let same_tag = candidates
-        .iter()
-        .all(|c| (c.tag_start, &c.tag) == (first.tag_start, &first.tag));
     let reason = if !complete {
         "incomplete_layout"
+    } else if met3 {
+        // B17 has a fixed origin. Distinct tied ends move the insert-derived fragment tag.
+        "fragment_tag_tie"
     } else if !same_cb {
         "cb_position_tie"
-    } else if !same_tag && met3 {
-        "fragment_tag_tie"
-    } else if !same_tag {
-        "umi_position_tie"
     } else {
+        // With the same complete MET5 prefix, both the CB and adjacent UMI coordinates agree.
         "insert_start_tie"
     };
     let mut barcode = None;
@@ -296,6 +293,7 @@ pub(super) fn diagnose(
         candidates,
         exact_priority: false,
         low_q: false,
+        r2_conflict: None,
     })
 }
 

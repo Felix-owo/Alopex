@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::FileExt;
 
-pub(super) const SPOOL_VERSION: u32 = 4;
+pub(super) const SPOOL_VERSION: u32 = 6;
 
 #[derive(Serialize, serde::Deserialize, Clone)]
 pub(super) struct Segment {
@@ -32,7 +32,8 @@ pub(super) struct Manifest {
     pub(super) blocks: u64,
     pub(super) pairs: u64,
     pub(super) input_fastq_pairs: usize,
-    pub(super) sources: Vec<(PathBuf, PathBuf)>,
+    pub(super) source_read_pairs: Vec<u64>,
+    pub(super) sources: Vec<(FastqSource, FastqSource)>,
 }
 pub(super) fn shard(barcode: &[u8], n: usize) -> usize {
     let mut h = 0xcbf29ce484222325u64;
@@ -149,15 +150,17 @@ pub(super) fn walk(
     Ok(())
 }
 pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
-    let manifest: Manifest = serde_json::from_slice(&std::fs::read(spool.join("manifest.json"))?)?;
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(spool.join("manifest.json"))?)
+        .context("invalid spool manifest; restage the original paired FASTQs")?;
     anyhow::ensure!(manifest.version == SPOOL_VERSION, "unsupported spool format; restage the original paired FASTQs");
     anyhow::ensure!(manifest.shards > 0 && manifest.shards < usize::MAX, "spool has no shards");
     anyhow::ensure!(
-        manifest.sources.len() == manifest.input_fastq_pairs,
+        manifest.sources.len() == manifest.input_fastq_pairs
+            && manifest.source_read_pairs.len() == manifest.sources.len(),
         "invalid spool sources"
     );
     let mut last_source = 0;
-    let mut next_pair = 1u64;
+    let mut source_counts = vec![0u64; manifest.sources.len()];
     let mut out = Vec::new();
     let mut total = 0u64;
     for line in BufReader::new(File::open(spool.join("index.jsonl"))?).lines() {
@@ -173,17 +176,13 @@ pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
                 && block.source <= manifest.sources.len(),
             "invalid spool source lane"
         );
-        if last_source != block.source {
-            next_pair = 1;
-            last_source = block.source;
-        }
+        last_source = block.source;
+        let seen = &mut source_counts[block.source - 1];
         anyhow::ensure!(
-            block.first_pair == next_pair,
+            block.first_pair.checked_sub(1) == Some(*seen),
             "nonconsecutive spool source ordinals"
         );
-        next_pair = next_pair
-            .checked_add(block.pairs)
-            .context("source pair overflow")?;
+        *seen = seen.checked_add(block.pairs).context("source pair overflow")?;
         total = total.checked_add(block.pairs).context("spool pair count overflow")?;
         let rejected = block.base_short.checked_add(block.base_unmatched)
             .and_then(|n| n.checked_add(block.base_ambiguous));
@@ -197,6 +196,7 @@ pub(super) fn blocks(spool: &Path) -> Result<(Manifest, Vec<Block>)> {
         out.len() as u64 == manifest.blocks && total == manifest.pairs,
         "invalid spool totals"
     );
+    anyhow::ensure!(source_counts == manifest.source_read_pairs, "spool source pair counts disagree with staging");
     for shard in 0..=manifest.shards {
         let mut offset = 0u64;
         for block in &out {

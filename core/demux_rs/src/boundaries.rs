@@ -21,12 +21,30 @@ pub(super) struct Candidate {
 }
 
 #[derive(Serialize)]
+pub(super) struct MateConflict {
+    pub barcode: Option<String>,
+    pub me_start: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_start: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alternative_insert_starts: Option<Vec<usize>>,
+}
+
+impl MateConflict {
+    pub fn is_cut(&self) -> bool {
+        self.insert_start.is_some() || self.alternative_insert_starts.is_some()
+    }
+}
+
+#[derive(Serialize)]
 pub(super) struct Observation {
     pub reason: &'static str,
     pub barcode: Option<String>,
     pub candidates: Vec<Candidate>,
     pub exact_priority: bool,
     pub low_q: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2_conflict: Option<MateConflict>,
 }
 
 pub(super) struct Row {
@@ -45,6 +63,8 @@ pub(super) struct Summary {
     identified_pairs: u64,
     exact_barcode_candidates: u64,
     low_quality_me_candidates: u64,
+    r2_barcode_conflicts: u64,
+    r2_cut_conflicts: u64,
 }
 
 #[derive(Serialize)]
@@ -78,7 +98,8 @@ pub(super) fn path(report: &Path) -> PathBuf {
 pub(super) struct Ledger {
     directory: PathBuf,
     encoder: Option<GzEncoder<BufWriter<File>>>,
-    previous: Option<(usize, u64)>,
+    last_source: usize,
+    last_pair_by_source: Vec<u64>,
     preserve_backup: bool,
     pub summary: Summary,
 }
@@ -97,7 +118,8 @@ impl Ledger {
         let mut ledger = Self {
             directory,
             encoder: None,
-            previous: None,
+            last_source: 0,
+            last_pair_by_source: vec![0; paths.sources.len()],
             preserve_backup: false,
             summary: Summary::default(),
         };
@@ -105,7 +127,7 @@ impl Ledger {
         let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::fast());
         serde_json::to_writer(
             &mut encoder,
-            &serde_json::json!({"schema_version":1,"sources":paths.sources,"mode":paths.mode.as_str()}),
+            &serde_json::json!({"schema_version":3,"mode":paths.mode.as_str(),"sources":paths.sources}),
         )?;
         encoder.write_all(b"\n")?;
         ledger.encoder = Some(encoder);
@@ -116,6 +138,7 @@ impl Ledger {
         self.summary.matched_all_wells_agree += buffer.matched_all_wells_agree;
         self.summary.rescued.paired += buffer.rescued.paired;
         self.summary.rescued.r1_quality += buffer.rescued.r1_quality;
+        self.summary.rescued.primary_retrimmed += buffer.rescued.primary_retrimmed;
         let encoder = self.encoder.as_mut().context("closed ambiguity ledger")?;
         for Row {
             source,
@@ -126,11 +149,12 @@ impl Ledger {
             anyhow::ensure!(
                 *source > 0
                     && *source <= paths.sources.len()
-                    && *pair > 0
-                    && self.previous.is_none_or(|last| last < (*source, *pair)),
+                    && *source >= self.last_source
+                    && *pair > self.last_pair_by_source[*source - 1],
                 "invalid source order in ambiguity ledger"
             );
-            self.previous = Some((*source, *pair));
+            self.last_source = *source;
+            self.last_pair_by_source[*source - 1] = *pair;
             let cell = observation
                 .barcode
                 .as_deref()
@@ -140,6 +164,10 @@ impl Ledger {
             self.summary.identified_pairs += u64::from(cell.is_some());
             self.summary.exact_barcode_candidates += u64::from(observation.exact_priority);
             self.summary.low_quality_me_candidates += u64::from(observation.low_q);
+            if let Some(conflict) = &observation.r2_conflict {
+                if conflict.is_cut() { self.summary.r2_cut_conflicts += 1; }
+                else { self.summary.r2_barcode_conflicts += 1; }
+            }
             #[derive(Serialize)]
             struct Record<'a> {
                 source: usize,
@@ -168,7 +196,15 @@ impl Ledger {
         rows: &[CellRow],
         stats: &AHashMap<BucketKey, u64>,
         fates: FateCounts,
+        completion: Receiver<Vec<u64>>,
     ) -> Result<()> {
+        let source_read_pairs = completion.recv().context("Demux input processing failed before all sources completed")?;
+        anyhow::ensure!(
+            source_read_pairs.len() == self.last_pair_by_source.len()
+                && source_read_pairs.iter().sum::<u64>() == fates.input_read_pairs()
+                && self.last_pair_by_source.iter().zip(&source_read_pairs).all(|(last, count)| last <= count),
+            "invalid source pair counts or ambiguity ordinal"
+        );
         let mut file = self
             .encoder
             .take()
@@ -182,7 +218,7 @@ impl Ledger {
             "ambiguity accounting mismatch"
         );
         let candidate = self.directory.join("report");
-        super::output::write_report(paths, rows, stats, fates, &self.summary, &candidate)?;
+        super::output::write_report(paths, rows, stats, fates, &self.summary, &source_read_pairs, &candidate)?;
         File::open(&candidate)?.sync_all()?;
         let target = path(&paths.json_report);
         let backup = self.directory.join("previous");

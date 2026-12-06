@@ -224,9 +224,10 @@ pub(crate) fn run(
     let (manifest, blocks) = blocks(spool)?;
     anyhow::ensure!(
         config.mode.is_droplet() && manifest.mode == config.mode.as_str()
-            && manifest.input_fastq_pairs == paths.input_fastq_pairs && manifest.sources == paths.sources,
+            && manifest.sources == paths.sources,
         "replay input mismatch"
     );
+    prepare_output_roots(config, Some(spool), &rows)?;
     let readers = (0..=manifest.shards)
         .map(|shard| File::open(spool.join(format!("{shard:04}.pack"))))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -312,10 +313,12 @@ pub(crate) fn run(
                 );
             }
         }
+        anyhow::ensure!(fastq_sources(&config.r1, &config.r2)? == manifest.sources, "raw FASTQs changed during replay");
         Ok(())
     })();
     drop(tx);
-    let _ = tx_completion.send(processing.is_ok());
+    if processing.is_ok() { let _ = tx_completion.send(manifest.source_read_pairs); }
+    drop(tx_completion);
     let written = join_thread(writer, "replay writer").and_then(|result| result);
     let drained = join_thread(drain, "replay recycle");
     if let (Err(read), Err(write)) = (&processing, &written) {

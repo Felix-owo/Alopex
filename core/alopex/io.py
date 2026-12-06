@@ -118,6 +118,11 @@ def canonical_json_bytes(value: object) -> bytes:
     ).encode("utf-8")
 
 
+def output_file_state(observed: os.stat_result) -> tuple[int, ...]:
+    """Identify the file and detect changes, including equal-size replacements with a restored mtime."""
+    return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns
+
+
 def stable_file_identity(
     path: str | Path, *, hash_content: bool = True
 ) -> dict[str, object]:
@@ -134,9 +139,7 @@ def stable_file_identity(
         identity["sha256"] = sha256_file(source)
         after = source.stat()
         # An equal-length replacement can keep its mtime. Inode and ctime prevent binding an earlier digest to a new file.
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns,
-        ):
+        if output_file_state(before) != output_file_state(after):
             raise RuntimeError(f"file changed while recording identity: {source}")
     return identity
 
