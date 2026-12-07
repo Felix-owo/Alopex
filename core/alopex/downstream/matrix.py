@@ -59,7 +59,7 @@ class CSRReader:
                     or int(self.indptr[-1]) != len(data)):
                 raise ValueError("Invalid CSR pointers")
             self.uns = {key: read_elem(self.handle["uns"][key]) for key in
-                        ("cpg_coordinate_base", "source_cpg_representation", "cpg_interval_convention", "qc_filter_parameters")
+                        ("cpg_coordinate_base", "source_cpg_representation", "cpg_interval_convention")
                         if key in self.handle["uns"]}
         except BaseException:
             self.close()
@@ -457,12 +457,8 @@ def single_cpg_row(reader, row, index, n_vars):
                              shape=(1, n_vars), dtype=np.float32)
 
 
-def update_obs(path, obs, uns=None):
-    """Update standard obs metadata only. The caller must hold the lock and invalidate the completion identity first."""
+def update_obs(path, obs):
+    """Write the final obs metadata into the staged matrix before publication."""
     with h5py.File(path, "r+") as handle:
         del handle["obs"]
         write_elem(handle, "obs", obs)
-        for key, value in (uns or {}).items():
-            if key in handle["uns"]:
-                del handle["uns"][key]
-            write_elem(handle["uns"], key, value)

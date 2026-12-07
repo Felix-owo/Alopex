@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.9.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.9 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.9), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.10.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.10 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.10), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.9.tar.gz &&
-  cd Alopex-v19.9
+  tar -xzf Alopex-v19.10.tar.gz &&
+  cd Alopex-v19.10
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.
@@ -211,11 +211,11 @@ cp -i "$ALOPEX/downstream/only_quality_checking_alopex.ipynb" \
   "$ALOPEX/downstream/generate_single_cpg_alopex.ipynb" 06_downstream/
 ```
 
-Open the notebooks from `06_downstream/` after `03_results/run_manifest.json` reports `"status": "complete"`. The notebooks use the published cell manifest, CpG files, and the reference `.fai` recorded in the delivery.
+Open the notebooks from `06_downstream/` after `03_results/run_manifest.json` reports `"status": "complete"`. The notebooks use the published cell manifest, CpG files, and the reference `.fai` recorded in the delivery. The first code cell configures pandas to display all table columns.
 
 ### Calculate cell QC
 
-Run All in the [Alopex QC Notebook](downstream/DNA_QC_Visualization.ipynb) with the `Alopex QC` kernel from Doctor's notebook environment. It writes the standard QC tables and displays QC plots and TSS profiles. It runs independently of MethylTree.
+Run All in the [Alopex QC Notebook](downstream/DNA_QC_Visualization.ipynb) with the `Alopex QC` kernel from Doctor's notebook environment. It writes the standard QC tables and displays QC plots and TSS profiles. Apply your own cell selection criteria to the measured values in `df_qc`. The notebook runs independently of MethylTree.
 
 `GENERATE_ADATA = False` is the default. Set it to `True` in the QC execution cell to also write `06_downstream/SingleCpG_Adata.h5ad`.
 

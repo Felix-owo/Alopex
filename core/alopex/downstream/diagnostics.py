@@ -1,4 +1,4 @@
-"""Chromosome counts, TSS profiles, and per-cell filtering explanations. Preserve cell membership and missing values."""
+"""Chromosome counts and TSS profiles that preserve cell membership and missing values."""
 from __future__ import annotations
 
 import sys
@@ -10,7 +10,6 @@ from scipy import sparse
 from . import matrix
 
 CHROMOSOME_INFO = "Chromosome_QC_Information.csv"
-FILTER_INFO = "QC_Filter_Reasons.csv"
 
 
 def tss_intervals(path, reference, host_contigs):
@@ -92,33 +91,3 @@ def chromosome_row(reference, offsets, row, sid, classes):
                "chromosome_class": group,
                "observed_sites": hi - lo, "methyl": methyl_total, "unmethyl": depth - methyl_total,
                "coverage": depth, "meth_frac": float(np.mean(methyl / coverage)) if lo < hi else np.nan}
-
-
-def filter_reasons(frame, *, mapping_threshold=None, lambda_max=10.0, puc19_min=90.0,
-                   cpg_min=500000, gini_max=0.5):
-    """Report each historical HQ criterion, flag missing values, and compare observed zeros with the configured threshold."""
-    for value in (lambda_max, puc19_min, cpg_min, gini_max):
-        if not np.isfinite(value):
-            raise ValueError("QC thresholds must be finite")
-    if mapping_threshold is not None and not np.isfinite(mapping_threshold):
-        raise ValueError("Mapping threshold must be finite or None")
-    result = frame[["Sample_ID", "CloneID", "PlateID"]].copy()
-    reasons = [[] for _ in range(len(frame))]
-    criteria = [("Lambda", "Lambda_Meth_CpG_Rate%", lambda_max, "less"),
-                ("pUC19", "pUC19_Meth_CpG_Rate%", puc19_min, "greater"),
-                ("nCG", "Sample_Unique_CpG_Sites", cpg_min, "greater"),
-                ("Gini", "Gini_Index", gini_max, "less")]
-    if mapping_threshold is not None:
-        criteria.append(("Mapping", "Native_Mapping%", mapping_threshold, "greater"))
-    for label, column, threshold, direction in criteria:
-        values = pd.to_numeric(frame[column], errors="raise").to_numpy(dtype=float)
-        known = np.isfinite(values)
-        passed = known & ((values < threshold) if direction == "less" else (values > threshold))
-        result[f"QC_Pass_{label}"] = passed
-        for i in np.flatnonzero(~passed):
-            reasons[i].append(f"{label}_missing" if not known[i] else f"{label}_threshold")
-    result["QC_Mapping_Evaluated"] = mapping_threshold is not None
-    result["QC_Failed_Criteria"] = [len(x) for x in reasons]
-    result["QC_Filter_Reasons"] = [";".join(x) if x else "pass" for x in reasons]
-    result["HQ"] = result.QC_Failed_Criteria.eq(0)
-    return result

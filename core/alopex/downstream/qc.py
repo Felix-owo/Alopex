@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from contextlib import contextmanager
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -49,14 +49,6 @@ from ..runtime import effective_cpu_count
 
 FINAL_MANIFEST = Path("03_results/QC_Results/sample_manifest.tsv")
 MAX_CPG_WORKERS = 8
-
-QC_FILTER_DEFAULTS = {
-    "mapping_threshold": None,
-    "lambda_max": 10.0,
-    "puc19_min": 90.0,
-    "cpg_min": 500000.0,
-    "gini_max": 0.5,
-}
 
 REQUIRED_MANIFEST_FIELDS = {
     "protocol",
@@ -735,9 +727,6 @@ def _add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         help="Generate QC and applicable 1 Mb counts without writing a SingleCpG matrix.",
     )
-    for name, default in QC_FILTER_DEFAULTS.items():
-        parser.add_argument("--" + name.replace("_", "-"), type=float, default=default,
-                            help=f"SingleCpG HQ filter threshold (default: {default}).")
     return parser
 
 
@@ -798,7 +787,6 @@ class RunConfig:
     gini_bin_size: int = 500000
     tss_sample_fraction: float = 0.1
     tss_sample_seed: int = 0
-    qc_filter_parameters: Mapping[str, float | None] = dataclass_field(default_factory=QC_FILTER_DEFAULTS.copy)
     generate_adata: bool = True
 
 
@@ -969,7 +957,6 @@ def build_config(
     skip_tss: bool = False,
     tss_sample_fraction: float = 0.1,
     tss_sample_seed: int = 0,
-    qc_filter_parameters: Mapping[str, float | None] | None = None,
     generate_adata: bool = True,
 ) -> RunConfig:
     """Read the reference FAI and require the shared TSS inputs when TSS analysis is enabled."""
@@ -996,7 +983,6 @@ def build_config(
         tss_bed=tss_bed,
         tss_sample_fraction=tss_sample_fraction,
         tss_sample_seed=tss_sample_seed,
-        qc_filter_parameters={**QC_FILTER_DEFAULTS, **(qc_filter_parameters or {})},
         generate_adata=generate_adata,
     )
     required_paths: list[tuple[str, Path | None]] = [("reference .fai", cfg.ref_fai)]
@@ -1329,7 +1315,7 @@ def _require_completed_qc(
 
         algorithms = _algorithm_fingerprints() if algorithms is None else algorithms
         generation = identity["cpg_generation"]
-        expected_artifacts = {paths.composition_cache.name, diagnostics.CHROMOSOME_INFO, diagnostics.FILTER_INFO}
+        expected_artifacts = {paths.composition_cache.name, diagnostics.CHROMOSOME_INFO}
         if identity["tss_sampling"] is not None:
             expected_artifacts.add(paths.tss_info.name)
         if set(identity["diagnostic_artifacts"]) != expected_artifacts:
@@ -1373,7 +1359,6 @@ def _require_current_single(paths, identity):
             or source["cpg_coordinate_base"] != _source_cpg_coordinate_base(identity["cpg_representation"])
             or source.get("cpg_interval_convention") != matrices.SINGLE_CPG_INTERVAL_CONVENTION
             or source["bed_sha256"] != identity["context"]["bed"]
-            or source["qc_filter_parameters"] != identity["qc_filter_parameters"]
             or schema["h5ad"] != _published_file_binding(paths.single_cpg)
             or identity["single_cpg_ctime_ns"] != paths.single_cpg.lstat().st_ctime_ns):
         raise ValueError("SingleCpG is stale; rerun the QC Processor")
@@ -1436,7 +1421,6 @@ def _algorithm_fingerprints() -> dict[str, str]:
         selected_roots = tuple("alopex.downstream.qc." + name for name in names)
         libraries = versions
         if stage == "products":
-            selected_roots += ("alopex.downstream.diagnostics.filter_reasons",)
             libraries = {**versions, "backports.zstd": importlib.metadata.version("backports.zstd"),
                          "libzstd": zstd.zstd_version}
         selected = sources.dependencies(
@@ -1998,11 +1982,9 @@ def _calculate_cpg_products(reader, cfg, selected, zero_mapped, bed, single_tmp,
     return stats, pd.Series(gini,index=reader.obs_names), pd.DataFrame(chromosome), diagnostics.tss_profile_frame(profiles), empty
 
 
-def _single_cpg_obs(frame, pipeline_qc, reasons):
-    """Save the filter results and sealed cell identities from this QC run in SingleCpG."""
-    obs = frame[list(QC_INFO_COLUMNS)].merge(reasons, on=list(QC_INFO_COLUMNS[:3]),
-                                            validate="one_to_one", sort=False)
-    obs = obs.set_index("Sample_ID", drop=False)
+def _single_cpg_obs(frame, pipeline_qc):
+    """Save the measured QC and sealed cell identities from this run in SingleCpG."""
+    obs = frame[list(QC_INFO_COLUMNS)].set_index("Sample_ID", drop=False)
     cells = pipeline_qc.set_index("sample_id").loc[obs.index]
     obs["DNA_Barcode"] = cells["demux_dna_barcode"].to_numpy()
     obs["Cell_Order"] = cells["cell_order"].to_numpy()
@@ -2067,9 +2049,6 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
         cfg.tss_sample_fraction, cfg.tss_sample_seed)
     if cfg.tss_bed is None:
         selected = selected.iloc[:0]
-    filter_parameters = dict(cfg.qc_filter_parameters)
-    filter_uns = {"qc_filter_parameters": json.dumps(filter_parameters, sort_keys=True)}
-    filter_output = paths.qc_results_dir / diagnostics.FILTER_INFO
     algorithms = _algorithm_fingerprints()
     identity = source_identity(paths.project_dir, records, sealed_context=sealed,
         extra_files={"reference_fai": cfg.ref_fai},
@@ -2078,7 +2057,6 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
                  "gini_bin_size": cfg.gini_bin_size, "tss_sampling": sampling if cfg.tss_bed else None})
     identity["algorithms"] = algorithms
     identity["tss_sampling"] = sampling if cfg.tss_bed else None
-    identity["qc_filter_parameters"] = filter_parameters
     droplet = sealed.config["analysis"]["protocol"] in DD_PROTOCOLS
     if not recompute:
         try:
@@ -2088,13 +2066,12 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
             pass
         else:
             previous = completed.identity
-            same_filters = previous["qc_filter_parameters"] == filter_parameters
             same_inputs = previous["identity_sha256"] == identity["identity_sha256"]
             if not cfg.generate_adata and previous["context"]["bed"] is not None:
                 # Read-only reuse of a full generation leaves its matrix and annotations in place.
-                same_inputs = same_filters and dict(previous["context"], bed=None) == identity["context"] and all(
+                same_inputs = dict(previous["context"], bed=None) == identity["context"] and all(
                     previous.get(key) == value for key, value in identity.items()
-                    if key not in {"context", "identity_sha256", "qc_filter_parameters"}
+                    if key not in {"context", "identity_sha256"}
                 )
             if same_inputs:
                 completed.assert_current()
@@ -2103,32 +2080,6 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
                     _invalidate_completion(paths.doublet_counts)
                 if cfg.tss_bed is None:
                     _remove_skipped_tss(paths)
-                if not same_filters:
-                    frame = _read_qc_table(paths.qc_info)
-                    frame = _require_exact_sample_ids(frame, ids, "Filter QC")
-                    reasons = diagnostics.filter_reasons(frame, **filter_parameters)
-                    current = dict(previous, qc_filter_parameters=filter_parameters)
-                    if cfg.generate_adata:
-                        obs = _single_cpg_obs(frame, pipeline_qc, reasons)
-                        schema = _require_current_single(paths, previous)
-                    completed.assert_current()
-                    assert_current()
-                    _invalidate_completion(paths.input_identity)
-                    if cfg.generate_adata:
-                        _invalidate_completion(paths.single_schema)
-                        matrices.update_obs(paths.single_cpg, obs, filter_uns)
-                        _fsync_file(paths.single_cpg)
-                    _atomic_write_csv(reasons, filter_output, before_commit=assert_current)
-                    current["diagnostic_artifacts"][filter_output.name] = _content_binding(filter_output)
-                    if cfg.generate_adata:
-                        schema["h5ad"] = _published_file_binding(paths.single_cpg)
-                        current["single_cpg_ctime_ns"] = paths.single_cpg.lstat().st_ctime_ns
-                        schema["input"]["qc_filter_parameters"] = filter_parameters
-                        _atomic_write_json(schema, paths.single_schema, before_commit=assert_current)
-                    _atomic_write_json(current, paths.input_identity, before_commit=assert_current)
-                    _log("Reused validated cached CpG results and updated HQ filter annotations")
-                    _log(f"QC complete. Total elapsed: {time.perf_counter()-overall_t0:.2f}s")
-                    return
                 completed.assert_current()
                 assert_current()
                 _log("Reused current complete QC and downstream products")
@@ -2160,10 +2111,8 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
         _atomic_write_csv(chromosome, work/chrom_output.name)
         if cfg.tss_bed is not None:
             _atomic_write_csv(tss, work/paths.tss_info.name)
-        reasons = diagnostics.filter_reasons(frame, **filter_parameters)
-        _atomic_write_csv(reasons, work / filter_output.name)
         if single_tmp is not None:
-            matrices.update_obs(single_tmp, _single_cpg_obs(frame, pipeline_qc, reasons), filter_uns)
+            matrices.update_obs(single_tmp, _single_cpg_obs(frame, pipeline_qc))
             with contextlib.closing(matrices.CSRReader(single_tmp)) as single:
                 if list(single.obs_names) != ids:
                     raise ValueError("SingleCpG row order differs from the sealed CpG input")
@@ -2189,7 +2138,7 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
             identity["doublet_counts_ctime_ns"] = paths.doublet_counts.lstat().st_ctime_ns
         else:
             _invalidate_completion(paths.doublet_counts)
-        destinations = [paths.composition_cache, chrom_output, filter_output]
+        destinations = [paths.composition_cache, chrom_output]
         if cfg.tss_bed is not None:
             destinations.append(paths.tss_info)
             if tss.empty:
@@ -2205,7 +2154,6 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
                                           "cpg_coordinate_base": base,
                                           "cpg_interval_convention": matrices.SINGLE_CPG_INTERVAL_CONVENTION,
                                           "bed_sha256": identity["context"]["bed"],
-                                          "qc_filter_parameters": filter_parameters,
                                           "source_cpg_representation": sealed.cpg_representation},
                                 "h5ad": _published_file_binding(paths.single_cpg)},
                                paths.single_schema, before_commit=assert_current)
@@ -2239,7 +2187,6 @@ def main() -> None:
         skip_tss=bool(args.skip_tss),
         tss_sample_fraction=args.tss_sample_fraction,
         tss_sample_seed=args.tss_sample_seed,
-        qc_filter_parameters={name: getattr(args, name) for name in QC_FILTER_DEFAULTS},
         generate_adata=not args.skip_single_cpg,
     )
 
@@ -2432,7 +2379,6 @@ def run_qc_processor(
     recompute_cpg_stats: bool = False,
     recompute_gini: bool = False,
     recompute_tss: bool = False,
-    qc_filter_parameters: Mapping[str, float | None] | None = None,
     generate_adata: bool = True,
 ) -> None:
     """Run alopex.downstream.qc in a subprocess and stop notebook execution on failure.
@@ -2468,11 +2414,6 @@ def run_qc_processor(
         command.extend(["--tss-bed", str(tss_bed)])
     elif skip_tss:
         command.append("--skip-tss")
-    for name, value in (qc_filter_parameters or {}).items():
-        if name not in QC_FILTER_DEFAULTS:
-            raise ValueError(f"Unknown HQ filter parameter: {name}")
-        if value is not None or name != "mapping_threshold":
-            command.extend(("--" + name.replace("_", "-"), str(value)))
     for flag, enabled in (
         ("--recompute-cpg-stats", recompute_cpg_stats),
         ("--recompute-gini", recompute_gini),
@@ -2501,24 +2442,19 @@ def run_qc_processor(
 def load_notebook_qc_frame(
     paths: NotebookPaths,
 ) -> tuple[pd.DataFrame, dict[str, str] | None]:
-    """Load the Processor's matching QC and filter results, then initialize the plotting theme and CloneID colors."""
+    """Load the Processor's matching QC table and initialize the plotting theme and CloneID colors."""
     sealed = load_sealed_qc_context(paths.project_dir, expected_pipeline_root=paths.pipeline_root)
     if sealed.delivery_id != paths.delivery_id:
         raise ValueError("Delivery changed; rerun the Notebook from its first cell")
     run_paths = build_paths(paths.project_dir)
     if run_paths.qc_results_dir != paths.qc_results_dir:
         raise ValueError("Notebook QC directory differs from the current delivery")
-    assert_qc_current = _require_completed_qc(
-        run_paths, sealed, verify_diagnostics=(diagnostics.FILTER_INFO,), require_single=False,
-    ).assert_current
+    assert_qc_current = _require_completed_qc(run_paths, sealed, require_single=False).assert_current
     _project_directory(paths.project_dir, Path("06_downstream/plots"), create=True)
     from .plotting import setup_nature_style, normalize_clone_id_value, generate_clone_color_map
 
     setup_nature_style()
     df_qc = _read_qc_table(run_paths.qc_info)
-    reasons = pd.read_csv(run_paths.qc_results_dir / diagnostics.FILTER_INFO,
-                          converters=dict.fromkeys(QC_INFO_COLUMNS[:3], str))
-    df_qc = df_qc.merge(reasons, on=list(QC_INFO_COLUMNS[:3]), how="left", validate="one_to_one")
     print(f"Loaded QC data for {len(df_qc)} samples.")
     clone_color_map: dict[str, str] | None = None
     if not df_qc.empty and "CloneID" in df_qc.columns:
