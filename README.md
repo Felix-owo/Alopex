@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.10.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.10 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.10), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.10.1.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.10.1 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.10.1), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.10.tar.gz &&
-  cd Alopex-v19.10
+  tar -xzf Alopex-v19.10.1.tar.gz &&
+  cd Alopex-v19.10.1
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.
@@ -115,6 +115,32 @@ Set `analysis.protocol` to match the library preparation. Use one protocol per p
 | `DD-MET5` | SeekGene DD-MET5 droplet DNA | Non-directional Bismark. Uses the 12-base library UMI in R1 for CpG consensus. |
 | `cabernet` | Plate-based Cabernet DNA | Bismark by default, with BISCUIT as an alternative. Deduplicates read pairs and filters pairs with high CpH retention as a sign of non-conversion. |
 | `taps` | Plate-based Cabernet–TAPS+ DNA | BWA-MEM and Rastair. Marks duplicates and reports CpG counts, candidate SNPs, and non-CpG conversion QC. |
+
+### Workflow overview
+
+```mermaid
+flowchart TD
+    inputs("Paired DNA FASTQs<br/>Sample manifest and reference genome") --> protocol("analysis.protocol")
+
+    protocol --> cabernet("Cabernet<br/>Plate barcode and<br/>mosaic-end matching")
+    protocol --> droplet("Droplet-MT<br/>DD-MET3 / DD-MET5<br/>17-base R1 barcode<br/>and cell calling")
+    protocol --> taps("TAPS<br/>Plate barcode and<br/>TAPS motif matching")
+
+    cabernet --> cabernet_call("Bismark (default) or BISCUIT<br/>Deduplicate and filter<br/>high CpH, then count CpGs")
+    droplet --> droplet_call("Non-directional Bismark<br/>Filter high CpH and apply<br/>per-cytosine tag consensus")
+    taps --> taps_call("BWA-MEM alignment<br/>Mark duplicates<br/>Rastair calls CpGs<br/>and candidate SNPs")
+
+    cabernet_call --> results("Per-cell CpG count tables<br/>Cell manifest and MultiQC")
+    droplet_call --> results
+    taps_call --> results
+    results -.-> downstream("Optional cell QC and<br/>SingleCpG AnnData export")
+    downstream -.-> methyltree("MethylTree lineage analysis")
+
+    classDef stage fill:#e5f2fd,stroke:#96b4d0,color:#0b456f
+    classDef setting fill:#f4f9fe,stroke:#7095b5,color:#0b456f,stroke-dasharray:4 3
+    class inputs,cabernet,droplet,taps,cabernet_call,droplet_call,taps_call,results,downstream,methyltree stage
+    class protocol setting
+```
 
 ### Droplet libraries
 

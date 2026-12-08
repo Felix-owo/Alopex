@@ -47,7 +47,6 @@ __pypackages__/
 .snakemake/
 
 # Local pipeline deployments, logs, and temporary state
-/conda/
 /logs/
 /tmp/
 /run_pipeline.sh
@@ -104,3 +103,5 @@ nohup.out
 
 # ZCode session artifacts
 .zcode/
+
+conda
