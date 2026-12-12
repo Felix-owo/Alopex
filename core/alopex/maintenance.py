@@ -339,7 +339,7 @@ def _check_installed_environment(prefix: Path, role: str, expected_subdir: str, 
     python_distributions = {name: name for name in (
         "anndata", "backports.zstd", "h5py", "ipykernel", "ipython", "jupyterlab", "numba", "numpy",
         "packaging", "pandas", "pyyaml", "scikit-learn", "scipy", "seaborn", "jsonschema", "snakemake",
-        "snakemake-executor-plugin-slurm", "pip", "pysam", "cutadapt", "multiqc",
+        "snakemake-interface-common", "snakemake-executor-plugin-slurm", "pip", "pysam", "cutadapt", "multiqc",
         "rich", "psutil", "conda", "conda-libmamba-solver",
     )}
     python_distributions["matplotlib-base"] = "matplotlib"

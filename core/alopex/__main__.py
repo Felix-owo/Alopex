@@ -154,6 +154,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     status = commands.add_parser("project-status", help="Print delivery status for the project as JSON.")
     status.add_argument("--project", required=True)
     status.add_argument("--current-snapshot")
+    variant = commands.add_parser("archive-variants", help="Archive cell-level SNV evidence from retained Cabernet/Bismark BAMs.")
+    variant.add_argument("--project", type=Path, required=True)
+    variant.add_argument("--expected-delivery-id", required=True)
+    variant.add_argument("--library", help="Released project_sample_id; required when more than one library passed.")
+    variant.add_argument("--bed", type=Path, help="Optional zero-based, half-open genomic intervals.")
+    variant.add_argument("--forced-sites", type=Path, help="Optional TSV chrom,pos1,ref,alt of alleles to recount even without an ALT seed.")
+    variant.add_argument("--audit-bam", action="store_true", help="Independently verify the original retained BAMs; use with bounded test regions.")
+    variant.add_argument("--workers", type=int, default=1, help="Maximum single-core workers for sorting and scanning within the current CPU allocation (default: 1).")
     ready = commands.add_parser("delivery-ready", help="Write the delivery_ready marker for the publication transaction.")
     for field in ('--ready', '--staged-results', '--run-snapshot'):
         ready.add_argument(field, required=True)
@@ -284,10 +292,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     split = commands.add_parser("split-bismark-pairs", help="Route and count Bismark BAM read pairs.")
     split.add_argument("--sample", required=True)
     split.add_argument("--excluded-contigs-json", required=True)
-    for field in ('--input-bam', '--bio', '--excluded'):
+    for field in ('--input-bam', '--bio', '--excluded', '--reference'):
         split.add_argument(field, type=Path, required=True)
     overlap = commands.add_parser("mask-bismark-overlap", help="Mask R2 methylation calls at bases aligned by physical R1 for plate extraction.")
     overlap.add_argument("--sample", required=True)
+    overlap.add_argument("--reference", type=Path, required=True)
     overlap.add_argument("source", type=Path)
     overlap.add_argument("output", type=Path)
     disk = commands.add_parser("droplet-output-disk-mb", help="Estimate the scratch space needed for the complete Droplet output.")
@@ -457,6 +466,13 @@ def main(argv: list[str] | None = None) -> int:
                 current_snapshot=args.current_snapshot,
             )
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        elif command == "archive-variants":
+            from .variant_archive import archive_variants
+
+            result = archive_variants(args.project, expected_delivery_id=args.expected_delivery_id,
+                                      library=args.library, bed=args.bed, forced_sites=args.forced_sites,
+                                      audit_bam=args.audit_bam, workers=args.workers)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         elif command == "delivery-ready":
             run_snapshot = str(args.run_snapshot).strip()
             if not run_snapshot:
@@ -562,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "split-bismark-pairs":
             return run_bismark_pair_split(args)
         elif command == "mask-bismark-overlap":
-            mask_bismark_extraction_overlap(args.source, args.output, args.sample)
+            mask_bismark_extraction_overlap(args.source, args.output, args.sample, args.reference)
         elif command == "droplet-output-disk-mb":
             print(droplet_output_disk_mb(args.spool))
         elif command == "copy-demux-fastq":

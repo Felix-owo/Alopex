@@ -141,6 +141,8 @@ def _check_biscuit_record_proof(payload: Mapping, sample: str, report: Path) -> 
         raise ValueError(f"BISCUIT report lacks a valid mapped MAPQ check: {report}. Rerun the producing rule.")
     if payload.get("pileup_read_fields_verified") is not True:
         raise ValueError(f"BISCUIT report lacks the AS, QUAL and MC checks: {report}. Rerun the producing rule.")
+    if payload.get("physical_mates_verified") is not True:
+        raise ValueError(f"BISCUIT report lacks the physical mate CIGAR and flag checks: {report}. Rerun the producing rule.")
 
 
 def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, object]:
@@ -168,7 +170,8 @@ def _read_high_cph_summary(path: Path, sample: str, backend: str) -> dict[str, o
     expected = common | backend_fields
     # The filtered BAM producer adds its binding after the standalone classification step.
     if "indexed_bam_sha256" in payload:
-        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60", "record_read_group", "pileup_read_fields_verified"))
+        expected.update(("indexed_bam_sha256", "mapped_mapq_above_60", "record_read_group",
+                         "pileup_read_fields_verified", "physical_mates_verified"))
     if set(payload) != expected:
         raise ValueError(
             f"High-CpH summary schema mismatch for {sample!r}: "
@@ -795,7 +798,68 @@ def _sam_tags(read) -> dict:
     return tags
 
 
-def _bismark_pair_conversion(first, second, lengths: Sequence[int], sample: str) -> str:
+@contextmanager
+def _bismark_reference(reference: Path, reader):
+    import pysam
+
+    # An explicit index opens the reference read-only, including on standalone CLI calls.
+    with pysam.FastaFile(str(reference), filepath_index=f"{reference}.fai") as fasta:
+        available = dict(zip(fasta.references, fasta.lengths))
+        for chrom, length in zip(reader.references, reader.lengths):
+            if available.get(chrom) != length:
+                raise ValueError(f"Bismark BAM/reference contig mismatch: {chrom}")
+        yield fasta
+
+
+def _check_bismark_xm_context(read, xm: str, xg: str, fasta) -> None:
+    """Bismark calls on its CIGAR-projected reference in stored BAM query order."""
+    chrom, start, end = read.reference_name, read.reference_start, read.reference_end
+    forward = xg == "CT"
+    ops = read.cigartuples
+    flank_start = start if forward else max(0, start - 2)
+    flank_end = end + 2 if forward else end
+    if len(ops) == 1 and ops[0][0] in (0, 7, 8):
+        genome = fasta.fetch(chrom, flank_start, flank_end)
+    else:
+        # Never materialize a deleted or skipped reference span. I and S contribute
+        # unknown positions to the context of neighboring query bases.
+        pieces = [fasta.fetch(chrom, flank_start, start)] if not forward else []
+        pos = start
+        for op, size in ops:
+            if op in (0, 7, 8):
+                pieces.append(fasta.fetch(chrom, pos, pos + size))
+                pos += size
+            elif op in (1, 4):
+                pieces.append("X" * size)
+            elif op in (2, 3):
+                pos += size
+        if forward:
+            pieces.append(fasta.fetch(chrom, end, flank_end))
+        genome = "".join(pieces)
+    # A missing flanking base supplies no context. An immediate G (CT) or C (GA)
+    # still determines CpG without the second neighbor.
+    length = len(xm) + 2
+    genome = (genome.ljust(length, "N") if forward else genome.rjust(length, "N")).upper()
+    center, neighbor = ("C", "G") if forward else ("G", "C")
+    for call in re.finditer("[^.]", xm):
+        i = call.start()
+        triplet = genome[i:i + 3]
+        base, near, far = triplet if forward else triplet[::-1]
+        if near == neighbor:
+            kind = "z"
+        elif near in "NX":
+            kind = "u"
+        elif far == neighbor:
+            kind = "x"
+        else:
+            kind = "u" if far in "NX" else "h"
+        if base != center or call[0].lower() != kind:
+            raise ValueError(f"Bismark XM disagrees with reference context: {read.query_name!r} "
+                             f"{chrom}:{start + 1} CIGAR={read.cigarstring} XG={xg} "
+                             f"query offset {i}, XM={call[0]}, reference={triplet}")
+
+
+def _bismark_pair_conversion(first, second, lengths: Sequence[int], sample: str, fasta) -> str:
     """Validate native paired bisulfite evidence before filtering or counting it."""
     name = first.query_name
     conversions = _BISMARK_PE_CONVERSIONS.get((first.flag, second.flag))
@@ -833,18 +897,22 @@ def _bismark_pair_conversion(first, second, lengths: Sequence[int], sample: str)
         observed = bytes(compress(sequence.encode("ascii"), calls.replace(b".", b"\0")))
         if observed != expected:
             raise ValueError(f"Bismark XM disagrees with SEQ and XG: {name!r}")
+        if expected:
+            _check_bismark_xm_context(read, xm, xg, fasta)
     return xg
 
 
 def split_pairs(
-    source: Path, bio: Path, excluded: Path, excluded_contigs: set[str], sample: str
+    source: Path, bio: Path, excluded: Path, excluded_contigs: set[str], sample: str, reference: Path
 ) -> tuple[int, int]:
     """Split paired BAM in record order, validate adjacent R1/R2 mates, and count pairs in both destinations."""
     import pysam
 
     counts = [0, 0]
-    with staged_native_outputs([source], [bio, excluded], protected=_bam_index_paths(source)) as (host_bam, exempt_bam), \
+    inputs = [source, reference, Path(f"{reference}.fai"), Path(f"{reference}.gzi")]
+    with staged_native_outputs(inputs, [bio, excluded], protected=_bam_index_paths(source)) as (host_bam, exempt_bam), \
          pysam.AlignmentFile(str(source), "rb") as reader, \
+         _bismark_reference(reference, reader) as fasta, \
          pysam.AlignmentFile(str(host_bam), "wb", template=reader, format_options=[b"level=1"]) as bio_out, \
          pysam.AlignmentFile(str(exempt_bam), "wb", template=reader, format_options=[b"level=1"]) as excluded_out:
         _require_bismark_cell(reader.header, sample)
@@ -858,7 +926,7 @@ def split_pairs(
             if left.query_name != right.query_name:
                 raise ValueError("paired Bismark BAM is not mate-adjacent")
             _require_sam_qname(left.query_name, source)
-            _bismark_pair_conversion(left, right, contig_lengths, sample)
+            _bismark_pair_conversion(left, right, contig_lengths, sample, fasta)
             route = int(left.reference_id in excluded_ids)
             destination = excluded_out if route else bio_out
             destination.write(left)
@@ -867,19 +935,21 @@ def split_pairs(
     return counts[0], counts[1]
 
 
-def mask_bismark_extraction_overlap(source: Path, output: Path, sample: str) -> None:
+def mask_bismark_extraction_overlap(source: Path, output: Path, sample: str, reference: Path) -> None:
     """Give physical R1 precedence where both mates have an aligned query base."""
     import pysam
 
-    with staged_native_outputs([source], [output], protected=_bam_index_paths(source)) as (staged,), \
+    inputs = [source, reference, Path(f"{reference}.fai"), Path(f"{reference}.gzi")]
+    with staged_native_outputs(inputs, [output], protected=_bam_index_paths(source)) as (staged,), \
          pysam.AlignmentFile(source, "rb") as reader, \
+         _bismark_reference(reference, reader) as fasta, \
          pysam.AlignmentFile(staged, "wb", template=reader, format_options=[b"level=1"]) as writer:
         _require_bismark_cell(reader.header, sample)
         lengths = reader.lengths
         for first, second in zip(reader, reader, strict=True):
             if _require_sam_qname(first.query_name, source) != second.query_name:
                 raise ValueError("paired Bismark BAM is not mate-adjacent")
-            _bismark_pair_conversion(first, second, lengths, sample)
+            _bismark_pair_conversion(first, second, lengths, sample, fasta)
             start = max(first.reference_start, second.reference_start)
             end = min(first.reference_end, second.reference_end)
             if start < end:
@@ -1439,10 +1509,16 @@ def _read_filter_summary(path: Path, sample: str) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Bismark non-conversion summary must be an object")
-    if set(payload) != FILTER_SUMMARY_FIELDS:
+    expected_fields = FILTER_SUMMARY_FIELDS
+    if "retained_bam_sha256" in payload:
+        expected_fields = expected_fields | {"retained_bam_sha256"}
+        digest = payload["retained_bam_sha256"]
+        if payload.get("protocol") != "cabernet" or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid retained Cabernet BAM SHA-256 in Bismark filter summary")
+    if set(payload) != expected_fields:
         raise ValueError(
             "Bismark non-conversion summary schema mismatch: "
-            f"expected={sorted(FILTER_SUMMARY_FIELDS)}, observed={sorted(payload)}"
+            f"expected={sorted(expected_fields)}, observed={sorted(payload)}"
         )
     if (
         type(payload["schema_version"]) is not int
@@ -1574,12 +1650,11 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
         ordered = root / "coordinate.bam"
         pairs = umi_n = 0
         seen = set()
-        checked_contigs = set()
-        with pysam.FastaFile(str(reference)) as fasta:
-            reference_lengths = dict(zip(fasta.references, fasta.lengths))
-        with pysam.AlignmentFile(str(bam), "rb") as source, pysam.AlignmentFile(str(converted), "wb", template=source) as target:
+        with pysam.AlignmentFile(str(bam), "rb") as source, _bismark_reference(Path(reference), source) as fasta, \
+             pysam.AlignmentFile(str(converted), "wb", template=source) as target:
             _require_bismark_cell(source.header, sample)
             lengths = source.lengths
+            reference_lengths = dict(zip(source.references, lengths))
             iterator = iter(source)
             for first in iterator:
                 second = next(iterator, None)
@@ -1587,12 +1662,7 @@ def call_droplet_cpg(bam: str | Path, reference: str | Path, coverage: str | Pat
                 if second is None or name != second.query_name or name in seen:
                     raise ValueError("Droplet calling requires unique, adjacent complete read pairs")
                 seen.add(name)
-                conversion = _bismark_pair_conversion(first, second, lengths, sample)
-                contig = first.reference_name
-                if contig not in checked_contigs:
-                    if reference_lengths.get(contig) != lengths[first.reference_id]:
-                        raise ValueError(f"Droplet BAM/reference contig mismatch: {contig}")
-                    checked_contigs.add(contig)
+                conversion = _bismark_pair_conversion(first, second, lengths, sample, fasta)
                 read_id, _, umi = name.rpartition(":")
                 if not read_id or not re.fullmatch(r"[ACGTN]{12}", umi):
                     raise ValueError(
@@ -1834,6 +1904,7 @@ def write_filter_summary(
     summary: Path,
     multiqc: Path,
     protected: Sequence[Path] = (),
+    retained_bam: Path | None = None,
 ) -> None:
     """Write the schema v3 filter summary and MultiQC table JSON from counts measured by the rule.
 
@@ -1878,6 +1949,11 @@ def write_filter_summary(
         "protocol": protocol,
         "high_cph_role": high_cph_role,
     }
+    if retained_bam is not None:
+        if protocol != "cabernet":
+            raise ValueError("Retained SNV archive BAM requires Cabernet/Bismark")
+        payload["retained_bam_sha256"] = stable_file_identity(retained_bam)["sha256"]
+        protected = (*protected, retained_bam)
     with staged_native_outputs([], [multiqc, summary], protected=protected) as (table, receipt):
         for path, data in ((table, _high_cph_multiqc_payload(sample, payload)), (receipt, payload)):
             path.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -1886,7 +1962,7 @@ def write_filter_summary(
 def run_bismark_pair_split(args) -> int:
     """Route BAM pairs to bio and excluded targets and return their two counts on stdout for the calling rule."""
     excluded_contigs = _parse_excluded_contigs_json(args.excluded_contigs_json)
-    print(*split_pairs(args.input_bam, args.bio, args.excluded, excluded_contigs, args.sample))
+    print(*split_pairs(args.input_bam, args.bio, args.excluded, excluded_contigs, args.sample, args.reference))
     return 0
 
 
@@ -1899,6 +1975,7 @@ def run_bismark_filter_summary(args) -> None:
         percentage=args.percentage, minimum_count=args.minimum_count, protocol=args.protocol,
         high_cph_role=args.high_cph_role, summary=args.summary_path, multiqc=args.multiqc_path,
         protected=(bam, *_bam_index_paths(bam)),
+        retained_bam=bam if args.protocol == "cabernet" else None,
     )
 
 
@@ -2091,7 +2168,71 @@ _BISCUIT_MATE_CIGAR = re.compile(rb"MC:Z:(?=.*[M=X])(?:[1-9][0-9]*[MIDNSHP=X])+"
 _SAM_QUALITIES = re.compile(rb"[!-~]+")
 
 
+def _write_biscuit_mate_evidence(fields, flag: int, mc: bytes, evidence: BinaryIO, bam: Path) -> None:
+    """Check the mate span used for R2 overlap and the primary flags used for pileup filtering."""
+    if (flag & 0xC0) not in (0x40, 0x80):
+        raise ValueError(f"{bam}: {fields[0]!r} requires one physical mate ordinal for MC")
+    name = fields[0]
+    _require_sam_qname(name.decode("ascii"), bam)
+    own, other = (b"1", b"2") if flag & 0x40 else (b"2", b"1")
+    # Split alignments can have different pairing classifications from the primary.
+    # Compare proper-pair and duplicate flags only between the two physical primaries.
+    filters = b"" if flag & (0x100 | 0x800) else str(flag & (0x2 | 0x400)).encode()
+    if filters:
+        strand = b"-" if flag & 0x10 else b"+"
+        evidence.write(b"\t".join((name, own, b"0", filters, strand, fields[2], fields[3], fields[5])) + b"\n")
+    if flag & 8:
+        if flag & 2 or mc not in (b"", b"MC:Z:*"):
+            raise ValueError(f"{bam}: {name!r} reports an unmapped mate with a proper pair flag or mapped MC")
+        # A missing mate is legal only when there is no opposite mapped primary.
+        evidence.write(b"\t".join((name, other, b"1", b"", b"*")) + b"\n")
+        return
+    if not _BISCUIT_MATE_CIGAR.fullmatch(mc):
+        raise ValueError(f"{bam}: {name!r} requires a mapped mate CIGAR (MC:Z). Rebuild the alignment from FASTQ.")
+    mate_chrom = fields[2] if fields[6] == b"=" else fields[6]
+    if flag & 2 and mate_chrom != fields[2]:
+        raise ValueError(f"{bam}: {name!r} reports a proper pair across different contigs")
+    mate_strand = b"-" if flag & 0x20 else b"+"
+    evidence.write(b"\t".join((name, other, b"1", filters, mate_strand, mate_chrom, fields[7], mc[5:])) + b"\n")
+
+
+def _check_biscuit_mate_evidence(path: Path, bam: Path) -> None:
+    # Coordinate order can separate mates by a chromosome. Spill only the join
+    # fields in job scratch; sorting 0 before 1 puts the primary before every claim.
+    command = ["sort", "--parallel=1", "-S", "32M", "-T", str(path.parent), str(path)]
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"})
+    previous = actual = actual_filters = None
+    try:
+        for line in proc.stdout:
+            name, side, kind, filters, placement = line.rstrip(b"\n").split(b"\t", 4)
+            if (name, side) != previous:
+                previous, actual, actual_filters = (name, side), None, None
+            if kind == b"0":
+                if actual is not None:
+                    raise ValueError(f"{bam}: ambiguous physical R{side.decode()} for MC on {name!r}")
+                actual, actual_filters = placement, filters
+            elif (None if placement == b"*" else placement) != actual:
+                raise ValueError(f"{bam}: MC disagrees with physical R{side.decode()} for {name!r}: "
+                                 f"claimed {placement!r}, observed {actual!r}")
+            elif filters and filters != actual_filters:
+                raise ValueError(f"{bam}: proper-pair or duplicate flags disagree with physical R{side.decode()} "
+                                 f"for {name!r}: claimed {filters!r}, observed {actual_filters!r}")
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, command)
+    finally:
+        _close_native_stream(proc)
+
+
 def _check_biscuit_bam_records(bam: Path, samtools: str, sample: str, threads: int) -> None:
+    with tempfile.TemporaryDirectory(prefix=".mate_evidence.", dir=bam.parent) as directory:
+        path = Path(directory) / "mates.tsv"
+        with path.open("wb") as evidence:
+            _scan_biscuit_bam_records(bam, samtools, sample, threads, evidence)
+        if path.stat().st_size:
+            _check_biscuit_mate_evidence(path, bam)
+
+
+def _scan_biscuit_bam_records(bam: Path, samtools: str, sample: str, threads: int, evidence: BinaryIO) -> None:
     expected_group = f"RG:Z:{sample}".encode()
     command = [samtools, "view", "-@", str(threads), "--keep-tag", "RG,AS,MC", bam]
     process = subprocess.Popen(command, stdout=subprocess.PIPE)
@@ -2108,6 +2249,8 @@ def _check_biscuit_bam_records(bam: Path, samtools: str, sample: str, threads: i
             if tags.get(b"RG") != expected_group:
                 raise ValueError(f"{bam}: {fields[0]!r} requires exactly one read group RG:Z:{sample}. Rebuild the alignment from FASTQ.")
             flag = int(fields[1])
+            if not flag & 1 and flag & (0x2 | 0x8 | 0x20 | 0x40 | 0x80):
+                raise ValueError(f"{bam}: {fields[0]!r} has mate flags on an unpaired record")
             if flag & 4:
                 continue
             if int(fields[4]) > 60:
@@ -2119,8 +2262,8 @@ def _check_biscuit_bam_records(bam: Path, samtools: str, sample: str, threads: i
             seq, qual = fields[9], fields[10]
             if (seq == b"*" and not flag & 256) or len(seq) != len(qual) or not _SAM_QUALITIES.fullmatch(qual):
                 raise ValueError(f"{bam}: mapped record {fields[0]!r} has missing or invalid SEQ/QUAL. Rebuild the alignment from FASTQ.")
-            if flag & 1 and not flag & 8 and not _BISCUIT_MATE_CIGAR.fullmatch(tags.get(b"MC", b"")):
-                raise ValueError(f"{bam}: {fields[0]!r} requires a mapped mate CIGAR (MC:Z). Rebuild the alignment from FASTQ.")
+            if flag & 1:
+                _write_biscuit_mate_evidence(fields, flag, tags.get(b"MC", b""), evidence, bam)
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, command)
     finally:
@@ -2182,6 +2325,7 @@ def index_bam_for_report(bam: Path, samtools: str, threads: int, report: Path, s
     payload["mapped_mapq_above_60"] = 0
     payload["record_read_group"] = sample
     payload["pileup_read_fields_verified"] = True
+    payload["physical_mates_verified"] = True
     atomic_write_json(report, payload)
 
 

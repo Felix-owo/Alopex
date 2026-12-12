@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import stat
-import csv
 import datetime as dt
 import glob
 import hashlib
@@ -19,6 +18,7 @@ _LOADED_MODULE_CODE = sys._getframe().f_code
 import tempfile
 import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -42,7 +42,6 @@ from .config import (
     cpg_representation,
     default_dna_route,
     get_backend,
-    load_project_config,
     logger,
     read_environment_identity,
     reference_identity,
@@ -52,6 +51,7 @@ from .config import (
 )
 from .inputs import (
     INITIAL_CELL_MANIFEST_FIELDS,
+    _RAW_INPUT_LOCK,
     _cell_order_key,
     _iter_delimited_rows,
     _parse_project_sample_manifest,
@@ -66,6 +66,7 @@ from .inputs import (
 )
 from .io import (
     project_temporary_parent,
+    _fsync_directory,
     _make_tree_read_only,
     _read_json,
     _remove_path,
@@ -641,6 +642,10 @@ def _bismark_cell_metrics(
             "non_cpg_methylation_pct": extraction.non_cpg_pct,
             "non_cpg_metric_source": "bismark_extraction_chg_chh",
         })
+        if job.options.keep_final_bam:
+            if "retained_bam_sha256" not in summary:
+                raise ValueError(f"Missing retained BAM hash for {job.cell_id}. Rerun the Bismark filter.")
+            fields["retained_bam_sha256"] = summary["retained_bam_sha256"]
     return NativeCellMetrics(accepted, rejected, int(metrics["duplicate_pairs"]),
                              int(metrics["postdedup_pairs"]), fields)
 
@@ -691,6 +696,8 @@ def _metrics_for_cell(job: CellMetricJob) -> tuple[str, dict[str, object]]:
     for path in artifacts.final_inputs:
         if path in parsed_inputs:
             continue
+        if path in artifacts.retained_bams:
+            path = working_bam_path(path)
         if not path.is_file():
             raise FileNotFoundError(f"Active cell is missing a declared result or QC file: {path}")
     project = job.public_paths.result_root.parent
@@ -1560,7 +1567,7 @@ def create_run_snapshot(
     final = snapshots_root / snapshot_id
     manifest = final / "manifest.json"
     if manifest.is_file():
-        load_run_snapshot(manifest)
+        bind_run_snapshot(manifest)
         return manifest
 
     stage = Path(tempfile.mkdtemp(prefix=f".{snapshot_id}.", dir=project_temporary_parent(final, project_dir=project)))
@@ -1599,7 +1606,7 @@ def create_run_snapshot(
             if not manifest.is_file():
                 raise
             _remove_path(stage)
-        load_run_snapshot(manifest)
+        bind_run_snapshot(manifest)
         return manifest
     except Exception:
         _remove_path(stage)
@@ -1623,38 +1630,68 @@ def load_run_snapshot_basis(path: str | Path) -> Mapping[str, object]:
     return payload
 
 
-def _validate_input_copy(snapshot_root: Path, record: object, expected: object, label: str) -> Path:
-    if not isinstance(record, Mapping) or not isinstance(expected, Mapping):
-        raise ValueError(f"run snapshot {label} copy is malformed")
-    relative = str(record.get("snapshot_path", ""))
-    path = snapshot_root / "inputs" / relative
-    if Path(relative).name != relative or not path.is_file():
-        raise FileNotFoundError(f"run snapshot {label} copy is missing: {path}")
-    stat = path.stat()
-    if stat.st_size != expected.get("size_bytes") or sha256_file(path) != expected.get("sha256"):
-        raise ValueError(f"run snapshot {label} copy changed: {path}")
-    if record.get("size_bytes") != expected.get("size_bytes") or record.get("sha256") != expected.get("sha256"):
-        raise ValueError(f"run snapshot {label} copy identity disagrees with basis")
-    return path
+@dataclass(frozen=True)
+class BoundRunSnapshot:
+    """Keep the verified configuration bytes and file identities for one operation."""
+
+    payload: Mapping
+    config_path: Path
+    config_bytes: bytes
+    file_states: Mapping[Path, tuple[int, ...]]
+
+    def project_config(self) -> dict[str, object]:
+        return _parse_project_config(self.config_bytes.decode("utf-8"), path=self.config_path)
+
+    def assert_current(self) -> None:
+        for path, expected in self.file_states.items():
+            try:
+                observed = path.stat()
+            except OSError as exc:
+                raise ValueError(f"Run snapshot input changed after validation: {path}") from exc
+            if output_file_state(observed) != expected:
+                raise ValueError(f"Run snapshot input changed after validation: {path}")
 
 
-def load_run_snapshot(path: str | Path) -> Mapping[str, object]:
-    """Load and validate the immutable snapshot and small input copies."""
+def bind_run_snapshot(path: str | Path) -> BoundRunSnapshot:
+    """Verify the content address and each input copy, following the snapshot's store links."""
     manifest = Path(path).expanduser().resolve()
+    states = {manifest: output_file_state(manifest.stat())}
     payload = load_run_snapshot_basis(manifest)
     project = payload["basis"].get("project")
     copies = payload.get("input_copies")
     if not isinstance(project, Mapping) or not isinstance(copies, Mapping):
         raise ValueError(f"run snapshot input copies are malformed: {manifest}")
-    for key in ("config", "sample_manifest", *([] if payload["basis"]["analysis"]["protocol"] in DD_PROTOCOLS else ["barcode_map"])):
-        _validate_input_copy(manifest.parent, copies.get(key), project.get(key), key)
-    return payload
+    keys = ["config", "sample_manifest"]
+    if payload["basis"]["analysis"]["protocol"] not in DD_PROTOCOLS:
+        keys.append("barcode_map")
+    for key in keys:
+        record, expected = copies.get(key), project.get(key)
+        if not isinstance(record, Mapping) or not isinstance(expected, Mapping):
+            raise ValueError(f"run snapshot {key} copy is malformed")
+        relative = str(record.get("snapshot_path", ""))
+        path = manifest.parent / "inputs" / relative
+        if Path(relative).name != relative or not path.is_file():
+            raise FileNotFoundError(f"run snapshot {key} copy is missing: {path}")
+        observed = path.stat()
+        states[path] = output_file_state(observed)
+        if key == "config":
+            config_path, config_bytes = path, path.read_bytes()
+            digest = sha256_bytes(config_bytes)
+        else:
+            digest = sha256_file(path)
+        if observed.st_size != expected.get("size_bytes") or digest != expected.get("sha256"):
+            raise ValueError(f"run snapshot {key} copy changed: {path}")
+        if record.get("size_bytes") != observed.st_size or record.get("sha256") != digest:
+            raise ValueError(f"run snapshot {key} copy identity disagrees with basis")
+    bound = BoundRunSnapshot(payload, config_path, config_bytes, states)
+    bound.assert_current()
+    return bound
 
 
 RUN_MANIFEST_SCHEMA_VERSION = 8
 
 
-DELIVERY_READY_SCHEMA_VERSION = 3
+DELIVERY_READY_SCHEMA_VERSION = 4
 
 
 _DELIVERY_DIR_NAMES = frozenset(PUBLIC_RESULT_DIR_NAMES)
@@ -1719,6 +1756,43 @@ def _staged_regular_file(path: Path) -> os.stat_result:
     return observed
 
 
+def _final_manifest_rows(handle, path, required):
+    """Use the same row boundaries and cell identities when sealing and consuming a final manifest."""
+    rows = _iter_delimited_rows(handle, path, delimiter="\t")
+    line, fields = next(rows, (1, []))
+    if len(fields) != len(set(fields)) or any(not field or "\0" in field for field in fields):
+        raise ValueError(f"{path} line {line}: invalid final manifest header")
+    missing = sorted({"sample_id", "analysis_status", *required} - set(fields))
+    if missing:
+        raise ValueError(f"{path} line {line}: missing required field(s): {', '.join(missing)}")
+    seen = set()
+    for line, values in rows:
+        if not values:
+            continue
+        location = f"{path} line {line}"
+        if len(values) != len(fields):
+            raise ValueError(f"{location}: final manifest row differs from its header width")
+        if any("\0" in value for value in values):
+            raise ValueError(f"{location}: NUL in final manifest row")
+        row = dict(zip(fields, values))
+        sample_id = row["sample_id"]
+        if SAMPLE_ID_RE.fullmatch(sample_id) is None or sample_id in seen:
+            raise ValueError(f"{location}: invalid or duplicate sample_id: {sample_id!r}")
+        seen.add(sample_id)
+        status = row["analysis_status"]
+        if status not in {"PASS", "NOT_ANALYZED"}:
+            raise ValueError(f"{location}: invalid analysis status for {sample_id}")
+        analyzed = status == "PASS"
+        if (("dna_status" in row and (row["dna_status"] == "Pass") != analyzed)
+                or ("backend_qc_status" in row and row["backend_qc_status"] != ("PASS" if analyzed else "NOT_RUN"))):
+            raise ValueError(f"{location}: inconsistent analysis and QC status for {sample_id}")
+        if analyzed and "cpg_path" in row and not row["cpg_path"].strip():
+            raise ValueError(f"{location}: analyzed sample is missing its CpG path")
+        if not analyzed and (row.get("cpg_path", "").strip() or row.get("snp_path", "").strip()):
+            raise ValueError(f"{location}: analysis status and result paths disagree")
+        yield location, row
+
+
 def _staged_output_inventory(results: Path, *, previous: Mapping[str, object]) -> list[dict[str, object]]:
     old_outputs = previous.get("outputs")
     hashes = {}
@@ -1734,35 +1808,14 @@ def _staged_output_inventory(results: Path, *, previous: Mapping[str, object]) -
     manifest_path = results / manifest
     manifest_state = _staged_file_state(_staged_regular_file(manifest_path), include_ctime=True)
     with manifest_path.open(encoding="utf-8", newline="") as handle:
-        rows = _iter_delimited_rows(handle, manifest_path, delimiter="\t")
-        line, fields = next(rows, (1, []))
-        required = {"sample_id", "cpg_path", "snp_path", "analysis_status"}
-        if len(fields) != len(set(fields)) or not required.issubset(fields):
-            raise ValueError(f"{manifest_path} line {line}: invalid final manifest header")
-        seen: set[str] = set()
-        for line, values in rows:
-            if not values:
-                continue
-            location = f"{manifest_path} line {line}"
-            if len(values) != len(fields):
-                raise ValueError(f"{location}: final manifest row differs from its header width")
-            row = dict(zip(fields, values))
-            sample_id = row["sample_id"].strip()
-            if SAMPLE_ID_RE.fullmatch(sample_id) is None or sample_id in seen:
-                raise ValueError(f"{location}: invalid or duplicate sample_id: {sample_id!r}")
-            seen.add(sample_id)
+        for location, row in _final_manifest_rows(handle, manifest_path, {"cpg_path", "snp_path"}):
+            sample_id = row["sample_id"]
             if row.get("dna_raw_sample"):
                 run_id = row["project_sample_id"]
-                if SAMPLE_ID_RE.fullmatch(run_id) is None or run_id in {".", ".."}:
+                if SAMPLE_ID_RE.fullmatch(run_id) is None:
                     raise ValueError(f"{location}: invalid demux library ID")
                 folder = Path("QC_Results/demux") / run_id
                 declared.update((folder / "report.json", folder / "report.json.ambiguities.jsonl.gz"))
-            status = row["analysis_status"]
-            if status == "PASS":
-                if not row["cpg_path"].strip():
-                    raise ValueError(f"{location}: analyzed sample is missing its CpG path")
-            elif status != "NOT_ANALYZED" or row["cpg_path"].strip() or row["snp_path"].strip():
-                raise ValueError(f"{location}: analysis status and result paths disagree")
             paths = CellOutputPaths(results.parent, results, sample_id,
                                     str(row.get("methylation_backend") or ""))
             for field, files in paths.public_result_files.items():
@@ -1919,7 +1972,8 @@ def write_delivery_ready(
         raise ValueError(f"biological result stage must be stable: {stage_results} != {expected_stage}")
 
     snapshot_path = Path(run_snapshot_path).expanduser().resolve()
-    snapshot = load_run_snapshot(snapshot_path)
+    bound = bind_run_snapshot(snapshot_path)
+    snapshot = bound.payload
     basis = snapshot.get("basis")
     if not isinstance(basis, Mapping):
         raise ValueError("run snapshot basis is missing")
@@ -1933,7 +1987,8 @@ def write_delivery_ready(
     if snapshot.get("snapshot_id") != delivery_id:
         raise ValueError("delivery generation must use the run snapshot id")
 
-    outputs = _staged_output_inventory(stage_results, previous=_previous_delivery_receipt(project, output))
+    previous = _previous_delivery_receipt(project, output)
+    outputs = _staged_output_inventory(stage_results, previous=previous)
     payload: dict[str, object] = {
         "schema_version": DELIVERY_READY_SCHEMA_VERSION,
         "delivery_id": delivery_id,
@@ -1942,6 +1997,19 @@ def write_delivery_ready(
         "run_snapshot_path": str(snapshot_path),
         "outputs": outputs,
     }
+    config = bound.project_config()
+    if config["retention"]["keep_final_bam"]:
+        cells = _retained_bam_cells(project, config, outputs, results=stage_results, check_work=True)
+        receipts = [previous.get("delivery", previous).get("retained_bams", {})]
+        if "delivery" in previous:
+            try:
+                pending = load_delivery_ready(output, validate_staged=False)
+            except FileNotFoundError:
+                pass
+            else:
+                receipts.append(pending.get("retained_bams", {}))
+        payload["retained_bams"] = _pin_working_bams(cells, receipts)
+    bound.assert_current()
     atomic_write_json(output, payload)
     return output
 
@@ -1966,6 +2034,9 @@ def load_delivery_ready(
         raise ValueError("delivery-ready location and delivery_id disagree")
     if validate_staged:
         _validate_inventory(stage, payload.get("outputs"), label="staged delivery", staged=True)
+        config = bind_run_snapshot(payload["run_snapshot_path"]).project_config()
+        if config["retention"]["keep_final_bam"]:
+            _ready_bam_members(project, payload, config, confirm=True)
     return payload
 
 
@@ -2015,6 +2086,27 @@ def verified_published_output_states(
     return states
 
 
+def _assert_delivery_current(
+    bound: BoundRunSnapshot, public: Path, states: Mapping[str, tuple[int, ...]],
+    bam_states: Mapping[Path, tuple[int, ...]],
+) -> None:
+    """Close the verification window after slow BAM reads and after committing a new marker."""
+    verify_run_snapshot_inputs(bound.payload["basis"])
+    checked = set()
+    for name, expected in states.items():
+        relative = Path(name)
+        if relative.parent not in checked:
+            _check_result_directories(public, relative, label="published delivery")
+            checked.add(relative.parent)
+        path = public / relative
+        if output_file_state(path.lstat()) != expected:
+            raise ValueError(f"Published output changed during verification: {path}")
+    for path, expected in bam_states.items():
+        if output_file_state(path.lstat()) != expected:
+            raise ValueError(f"Published retained BAM changed during verification: {path}")
+    bound.assert_current()
+
+
 def load_run_manifest(
     path_or_project: str | Path,
     *,
@@ -2045,12 +2137,15 @@ def load_run_manifest(
 _PUBLIC_DIRNAME = "03_results"
 
 
-def read_sealed_final_manifest(path: Path, record: Mapping[str, object]) -> csv.DictReader:
+def read_sealed_final_manifest(
+    path: Path, record: Mapping[str, object], *, required: Collection[str] = (),
+) -> Iterable[dict[str, str]]:
     """Parse the same bytes used to verify the delivery hash so a second read cannot mix generations."""
     content = path.read_bytes()
     if sha256_bytes(content) != record["sha256"]:
         raise ValueError(f"Published final sample manifest SHA-256 disagrees with the sealed delivery: {path}")
-    return csv.DictReader(io.TextIOWrapper(io.BytesIO(content), encoding="utf-8-sig", newline=""), delimiter="\t")
+    handle = io.TextIOWrapper(io.BytesIO(content), encoding="utf-8-sig", newline="")
+    return (row for _, row in _final_manifest_rows(handle, path, required))
 
 
 def _publish_hardlink(stage: Path, public: Path, relative: Path) -> bool:
@@ -2160,21 +2255,27 @@ def publish_delivery(ready_path: str | Path) -> Path:
 
     outputs = validate_staged(ready.get("outputs"))
     snapshot_path = Path(str(ready["run_snapshot_path"])).resolve()
-    snapshot = load_run_snapshot(snapshot_path)
+    bound = bind_run_snapshot(snapshot_path)
+    snapshot = bound.payload
     payload = _run_manifest_payload(ready, snapshot)
     verify_run_snapshot_inputs(snapshot["basis"])
-    config = load_project_config(
-        snapshot_path.parent / "inputs" / snapshot["input_copies"]["config"]["snapshot_path"]
-    )
+    config = bound.project_config()
     for record in outputs:
         _check_result_directories(public, Path(record["path"]), label="published delivery")
 
+    paths = ()
+    if config["retention"]["keep_final_bam"]:
+        paths = _ready_bam_members(project, ready, config)
+
+    bound.assert_current()
     marker = _manifest_path(project)
     try:
         _run_manifest_entry(marker)
         marker.unlink()
     except FileNotFoundError:
         pass
+    else:
+        _fsync_directory(marker.parent)
 
     public.mkdir(parents=True, exist_ok=True)
 
@@ -2189,22 +2290,41 @@ def publish_delivery(ready_path: str | Path) -> Path:
     _prune_stale_public_files(public, allowed)
     # Creating a hardlink changes ctime and can hide a concurrent write. Verify content against ready before issuing a public receipt.
     outputs = validate_staged(outputs, newly_linked=newly_linked)
-    digests = {}
+    states = {}
     for record in outputs:
         relative = Path(record["path"])
         observed = (public / relative).lstat()
         if _staged_file_state(observed, include_ctime=True) != record["stage_identity"]:
             raise ValueError(f"published delivery is not the verified staged hardlink: {relative}")
-        digests[record["path"]] = _output_state_digest(record, output_file_state(observed))
-    payload["delivery"]["output_state_sha256"] = digests
-    _validate_inventory(public, outputs, label="published delivery", output_state_digests=digests)
+        states[record["path"]] = output_file_state(observed)
+    payload["delivery"]["output_state_sha256"] = {
+        record["path"]: _output_state_digest(record, states[record["path"]]) for record in outputs
+    }
 
-    verify_run_snapshot_inputs(snapshot["basis"])
-    atomic_write_json(marker, payload)
+    bound.assert_current()
+    with _install_retained_bams(ready_manifest.parent, paths, marker):
+        bam_states = {}
+        for path in paths:
+            record = ready["retained_bams"][path.name]
+            state = _verify_bam_member(working_bam_path(path), record, ready_pin=True, confirm=True)
+            if state != output_file_state(_staged_regular_file(path)):
+                raise ValueError(f"Retained BAM is not the verified pin: {path}")
+            bam_states[path] = state
+        if bam_states:
+            payload["delivery"]["retained_bams"] = {
+                path.name: {"state": list(state), "sha256": ready["retained_bams"][path.name]["sha256"]}
+                for path, state in bam_states.items()
+            }
+        verify_run_snapshot_inputs(snapshot["basis"])
+        if verified_published_output_states(project, payload) != states:
+            raise ValueError("Published outputs changed before manifest commit")
+        bound.assert_current()
+        atomic_write_json(marker, payload)
+        _assert_delivery_current(bound, public, states, bam_states)
 
     if not config["retention"]["keep_final_bam"]:
         try:
-            for path in _retained_bam_paths(project, config, payload["outputs"]):
+            for path in _retained_bam_paths(project, config, payload["outputs"], include_work=True):
                 path.unlink(missing_ok=True)
         except (OSError, ValueError) as exc:
             logger.warning("Could not fully reclaim unretained BAMs: %s", exc)
@@ -2216,11 +2336,145 @@ def publish_delivery(ready_path: str | Path) -> Path:
     return marker
 
 
+def working_bam_path(retained: Path) -> Path:
+    """Keep the native BAM basename but give DAG writers a private directory across retention changes."""
+    backend_dir = retained.parent
+    return backend_dir.parent / "bam_work" / backend_dir.name / retained.name
+
+
+def _producer_bam_hashes(cell: CellOutputPaths) -> dict:
+    report = cell.rastair_qc if cell.backend == "rastair" else cell.high_cph_summary
+    try:
+        data = _read_json(report, "BAM producer receipt")
+    except FileNotFoundError:
+        return {}
+    if cell.backend == "bismark":
+        return {"bam": data.get("retained_bam_sha256")}
+    return data.get("indexed_bam_sha256", {})
+
+
+def _pin_working_bams(cells: Iterable[CellOutputPaths], receipts: Sequence[Mapping]) -> dict:
+    """Bind the private work inodes to content without an extra large-file scan when the producer has a digest."""
+    records = {}
+    for cell in cells:
+        hashes = _producer_bam_hashes(cell)
+        for destination in cell.retained_bam_files:
+            source = working_bam_path(destination)
+            state = output_file_state(_staged_regular_file(source))
+            digest = hashes.get(destination.suffix[1:])
+            verified = False
+            reused = False
+            for receipt in receipts:
+                old = receipt.get(destination.name, {})
+                if old.get("state", [])[:2] != list(state[:2]):
+                    continue
+                if digest is not None and digest != old["sha256"]:
+                    raise ValueError(f"Receipts disagree for the same BAM inode: {source}")
+                digest = old["sha256"]
+                reused = True
+                verified |= old["state"] == list(state) and old.get("verified_at_ready", True)
+            if digest is None or (reused and not verified):
+                observed_digest = _published_content_hash(source, state)
+                if digest is not None and digest != observed_digest:
+                    raise ValueError(f"Retained BAM pin SHA-256 changed: {source}")
+                digest = observed_digest
+                verified = True
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"Invalid producer SHA-256 for {source}")
+            records[destination.name] = {"state": list(state), "sha256": digest, "verified_at_ready": verified}
+    return records
+
+
+def _verify_bam_member(path: Path, record: Mapping, *, ready_pin: bool, confirm: bool = False) -> tuple[int, ...]:
+    """Ready fixes the producing inode. A published file can also be restored from verified identical bytes."""
+    state = output_file_state(_staged_regular_file(path))
+    if not isinstance(record, Mapping):
+        raise ValueError(f"Invalid retained BAM identity: {path}")
+    saved = record.get("state")
+    digest = record.get("sha256")
+    verified = record.get("verified_at_ready") if ready_pin else True
+    if (type(verified) is not bool or not isinstance(saved, list)
+            or len(saved) != 5 or any(type(v) is not int for v in saved)
+            or (ready_pin and saved[:2] != list(state[:2])) or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError(f"Invalid retained BAM identity: {path}")
+    # Linking and in-place writes can both change ctime. Only a stable content read distinguishes them.
+    if saved != list(state) or (confirm and not verified):
+        if _published_content_hash(path, state) != digest:
+            raise ValueError(f"Retained BAM pin SHA-256 changed: {path}")
+    return state
+
+
+def _ready_bam_members(project: Path, ready: Mapping, config: Mapping, *, confirm=False) -> tuple[Path, ...]:
+    paths = _retained_bam_paths(project, config, ready["outputs"], results=project / "02_work/results_stage")
+    records = ready.get("retained_bams")
+    if not isinstance(records, dict) or records.keys() != {path.name for path in paths}:
+        raise ValueError("Delivery-ready retained BAM inventory disagrees with the final manifest")
+    for path in paths:
+        _verify_bam_member(working_bam_path(path), records[path.name], ready_pin=True, confirm=confirm)
+    return paths
+
+
+@contextmanager
+def _install_retained_bams(transaction: Path, paths: tuple[Path, ...], marker: Path):
+    """Withdraw a failed commit even without BAM retention. Restore any replaced links."""
+    backups = Path(tempfile.mkdtemp(prefix="bam-rollback.", dir=transaction)) if paths else None
+    replaced = []
+    try:
+        for path in paths:
+            source = working_bam_path(path)
+            try:
+                previous = path.lstat()
+            except FileNotFoundError:
+                backup = None
+            else:
+                if not stat.S_ISREG(previous.st_mode):
+                    raise ValueError(f"Retained BAM destination must be a regular file: {path}")
+                if os.path.samestat(previous, _staged_regular_file(source)):
+                    continue
+                backup = backups / path.name
+                os.link(path, backup)
+            replaced.append((path, backup))
+            _publish_hardlink(source.parent, path.parent, Path(path.name))
+        if replaced:
+            _fsync_directory(replaced[0][0].parent)
+        yield
+    except BaseException:
+        marker.unlink(missing_ok=True)
+        _fsync_directory(marker.parent)
+        for path, backup in reversed(replaced):
+            if backup is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(backup, path)
+        if backups is not None:
+            shutil.rmtree(backups)
+        raise
+    else:
+        if backups is not None:
+            shutil.rmtree(backups)
+
+
 def _retained_bam_paths(
     project: Path, config: Mapping[str, object], inventory: Iterable[Mapping[str, object]],
+    *, results: Path | None = None, include_work: bool = False,
 ) -> tuple[Path, ...]:
+    paths = []
+    for cell in _retained_bam_cells(project, config, inventory, results=results, check_work=include_work or results is not None):
+        retained = cell.retained_bam_files
+        if include_work:
+            paths.extend(working_bam_path(path) for path in retained)
+        paths.extend(retained)
+    return tuple(paths)
+
+
+def _retained_bam_cells(project, config, inventory, *, results, check_work):
     layout = ProjectLayout(project / "02_work", project / "03_results", get_backend(config))
-    for directory in (layout.intermediate_dir, layout.intermediate_dir / layout.backend):
+    directories = [layout.intermediate_dir, layout.intermediate_dir / layout.backend]
+    if check_work:
+        work = layout.intermediate_dir / "bam_work"
+        directories.extend((work, work / layout.backend))
+    for directory in directories:
         try:
             mode = directory.lstat().st_mode
         except FileNotFoundError:
@@ -2231,19 +2485,11 @@ def _retained_bam_paths(
     record = next((entry for entry in inventory if entry["path"] == relative), None)
     if record is None:
         raise ValueError(f"Published delivery inventory omits {relative}")
-    reader = read_sealed_final_manifest(layout.result_root / relative, record)
-    if not {"sample_id", "analysis_status"}.issubset(reader.fieldnames or ()):
-        raise ValueError("Final manifest is missing BAM retention identity/status")
-    paths = []
+    reader = read_sealed_final_manifest((results or layout.result_root) / relative, record)
     for row in reader:
         if row["analysis_status"] != "PASS":
             continue
-        if SAMPLE_ID_RE.fullmatch(row["sample_id"]) is None:
-            raise ValueError(f"Invalid retained BAM sample_id: {row['sample_id']!r}")
-        artifacts = cell_artifacts(layout.cell(row["sample_id"]), config["analysis"]["protocol"],
-                                   generate_snp=False, keep_final_bam=True)
-        paths.extend(artifacts.retained_bams)
-    return tuple(paths)
+        yield layout.cell(row["sample_id"])
 
 
 def clean_demux_scratch_after_publish(project_dir: str | Path) -> None:
@@ -2282,9 +2528,35 @@ def _unsealed_project_state_paths(project: Path) -> tuple[str, ...]:
         state_paths.extend(
             f"05_tmp/{child.name}"
             for child in sorted(runtime_tmp.iterdir(), key=lambda item: item.name)
-            if child.name != "xdg_cache"
+            if child.name != "xdg_cache" and child != project / _RAW_INPUT_LOCK
         )
     return tuple(state_paths)
+
+
+def _verified_completed_bam_states(project: Path, config: Mapping, manifest: Mapping) -> dict[Path, tuple[int, ...]]:
+    keep = config["retention"]["keep_final_bam"]
+    paths = _retained_bam_paths(project, config, manifest["outputs"], include_work=not keep)
+    if not keep:
+        for path in paths:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError(f"unretained BAM/index awaits cleanup under the Snakemake lock: {path}")
+        return {}
+
+    proofs = manifest["delivery"].get("retained_bams", {})
+    if not isinstance(proofs, Mapping):
+        raise ValueError("Invalid published retained BAM inventory")
+    states = {}
+    for path in paths:
+        try:
+            states[path] = _verify_bam_member(path, proofs.get(path.name), ready_pin=False)
+        except FileNotFoundError as exc:
+            raise ValueError(f"requested retained BAM/index is missing: {path}") from exc
+    if proofs.keys() != {path.name for path in paths}:
+        raise ValueError("Published retained BAM inventory disagrees with the final manifest")
+    return states
 
 
 def project_status(
@@ -2306,38 +2578,22 @@ def project_status(
         pass
     else:
         try:
-            manifest = load_run_manifest(public_manifest)
+            marker_state = run_manifest_state(public_manifest)
+            manifest = load_run_manifest(public_manifest, validate_outputs=False)
+            output_states = verified_published_output_states(project, manifest)
         except (FileNotFoundError, ValueError) as exc:
             return {
                 "status": "resumable",
                 "reason": f"public manifest will be replaced: {exc}",
             }
         if manifest.get("status") == "complete":
+            reason = "completed delivery found without a launch snapshot to compare"
             if current_snapshot is not None:
                 try:
-                    snapshot = load_run_snapshot(Path(current_snapshot))
+                    bound = bind_run_snapshot(current_snapshot)
+                    snapshot = bound.payload
                     if manifest["run"]["snapshot_id"] == snapshot["snapshot_id"]:
-                        config_path = (
-                            Path(current_snapshot).resolve().parent / "inputs"
-                            / snapshot["input_copies"]["config"]["snapshot_path"]
-                        )
-                        config = load_project_config(config_path)
-                        keep_bam = config["retention"]["keep_final_bam"]
-                        for path in _retained_bam_paths(project, config, manifest["outputs"]):
-                            try:
-                                state = path.stat() if keep_bam else path.lstat()
-                            except FileNotFoundError:
-                                state = None
-                            if keep_bam and (state is None or not stat.S_ISREG(state.st_mode)):
-                                return {
-                                    "status": "resumable",
-                                    "reason": f"requested retained BAM/index is missing: {path}",
-                                }
-                            if not keep_bam and state is not None:
-                                return {
-                                    "status": "resumable",
-                                    "reason": f"unretained BAM/index awaits cleanup under the Snakemake lock: {path}",
-                                }
+                        config = bound.project_config()
                         scratch = project / "02_work" / "demux"
                         try:
                             scratch_mode = scratch.lstat().st_mode
@@ -2350,29 +2606,26 @@ def project_status(
                                     "reason": f"demux scratch awaits cleanup under the Snakemake lock: {scratch}",
                                 }
                             logger.warning("Refusing to resume demux cleanup through a non-directory: %s", scratch)
-                        verify_run_snapshot_inputs(snapshot["basis"])
+                        bam_states = _verified_completed_bam_states(project, config, manifest)
+                        _assert_delivery_current(bound, public_manifest.parent, output_states, bam_states)
+                        if run_manifest_state(public_manifest) != marker_state:
+                            raise ValueError(f"Public delivery changed during verification: {public_manifest}")
                         return {
                             "status": "complete_current",
                             "manifest": str(public_manifest),
                             "delivery_id": manifest.get("delivery", {}).get("id", ""),
                         }
-                except (FileNotFoundError, RuntimeError, KeyError, TypeError):
-                    pass
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                     return {"status": "resumable", "reason": f"could not verify current delivery: {exc}"}
-            return {
-                "status": "resumable",
-                "reason": "completed delivery differs from current inputs/code/environment; reusing compatible Snakemake outputs",
-            }
+                reason = "completed delivery and current launch snapshot have different content addresses"
+            return {"status": "resumable", "reason": reason}
         return {
             "status": "resumable",
             "reason": "public manifest status is not complete; normal execution will repair it",
         }
-
-
     if _unsealed_project_state_paths(project):
         return {
             "status": "resumable",
-            "reason": "existing Snakemake work has no provenance snapshot; preserving and reusing it",
+            "reason": "existing Snakemake work found without a public delivery manifest",
         }
     return {"status": "new"}

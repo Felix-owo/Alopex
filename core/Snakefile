@@ -58,9 +58,10 @@ from alopex.inputs import (
 )
 from alopex.io import canonical_json_bytes, sha256_bytes
 from alopex.delivery import (
-    load_run_snapshot,
+    bind_run_snapshot,
     verify_run_snapshot_inputs,
     publish_delivery,
+    working_bam_path,
     prepare_high_cph_multiqc_sources,
     prepare_sampled_multiqc_sources,
     select_multiqc_samples,
@@ -182,12 +183,15 @@ _snapshot_env = str(os.environ.get("DNA_PIPELINE_RUN_SNAPSHOT", "") or "")
 PROVENANCE_SNAPSHOT_PATH = (
     Path(_snapshot_env).expanduser().resolve() if _snapshot_env else None
 )
-RUN_SNAPSHOT = (
-    load_run_snapshot(PROVENANCE_SNAPSHOT_PATH)
+BOUND_SNAPSHOT = (
+    bind_run_snapshot(PROVENANCE_SNAPSHOT_PATH)
     if PROVENANCE_SNAPSHOT_PATH
     else None
 )
+RUN_SNAPSHOT = BOUND_SNAPSHOT.payload if BOUND_SNAPSHOT else None
 if RUN_SNAPSHOT:
+    if config != BOUND_SNAPSHOT.project_config():
+        raise ValueError("Snakemake configuration differs from the sealed run snapshot")
     _snapshot_inputs = RUN_SNAPSHOT["input_copies"]
     _snapshot_inputs_root = PROVENANCE_SNAPSHOT_PATH.parent / "inputs"
     SAMPLE_MANIFEST = (_snapshot_inputs_root / str(
@@ -270,6 +274,9 @@ DNA_W_SPACER_LEN = int(DEMUX_CONFIG["dna_w_spacer_len"])
 PLATE_RESCUE = DEMUX_CONFIG["plate_rescue"]
 
 KEEP_FINAL_BAM = bool(config["retention"]["keep_final_bam"])
+# Only the locked delivery transaction writes the paths named by a published run.
+BAM_WORK_FILES = tuple(working_bam_path(p) for p in CELL_PATH_PATTERN.retained_bam_files)
+BAM_OUTPUTS = BAM_WORK_FILES if KEEP_FINAL_BAM else tuple(temp(p) for p in BAM_WORK_FILES)
 
 BISCUIT_HIGH_CPH_RETENTION_THRESHOLD = float(BISCUIT_CONFIG["high_cph_retention_threshold"]) if METHYLATION_BACKEND == "biscuit" else None
 GENERATE_SNP = METHYLATION_BACKEND == "rastair" or (METHYLATION_BACKEND == "biscuit" and BISCUIT_CONFIG["generate_snp"])
@@ -281,7 +288,6 @@ BISMARK_SEED_LENGTH = 20
 BISMARK_EFFORT_D = 15
 BISMARK_RESEED_R = 2
 BISMARK_MAX_INSERT = 1000
-BISMARK_ANALYSIS_BAM = CELL_PATH_PATTERN.processed_bam
 BISMARK_NONCONVERSION_PERCENTAGE_CUTOFF = int(BISMARK_CONFIG["non_conversion_percentage_cutoff"]) if METHYLATION_BACKEND == "bismark" else None
 BISMARK_NONCONVERSION_MIN_COUNT = int(BISMARK_CONFIG["non_conversion_minimum_count"]) if METHYLATION_BACKEND == "bismark" else None
 
@@ -637,6 +643,7 @@ rule all:
 
 onstart:
     if RUN_SNAPSHOT:
+        BOUND_SNAPSHOT.assert_current()
         verify_run_snapshot_inputs(RUN_SNAPSHOT["basis"])
     # executor_settings is bound after parsing the Snakefile. Apply it before the first job submission.
     honor_slurm_no_account(workflow)
@@ -648,6 +655,7 @@ onsuccess:
     if PROVENANCE_SNAPSHOT_PATH is not None and any(
         job.rule.name in {"all", "delivery_ready"} for job in workflow.dag.targetjobs
     ):
+        BOUND_SNAPSHOT.assert_current()
         marker = publish_delivery(DELIVERY_READY)
         print(f"Published sealed delivery: {marker.parent}", flush=True)
 
@@ -786,7 +794,7 @@ checkpoint demux:
         json_mqc = update(DEMUX_STATE_DIR / "{sample}" / "demux_mqc.json"),
         manifest = update(DEMUX_STATE_DIR / "{sample}" / "manifest.tsv"),
     params:
-        scientific_identity = scientific_code_identity(('alopex.inputs.write_run_metadata', 'alopex.inputs.write_demux_completion') + (('alopex.inputs.copy_demux_fastq',) if IS_DROPLET else ()), ()),
+        scientific_identity = scientific_code_identity(('alopex.inputs.write_run_metadata', 'alopex.inputs.write_demux_completion'), ()),
         raw_fastq_identity = lambda wc: RAW_FASTQ_IDENTITY[wc.sample],
         sample_name = lambda wc: RAW_SAMPLES_MAP[wc.sample]["sample_id"],
         raw_sample = lambda wc: RAW_SAMPLES_MAP[wc.sample]["raw_sample"],
@@ -875,7 +883,6 @@ checkpoint demux:
             esac
         }}
         publish_in_progress=0
-        demux_scratch_active=0
 
         restore_demux_path() {{
             target="$1"
@@ -936,7 +943,6 @@ checkpoint demux:
             rm -rf -- "$dna_tmp"
             if [[ -n "$report_tmp" ]]; then rm -f -- "$report_tmp.ambiguities.jsonl.gz"; fi
             rm -f -- "$report_tmp" "$mqc_tmp" "$manifest_tmp" "$completion_tmp"
-            if (( demux_scratch_active == 1 )); then dna_pipeline_cleanup_scratch || true; fi
             return "$exit_status"
         }}
         trap cleanup_demux_tmp EXIT
@@ -947,20 +953,12 @@ checkpoint demux:
         completion_tmp="$(dna_pipeline_temporary {output.completion:q})"
 
 
-        dna_write_tmp="$dna_tmp"
         if [[ {params.pipeline_mode:q} == DD-MET[35] ]]; then
             scratch_mb="$({RULE_PYTHON:q} -m alopex droplet-output-disk-mb --spool {params.spool_dir:q})"
-            if dna_pipeline_allocate_scratch {SCRATCH_NAMESPACE:q} demux {params.sample_name:q} "$scratch_mb" {PROJECT_DIR:q} >> {log:q} 2>&1; then
-                demux_scratch_active=1
-                scratch_fs="$(df -Pk "$DNA_PIPELINE_SCRATCH_DIR" | awk 'END{{print $1}}')"
-                project_fs="$(df -Pk {PROJECT_DIR:q} | awk 'END{{print $1}}')"
-                if [[ "$scratch_fs" != "$project_fs" && "$scratch_fs" != tmpfs && "$scratch_fs" != ramfs ]]; then
-                    dna_write_tmp="$DNA_PIPELINE_SCRATCH_DIR/DNA"
-                fi
-            else
-                printf 'WARNING: project scratch unavailable; keeping persistent demux staging in project\n' >> {log:q}
-            fi
-            printf 'demux_write_dir=%s shared_stage_dir=%s scratch_mb=%s\n' "$dna_write_tmp" "$dna_tmp" "$scratch_mb" >> {log:q}
+            # dna_tmp is an exclusive child of 05_tmp, checked to share the destination device.
+            dna_pipeline_check_scratch_space {PROJECT_TMP_DIR:q} "$scratch_mb" >> {log:q} 2>&1
+            printf 'demux_write_dir=%s scratch_mb=%s available_kb=%s required_with_margin_kb=%s\n' \
+                "$dna_tmp" "$scratch_mb" "$DNA_PIPELINE_SCRATCH_AVAILABLE_KB" "$DNA_PIPELINE_SCRATCH_REQUIRED_KB" >> {log:q}
             worker_threads={threads}
         else
             worker_threads=$(({threads} > 2 ? {threads} - 2 : 1))
@@ -971,7 +969,7 @@ checkpoint demux:
               {params.r1_args} \
               {params.r2_args} \
               --barcode-map {input.barcode_map:q} \
-              --dna-out-dir "$dna_write_tmp" \
+              --dna-out-dir "$dna_tmp" \
               --json-report "$report_tmp" \
               --sample-name={params.sample_name:q} \
               --min-matched-read-pairs {params.min_matched_read_pairs} \
@@ -982,13 +980,6 @@ checkpoint demux:
         }}
         if [[ {params.pipeline_mode:q} == DD-MET[35] ]]; then
             run_demux --droplet-spool {params.spool_dir:q} >> {log:q} 2>&1
-            if [[ "$dna_write_tmp" != "$dna_tmp" ]]; then
-                {RULE_PYTHON:q} -m alopex copy-demux-fastq "$dna_write_tmp" "$dna_tmp" --workers {threads} >> {log:q} 2>&1
-            fi
-            if (( demux_scratch_active == 1 )); then
-                dna_pipeline_cleanup_scratch
-                demux_scratch_active=0
-            fi
         else
             run_demux >> {log:q} 2>&1
         fi
@@ -1239,10 +1230,6 @@ if METHYLATION_BACKEND == "biscuit":
             dna_pipeline_release_scratch
             """
 
-    DNA_BAM_OUTPUT = temp(CELL_PATH_PATTERN.dna_bam) if not KEEP_FINAL_BAM else CELL_PATH_PATTERN.dna_bam
-    DNA_BAI_OUTPUT = temp(CELL_PATH_PATTERN.dna_bam_index) if not KEEP_FINAL_BAM else CELL_PATH_PATTERN.dna_bam_index
-
-
     rule bsconv_filter_dna:
         """Identify high-CpH reads and publish the filtered DNA BAM within the same scratch job."""
         input:
@@ -1255,8 +1242,8 @@ if METHYLATION_BACKEND == "biscuit":
         output:
             summary = CELL_PATH_PATTERN.high_cph_summary,
             mqc = temp(CELL_PATH_PATTERN.high_cph_multiqc),
-            dna = DNA_BAM_OUTPUT,
-            dna_bai = DNA_BAI_OUTPUT
+            dna = BAM_OUTPUTS[0],
+            dna_bai = BAM_OUTPUTS[1],
         log:
             classify = LOGS_DIR / "rules/biscuit/{demux_sample}_high_cph_reads.log",
             filter = LOGS_DIR / "rules/biscuit/{demux_sample}_bsconv_dna.log"
@@ -1370,8 +1357,8 @@ if METHYLATION_BACKEND == "biscuit":
         """Run BISCUIT pileup on one cell's filtered BAM and write a bgzip-compressed VCF with variant statistics. Cells without alignments get a valid empty VCF."""
         input:
             demux_completion = current_demux_completion,
-            bam = CELL_PATH_PATTERN.dna_bam,
-            bai = CELL_PATH_PATTERN.dna_bam_index,
+            bam = rules.bsconv_filter_dna.output.dna,
+            bai = rules.bsconv_filter_dna.output.dna_bai,
             index_report = rules.bsconv_filter_dna.output.summary,
             fai = str(REFERENCE_FAI),
             ref = REFERENCE_GENOME
@@ -1701,8 +1688,8 @@ elif METHYLATION_BACKEND == "rastair":
 
         output:
             report = CELL_PATH_PATTERN.cutadapt_json,
-            bam = CELL_PATH_PATTERN.marked_bam if KEEP_FINAL_BAM else temp(CELL_PATH_PATTERN.marked_bam),
-            bai = CELL_PATH_PATTERN.marked_bam_index if KEEP_FINAL_BAM else temp(CELL_PATH_PATTERN.marked_bam_index),
+            bam = BAM_OUTPUTS[0],
+            bai = BAM_OUTPUTS[1],
             qc = INTERMEDIATE_DIR / "rastair/{demux_sample}.alignment_qc.json",
         log:
             main = LOGS_DIR / "rules/rastair/{demux_sample}_align.log",
@@ -1781,8 +1768,8 @@ elif METHYLATION_BACKEND == "rastair":
         """Call TAPS CpGs and SNPs, count host CHG and CHH calls with an assignable strand, and atomically commit the results and QC."""
         group: "taps_cell"
         input:
-            bam = CELL_PATH_PATTERN.marked_bam,
-            bai = CELL_PATH_PATTERN.marked_bam_index,
+            bam = rules.taps_align_mark.output.bam,
+            bai = rules.taps_align_mark.output.bai,
             qc = rules.taps_align_mark.output.qc,
             reference = REFERENCE_GENOME,
 
@@ -1978,9 +1965,11 @@ else:
         group: "bismark_cell"
         input:
             demux_completion = current_demux_completion,
-            bam = rules.bismark_align_dedup.output.bam
+            bam = rules.bismark_align_dedup.output.bam,
+            reference = REFERENCE_GENOME,
+            reference_fai = str(REFERENCE_FAI)
         output:
-            bam = temp(CELL_PATH_PATTERN.processed_bam) if not KEEP_FINAL_BAM else CELL_PATH_PATTERN.processed_bam,
+            bam = BAM_OUTPUTS[0],
             summary = CELL_PATH_PATTERN.high_cph_summary,
             mqc = temp(CELL_PATH_PATTERN.high_cph_multiqc),
         log:
@@ -1997,6 +1986,7 @@ else:
             attempt_no = lambda wildcards, attempt: int(attempt)
         params:
             scientific_identity = scientific_code_identity(('alopex.science.run_bismark_pair_split', 'alopex.science.run_bismark_filter_summary'), ('dna_pipeline_find_single_output',)),
+            reference_identity = ACTIVE_REFERENCE_DIGEST,
             bismark = BISMARK,
             samtools = SAMTOOLS,
             excluded_contigs_json = HIGH_CPH_EXCLUDED_CONTIGS_JSON,
@@ -2032,6 +2022,7 @@ else:
             mkdir -p "$filter_dir"
             {params.python:q} -m alopex split-bismark-pairs \
                 --sample={wildcards.demux_sample:q} \
+                --reference {input.reference:q} \
                 --input-bam {input.bam:q} \
                 --excluded-contigs-json {params.excluded_contigs_json:q} \
                 --bio "$filter_dir/input.bam" --excluded "$tmp/excluded.bam" \
@@ -2094,9 +2085,9 @@ else:
         group: "bismark_cell"
         input:
             demux_completion = current_demux_completion,
-            bam = BISMARK_ANALYSIS_BAM,
-            reference = REFERENCE_GENOME if IS_DROPLET else [],
-            reference_fai = str(REFERENCE_FAI) if IS_DROPLET else []
+            bam = rules.bismark_filter_nonconversion.output.bam,
+            reference = REFERENCE_GENOME,
+            reference_fai = str(REFERENCE_FAI)
         output:
             cov = temp(CELL_PATH_PATTERN.droplet_umi_cov if IS_DROPLET else CELL_PATH_PATTERN.bismark_cov),
             cov_identity = temp(CELL_PATH_PATTERN.bismark_dir / "{demux_sample}.coverage_identity.json"),
@@ -2118,6 +2109,7 @@ else:
             scientific_identity = scientific_code_identity(
                 ('alopex.science.write_bismark_coverage_identity',) + (() if IS_DROPLET else ('alopex.science.mask_bismark_extraction_overlap',)),
                 ('dna_pipeline_find_single_output',)),
+            reference_identity = ACTIVE_REFERENCE_DIGEST,
             umi_identity = DROPLET_UMI_IDENTITY,
             protocol = PROTOCOL_POLICY.name,
             bismark = BISMARK,
@@ -2159,7 +2151,7 @@ else:
             else
                 echo "INFO: stage=bismark_extract allocated_threads={threads} parallel=1" >> {log:q}
                 extract_bam="$tmp/cell_"{wildcards.demux_sample:q}".processed.bam"
-                {RULE_PYTHON:q} -m alopex mask-bismark-overlap --sample={wildcards.demux_sample:q} {input.bam:q} "$extract_bam"
+                {RULE_PYTHON:q} -m alopex mask-bismark-overlap --sample={wildcards.demux_sample:q} --reference {input.reference:q} {input.bam:q} "$extract_bam"
                 {params.bismark:q} extract \
                     --gzip --bedGraph --comprehensive --parallel 1 --include_overlap \
                     --output_dir "$out" \
@@ -2274,8 +2266,11 @@ def current_multiqc_source_inputs(wildcards, samples=None):
 
 
 def current_final_manifest_qc_inputs(wildcards):
-    return [str(path) for sample in get_demuxed_samples()
-            for path in current_cell_artifacts(sample).final_qc]
+    inputs = []
+    for sample in get_demuxed_samples():
+        artifacts = current_cell_artifacts(sample)
+        inputs.extend(str(working_bam_path(p) if p in artifacts.retained_bams else p) for p in artifacts.final_qc)
+    return inputs
 
 
 rule multiqc:

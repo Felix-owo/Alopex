@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import stat as _qc_lock_stat
@@ -22,24 +23,26 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from . import CSV_NUMERIC_NA
 from ..config import (
     DD_CONSENSUS,
     DD_PROTOCOLS,
     DROPLET_DESIGN_SHA256,
     CPG_REPRESENTATIONS,
     get_backend,
-    load_project_config,
+    get_protocol,
     primary_analysis_contigs,
     read_fasta_index,
     reference_sequence_identity,
     validate_downstream_reference,
     validate_tss_reference,
 )
-from ..delivery import (load_run_manifest, load_run_snapshot, output_file_state,
+from ..delivery import (bind_run_snapshot, load_run_manifest, output_file_state,
                         read_sealed_final_manifest, run_manifest_state, verified_published_output_states)
 from ..identity import PythonSourceGraph, capture_loaded_source_codes, assert_loaded_sources_current
 from ..io import _fsync_directory, sha256_file, project_temporary_parent, stat_if_present
@@ -74,6 +77,7 @@ REQUIRED_MANIFEST_FIELDS = {
     "no_primary_pairs",
     "duplicate_pairs",
     "postdedup_pairs",
+    "high_cph_role",
     "high_cph_assessed_pairs",
     "high_cph_flagged_pairs",
     "high_cph_removed_pairs",
@@ -131,10 +135,12 @@ class SealedQCContext:
     output_inventory: Mapping[str, Mapping[str, object]]
     marker_state: tuple[int, ...]
     output_states: Mapping[str, tuple[int, ...]]
+    assert_snapshot_current: Callable[[], None]
     assert_reference_current: Callable[[], None]
 
     def assert_current(self) -> None:
-        """Check the public completion record, final sample manifest, and reference of the loaded delivery."""
+        """Check the snapshot, public completion record, final sample manifest and reference."""
+        self.assert_snapshot_current()
         _check_delivery_file(self.run_manifest_path, self.marker_state, manifest=True)
         self.assert_output_current("QC_Results/sample_manifest.tsv")
         self.assert_reference_current()
@@ -208,7 +214,8 @@ def load_sealed_qc_context(
     if snapshot_id != delivery_id:
         raise ValueError("Published delivery_id and run snapshot_id disagree")
     snapshot_path = Path(str(run.get("snapshot_path", ""))).expanduser().resolve()
-    snapshot = load_run_snapshot(snapshot_path)
+    bound = bind_run_snapshot(snapshot_path)
+    snapshot = bound.payload
     if snapshot.get("snapshot_id") != snapshot_id:
         raise ValueError("run_manifest and run snapshot content address disagree")
     basis = _mapping(snapshot.get("basis"), "snapshot basis")
@@ -232,8 +239,7 @@ def load_sealed_qc_context(
 
     input_copies = _mapping(snapshot.get("input_copies"), "snapshot input copies")
     config_copy = _mapping(input_copies.get("config"), "snapshot config copy")
-    snapshot_config_path = snapshot_path.parent / "inputs" / str(config_copy["snapshot_path"])
-    config = load_project_config(snapshot_config_path)
+    config = bound.project_config()
 
     analysis = _mapping(config.get("analysis"), "snapshot config analysis")
     run_species = str(run.get("species", "")).strip()
@@ -284,7 +290,7 @@ def load_sealed_qc_context(
         snapshot_path=snapshot_path,
         snapshot=snapshot,
         snapshot_id=snapshot_id,
-        snapshot_config_path=snapshot_config_path,
+        snapshot_config_path=bound.config_path,
         snapshot_config_sha256=str(config_copy.get("sha256", "")),
         config=config,
         pipeline_root=pipeline_root,
@@ -295,6 +301,7 @@ def load_sealed_qc_context(
         output_inventory=output_inventory,
         marker_state=marker_state,
         output_states=output_states,
+        assert_snapshot_current=bound.assert_current,
         assert_reference_current=assert_reference_current,
     )
     context.assert_current()
@@ -327,20 +334,18 @@ def _inventory_record_for_project_file(
 
 
 def _required_nonnegative_int(row: Mapping[str, str], key: str, sample_id: str) -> int:
-    value = str(row.get(key, "") or "").strip()
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise ValueError(f"Cell {sample_id!r} has invalid integer {key}={value!r}") from exc
-    if parsed < 0:
-        raise ValueError(f"Cell {sample_id!r} has negative {key}={parsed}")
-    return parsed
+    value = row.get(key, "")
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError(f"Cell {sample_id!r} has invalid integer {key}={value!r}")
+    return int(value)
 
 
 def _required_percentage(
     row: Mapping[str, str], key: str, sample_id: str
 ) -> float:
     value = str(row.get(key, "") or "").strip()
+    if not value.isascii() or "_" in value:
+        raise ValueError(f"Cell {sample_id!r} has invalid percentage {key}={value!r}")
     try:
         parsed = float(value)
     except ValueError as exc:
@@ -366,7 +371,7 @@ def read_active_cells(
     manifest, record = _inventory_record_for_project_file(
         context, FINAL_MANIFEST, label="final sample manifest"
     )
-    reader = read_sealed_final_manifest(manifest, record)
+    reader = read_sealed_final_manifest(manifest, record, required=REQUIRED_MANIFEST_FIELDS)
     active = _active_manifest_cells(reader, protocol=context.config["analysis"]["protocol"],
                                     backend=context.methylation_backend, representation=context.cpg_representation)
     if not active:
@@ -383,29 +388,13 @@ def read_active_cells(
 
 def _active_manifest_cells(reader, *, protocol, backend, representation, selected=None):
     """Parse selected active cells using the sealed backend's count, rate, and coordinate conventions."""
-    missing = sorted(REQUIRED_MANIFEST_FIELDS - set(reader.fieldnames or ()))
-    if missing:
-        raise ValueError(
-            "Current sample_manifest.tsv is missing required field(s): "
-            + ", ".join(missing)
-        )
-
     active: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    high_cph_role = get_protocol(protocol).high_cph_role
     for raw_row in reader:
-        row = {str(key): str(value or "").strip() for key, value in raw_row.items()}
-        if not (
-            row["dna_status"] == "Pass"
-            and row["analysis_status"] == "PASS"
-            and row["backend_qc_status"] == "PASS"
-        ):
+        if raw_row["analysis_status"] != "PASS":
             continue
+        row = {key: value.strip() for key, value in raw_row.items()}
         sample_id = row["sample_id"]
-        if not sample_id:
-            raise ValueError("Active row in sample_manifest.tsv has an empty sample_id")
-        if sample_id in seen:
-            raise ValueError(f"Duplicate active sample_id in sample_manifest.tsv: {sample_id}")
-        seen.add(sample_id)
         if selected is not None and sample_id not in selected:
             continue
         if not row["project_sample_id"]:
@@ -439,6 +428,8 @@ def _active_manifest_cells(reader, *, protocol, backend, representation, selecte
         )
         if cell["pair_qc_metric_unit"] != "read_pairs":
             raise ValueError(f"Cell {sample_id!r} does not use read-pair QC units")
+        if cell["high_cph_role"] != high_cph_role:
+            raise ValueError(f"Cell {sample_id!r} has an invalid high-CpH role")
         expected_policy = {
             "biscuit": "biscuit_any_primary_pair_funnel",
             "bismark": "bismark_unique_concordant",
@@ -509,11 +500,15 @@ def _active_manifest_cells(reader, *, protocol, backend, representation, selecte
                 _required_nonnegative_int(row, key, sample_id)
                 for key in ("discordant_pairs", "quality_rejected_pairs")
             )
-            if row.get("high_cph_role") != "not_applicable":
-                raise ValueError(f"Cell {sample_id!r} has an invalid TAPS high-CpH role")
+            candidate, oriented, ambiguous = (
+                _required_nonnegative_int(row, key, sample_id) for key in
+                ("non_cpg_candidate_pairs", "non_cpg_oriented_pairs", "non_cpg_ambiguous_pairs")
+            )
             modified = sum(_required_nonnegative_int(row, f"non_cpg_{ctx}_mod", sample_id) for ctx in ("chg", "chh"))
             total = modified + sum(_required_nonnegative_int(row, f"non_cpg_{ctx}_unmod", sample_id) for ctx in ("chg", "chh"))
-            if total != _required_nonnegative_int(row, "non_cpg_observations", sample_id):
+            if (total != _required_nonnegative_int(row, "non_cpg_observations", sample_id)
+                    or oriented + ambiguous != candidate or candidate > cell["postdedup_pairs"]
+                    or (total and not oriented)):
                 raise ValueError(f"Cell {sample_id!r} has inconsistent TAPS non-CpG counts")
             expected_pct = 100.0 * modified / total if total else float("nan")
             if not (np.isnan(expected_pct) and np.isnan(cell["non_cpg_methylation_pct"])) and not np.isclose(expected_pct, cell["non_cpg_methylation_pct"], rtol=1e-12, atol=1e-12):
@@ -530,17 +525,22 @@ def _active_manifest_cells(reader, *, protocol, backend, representation, selecte
             rejection_total = cell["unmapped_pairs"] + cell["no_primary_pairs"]
         if rejection_total != cell["backend_rejected_pairs"]:
             raise ValueError(f"Cell {sample_id!r} rejection categories do not close")
+        cell["expected_cpg_coverage"] = None if cell["final_retained_pairs"] else 0
         if row["protocol"] in DD_PROTOCOLS:
             tag = DD_CONSENSUS[row["protocol"]]
             if (cell["duplicate_pairs"] != 0 or row.get("molecule_qc_metric_unit") != tag.unit
                     or row.get("tag_source") != tag.source):
                 raise ValueError(f"Cell {sample_id!r} mixes Droplet pair and molecule counts")
-            read_count, umi_count, ambiguous_count = (
+            read_count, resolved_count, ambiguous_count = (
                 _required_nonnegative_int(row, key, sample_id) for key in
                 ("cpg_read_observations", tag.count_field, tag.ambiguous_field)
             )
-            if umi_count + ambiguous_count > read_count:
+            # A tied representative needs evidence on both sides of the consensus.
+            if ((not cell["final_retained_pairs"] and read_count)
+                    or bool(read_count) != bool(resolved_count + ambiguous_count)
+                    or resolved_count + 2 * ambiguous_count > read_count):
                 raise ValueError(f"Cell {sample_id!r} has inconsistent Droplet molecule counts")
+            cell["expected_cpg_coverage"] = resolved_count
         if cell["duplicate_pairs"] > cell["backend_accepted_pairs"]:
             raise ValueError(f"Cell {sample_id!r} duplicate pairs exceed accepted pairs")
         if (
@@ -549,7 +549,7 @@ def _active_manifest_cells(reader, *, protocol, backend, representation, selecte
         ):
             raise ValueError(f"Cell {sample_id!r} post-dedup pair count is inconsistent")
         if not (
-            cell["high_cph_removed_pairs"] <= cell["high_cph_flagged_pairs"]
+            cell["high_cph_removed_pairs"] == cell["high_cph_flagged_pairs"]
             <= cell["high_cph_assessed_pairs"] <= cell["postdedup_pairs"]
         ):
             raise ValueError(f"Cell {sample_id!r} high-CpH pair counts are inconsistent")
@@ -583,6 +583,7 @@ def build_qc_records(
             "demux_dna_reads_count": int(cell["demux_dna_reads_count"]),
             "cpg_file": Path(cell["cpg_file"]),
             "cpg_output_identity": dict(cell["cpg_output_identity"]),
+            "expected_cpg_coverage": cell["expected_cpg_coverage"],
             "methylation_backend": context.methylation_backend,
             "mapping_policy": str(cell["mapping_policy"]),
             "native_mapping_pct": float(cell["native_mapping_pct"]),
@@ -642,18 +643,15 @@ def source_identity(
         path = Path(raw_path).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Downstream identity input is missing: {path}")
-        stat = path.stat()
-        extra_entries.append(
-            {
-                "role": str(role),
-                "path": str(path),
-                "size_bytes": stat.st_size,
-                "mtime_ns": stat.st_mtime_ns,
-            }
-        )
+        if path == sealed.reference_fai:
+            binding = sealed.snapshot["basis"]["reference"]["content"]["fai"]
+        else:
+            binding = _content_binding(path)
+        extra_entries.append({"role": str(role), "path": str(path),
+                              "size_bytes": binding["size_bytes"], "sha256": binding["sha256"]})
 
     payload: dict[str, object] = {
-        "schema_version": 5,
+        "schema_version": 6,
         "selection": "sealed_delivery_inventory",
         "delivery_id": sealed.delivery_id,
         "snapshot_id": sealed.snapshot_id,
@@ -1086,8 +1084,9 @@ _QC_SITE_COUNTS = (
 def _read_qc_table(path: Path) -> pd.DataFrame:
     """Read site counts and identities from the original CSV text. Preserve missingness and precision in ratios."""
     frame = pd.read_csv(
-        path, converters=dict.fromkeys(QC_INFO_COLUMNS[:3], str),
-        dtype=dict.fromkeys(_QC_SITE_COUNTS, str), float_precision="round_trip",
+        path, dtype=dict.fromkeys((*QC_INFO_COLUMNS[:3], *_QC_SITE_COUNTS), str),
+        keep_default_na=False, na_values=dict.fromkeys(QC_INFO_COLUMNS[3:], CSV_NUMERIC_NA),
+        float_precision="round_trip",
     )
     for column in _QC_SITE_COUNTS:
         frame[column] = _nonnegative_counts(frame[column])
@@ -1126,7 +1125,7 @@ def _bounded_cpg_workers(requested: int, task_count: int) -> int:
     return min(effective_cpu_count(requested), MAX_CPG_WORKERS, task_count)
 
 
-def _atomic_write_csv(df: pd.DataFrame, path: Path, *, before_commit=None) -> None:
+def _atomic_write_csv(df: pd.DataFrame, path: Path, *, before_commit=None) -> Callable[[], None]:
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1147,22 +1146,35 @@ def _atomic_write_csv(df: pd.DataFrame, path: Path, *, before_commit=None) -> No
             os.fsync(handle.fileno())
         if before_commit is not None:
             before_commit()
-        os.replace(temporary, path)
+        check_output = _replace_checked_output(temporary, path)
         temporary = None
-        _fsync_directory(path.parent)
+        return check_output
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def _replace_checked_output(staged: Path, destination: Path, check_inputs: Callable[[], None]) -> None:
-    """Install a synced QC output under its writer lock and withdraw it if the final input check or sync fails."""
+def _replace_checked_output(staged: Path, destination: Path, check_inputs=None) -> Callable[[], None]:
+    """Install under the QC lock and return a guard for the installed file through the final receipt."""
     owned = staged.lstat()
-    check_inputs()
+    if check_inputs is not None:
+        check_inputs()
     os.replace(staged, destination)
     try:
+        installed = output_file_state(destination.lstat())
+        # Rename can change ctime. Bind it immediately after the move, before syncing or reading metadata.
+        if installed[:-1] != output_file_state(owned)[:-1]:
+            raise ValueError(f"Output changed during downstream publication: {destination}")
+
+        def check_output():
+            if output_file_state(destination.lstat()) != installed:
+                raise ValueError(f"Output changed during downstream publication: {destination}")
+
         _fsync_directory(destination.parent)
-        check_inputs()
+        if check_inputs is not None:
+            check_inputs()
+        check_output()
+        return check_output
     except BaseException as exc:
         try:
             if os.path.samestat(owned, destination.lstat()):
@@ -1174,7 +1186,7 @@ def _replace_checked_output(staged: Path, destination: Path, check_inputs: Calla
         raise
 
 
-def _atomic_write_json(payload: dict, path: Path, *, before_commit) -> None:
+def _atomic_write_json(payload: dict, path: Path, *, before_commit) -> Callable[[], None]:
     """Publish a completion record under the downstream lock and recheck its inputs after directory sync."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1194,8 +1206,9 @@ def _atomic_write_json(payload: dict, path: Path, *, before_commit) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        _replace_checked_output(temporary, path, before_commit)
+        check_output = _replace_checked_output(temporary, path, before_commit)
         temporary = None
+        return check_output
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -1225,18 +1238,14 @@ def _published_file_binding(path: Path) -> dict:
 
 def _reference_guard(*paths: Path | None, before_commit=None) -> Callable[[], None]:
     """Bind the observed reference file state for an immediate recheck. Use content alone for the resulting identity."""
-    def state(path):
-        stat = path.stat()
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-    observed = [(Path(path), state(Path(path))) for path in paths if path is not None]
+    observed = [(Path(path), output_file_state(Path(path).stat())) for path in paths if path is not None]
 
     def assert_current():
         if before_commit is not None:
             before_commit()
         for path, expected in observed:
             try:
-                current = state(path)
+                current = output_file_state(path.stat())
             except OSError as exc:
                 raise ValueError(f"Reference input changed during downstream computation: {path}") from exc
             if current != expected:
@@ -1476,7 +1485,7 @@ def compute_cpg_signal_composition(
         if (comp[column] > remaining).any():
             raise ValueError("Classified CpG coverage exceeds total coverage")
         remaining = remaining - comp[column]
-        base[rate] = (comp[column] / denominator).fillna(0.0) * 100.0
+        base[rate] = comp[column] / denominator * 100.0
     base["Signal_Composition_Rule"] = "primary_nuclear_chromosomes"
     comp_out = base[list(COMPOSITION_CACHE_COLUMNS)].copy()
     _atomic_write_csv(comp_out, cache_path, before_commit=before_commit)
@@ -1606,9 +1615,11 @@ def _select_tss_cells(df_qc: pd.DataFrame, fraction: float, seed: int) -> tuple[
         raise ValueError("TSS sampling requires nonempty CloneID values")
     selected_ids = []
     clone_counts = []
+    # Preserve decimal boundaries such as 100 * 0.07 before applying the ceiling.
+    rate = Fraction(str(fraction))
     for clone, group in df_qc.groupby("CloneID", sort=True):
         ids = group["Sample_ID"].astype(str).tolist()
-        count = len(ids) if len(ids) < 10 or fraction == 1 else min(100, int(np.ceil(len(ids) * fraction)))
+        count = len(ids) if len(ids) < 10 or rate == 1 else min(100, math.ceil(len(ids) * rate))
         ranked = sorted(ids, key=lambda sid: (
             hashlib.sha256(json.dumps([int(seed), sid], ensure_ascii=True).encode()).hexdigest(), sid
         ))
@@ -1833,9 +1844,14 @@ def _export_qc(
                 assert_current()
                 _invalidate_completion(paths.input_identity)
 
-            _atomic_write_csv(df_qc, paths.qc_info, before_commit=before_csv_commit)
+            check_table = _atomic_write_csv(df_qc, paths.qc_info, before_commit=before_csv_commit)
             identity["qc_table"] = _content_binding(paths.qc_info)
-            _atomic_write_json(identity, paths.input_identity, before_commit=assert_current)
+
+            def check_generation():
+                assert_current()
+                check_table()
+
+            _atomic_write_json(identity, paths.input_identity, before_commit=check_generation)
 
 
 @njit(cache=True, nogil=True)
@@ -1903,7 +1919,15 @@ class _SinglePassCells:
                 future.cancel()
 
 
-def _calculate_cpg_products(reader, cfg, selected, zero_mapped, bed, single_tmp, counts_tmp):
+def _checked_cpg_coverage(sid, depths, expected):
+    """Reconcile all contigs, including controls and fully unmethylated calls."""
+    total = sum(map(int, depths))
+    if expected is not None and total != expected:
+        raise ValueError(f"Cell {sid!r} has CpG coverage {total}, expected {expected} from the final manifest")
+    return total
+
+
+def _calculate_cpg_products(reader, cfg, selected, expected_coverage, bed, single_tmp, counts_tmp):
     base = reader.uns["cpg_coordinate_base"]
     reference = reader.reference
     names = reference.reference_seq_name.tolist()
@@ -1928,13 +1952,12 @@ def _calculate_cpg_products(reader, cfg, selected, zero_mapped, bed, single_tmp,
 
     def calculate(sid, row):
         is_empty = not len(row.indices)
-        if not is_empty and sid in zero_mapped:
-            raise ValueError(f"Zero-mapped cells must have an empty current CpG result: {sid}")
         sites, depth, fractions, cell_mc, cell_cov = _summarize_cpg_row(
             row.indices, row.methyl, row.coverage, offsets, categories, windows, base)
+        total = _checked_cpg_coverage(sid, depth, expected_coverage.get(sid))
         means = [fractions[i]/sites[i]*100 if sites[i] else np.nan for i in range(3)]
         stats = (sid, sites[0], means[0], sites[1], means[1], sites[2], means[2],
-                 depth[1], depth[2], depth[3], depth[0], depth.sum(), depth[0])
+                 depth[1], depth[2], depth[3], depth[0], total, depth[0])
         counts = _coverage_bins(row.indices, row.coverage, offsets, bins, cfg.gini_bin_size, base, primary)
         counts.sort()
         chrom = list(diagnostics.chromosome_row(reference, offsets, row, sid, classes))
@@ -2037,10 +2060,13 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
     pipeline_qc = pd.DataFrame.from_records(records)
     _log(f"QC input: {len(records)} cells. Species: {cfg.genome}. CPU budget: {workers}")
     sources = {record["sample_id"]: record["cpg_file"] for record in records}
+    output_checks = []
     def assert_current():
         check_references()
         for record in records:
             sealed.assert_output_current(record["cpg_output_identity"]["path"])
+        for check_output in output_checks:
+            check_output()
     if len(sources)!=len(records):
         raise ValueError("Sealed CpG samples must be unique")
     ids = sorted(sources)
@@ -2090,7 +2116,8 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
     base = _source_cpg_coordinate_base(sealed.cpg_representation)
     sizes = _read_chrom_sizes(cfg.ref_fai)
     reader = _SinglePassCells(sources, sizes, base, sealed.cpg_representation, workers)
-    zero_mapped = {r["sample_id"] for r in records if r["backend_accepted_pairs"] == 0}
+    expected_coverage = {r["sample_id"]: r["expected_cpg_coverage"] for r in records
+                         if r["expected_cpg_coverage"] is not None}
     temp_dir = project_temporary_parent(paths.qc_info)
     with tempfile.TemporaryDirectory(prefix="cpg-products.", dir=temp_dir) as folder:
         work = Path(folder)
@@ -2098,7 +2125,7 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
         counts_tmp = work/paths.doublet_counts.name if droplet else None
         stage(3, "Decode once, summarize, and write SingleCpG" if single_tmp else "Decode once and summarize CpG")
         stats, gini, chromosome, tss, empty = _calculate_cpg_products(
-            reader, cfg, selected, zero_mapped, bed, single_tmp, counts_tmp)
+            reader, cfg, selected, expected_coverage, bed, single_tmp, counts_tmp)
         stage(4, "Merge pipeline QC by cell identity")
         frame = _merge_pipeline_qc(pipeline_qc, stats[list(MAPPING_STAT_COLUMNS)])
         composition = stats[["Sample_ID",*COMPOSITION_COV_COLS]]
@@ -2124,16 +2151,14 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
             _invalidate_completion(paths.single_schema)
             _fsync_file(single_tmp)
             assert_current()
-            os.replace(single_tmp, paths.single_cpg)
-            _fsync_directory(paths.single_cpg.parent)
+            output_checks.append(_replace_checked_output(single_tmp, paths.single_cpg))
             identity["single_cpg_ctime_ns"] = paths.single_cpg.lstat().st_ctime_ns
         generation = uuid.uuid4().hex
         identity["cpg_generation"] = generation
         identity["empty_cpg_sample_ids"] = sorted(empty)
         if counts_tmp is not None:
             _fsync_file(counts_tmp)
-            os.replace(counts_tmp, paths.doublet_counts)
-            _fsync_directory(paths.doublet_counts.parent)
+            output_checks.append(_replace_checked_output(counts_tmp, paths.doublet_counts))
             identity["doublet_counts"] = _published_file_binding(paths.doublet_counts)
             identity["doublet_counts_ctime_ns"] = paths.doublet_counts.lstat().st_ctime_ns
         else:
@@ -2146,17 +2171,16 @@ def _run_pipeline_impl(paths, cfg, workers, recompute, *, sealed_context=None):
         else:
             _remove_skipped_tss(paths)
         for destination in destinations:
-            os.replace(work/destination.name, destination)
-            _fsync_directory(destination.parent)
+            output_checks.append(_replace_checked_output(work/destination.name, destination))
         identity["diagnostic_artifacts"] = {path.name: _content_binding(path) for path in destinations}
         if single_tmp is not None:
-            _atomic_write_json({"input": {"cpg_generation": generation, "delivery_id": sealed.delivery_id,
-                                          "cpg_coordinate_base": base,
-                                          "cpg_interval_convention": matrices.SINGLE_CPG_INTERVAL_CONVENTION,
-                                          "bed_sha256": identity["context"]["bed"],
-                                          "source_cpg_representation": sealed.cpg_representation},
-                                "h5ad": _published_file_binding(paths.single_cpg)},
-                               paths.single_schema, before_commit=assert_current)
+            schema = {"input": {"cpg_generation": generation, "delivery_id": sealed.delivery_id,
+                                "cpg_coordinate_base": base,
+                                "cpg_interval_convention": matrices.SINGLE_CPG_INTERVAL_CONVENTION,
+                                "bed_sha256": identity["context"]["bed"],
+                                "source_cpg_representation": sealed.cpg_representation},
+                      "h5ad": _published_file_binding(paths.single_cpg)}
+            output_checks.append(_atomic_write_json(schema, paths.single_schema, before_commit=assert_current))
         _export_qc(paths, frame, pipeline_qc, ids, identity, sealed, before_commit=assert_current)
     _log(f"Stage complete. Elapsed: {time.perf_counter()-stage_start:.2f}s")
     _log(f"QC complete. Total elapsed: {time.perf_counter()-overall_t0:.2f}s")
@@ -2244,7 +2268,7 @@ def load_cpg_density_frame(
 
     composition_cache_path = run_paths.composition_cache
     composition = pd.read_csv(
-        composition_cache_path, converters={"Sample_ID": str}, dtype={"Sample_CpG_Signals": str},
+        composition_cache_path, dtype={"Sample_ID": str, "Sample_CpG_Signals": str}, keep_default_na=False,
     )
     for column in ("Sample_ID", "Sample_CpG_Signals"):
         if column not in composition.columns:

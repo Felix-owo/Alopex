@@ -488,10 +488,10 @@ if [[ "$DNA_PIPELINE_PROJECT_STATUS" == complete_current ]]; then
     printf 'No workflow work is required. Snakemake state was left untouched.\n'
     exit 0
 elif [[ "$DNA_PIPELINE_PROJECT_STATUS" == resumable ]]; then
-    if [[ -n "$DNA_PIPELINE_PROJECT_STATUS_REASON" ]]; then
-        printf 'Resuming existing project state: %s\n' "$DNA_PIPELINE_PROJECT_STATUS_REASON"
+    if (( DNA_PIPELINE_READ_ONLY )); then
+        printf 'Planning from existing project state: %s\n' "${DNA_PIPELINE_PROJECT_STATUS_REASON:-Snakemake will show the planned jobs.}"
     else
-        printf 'Resuming existing project state; Snakemake will decide the minimal rerun set.\n'
+        printf 'Resuming existing project state: %s\n' "${DNA_PIPELINE_PROJECT_STATUS_REASON:-Snakemake will select reusable outputs.}"
     fi
 fi
 

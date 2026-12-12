@@ -13,6 +13,7 @@ control:
   - rich>=15,<16
   - psutil>=7.2,<8
   - snakemake>=9.25,<10
+  - snakemake-interface-common!=1.23.1
   - snakemake-executor-plugin-slurm>=2.7,<3
   - rust>=1.97,<1.98
 biscuit:
@@ -89,11 +90,11 @@ notebook:
   - backports.zstd>=1.8,<2
   - ipykernel
   - ipython>=9,<10
-  - jupyterlab
+  - jupyterlab>=4.6.7,<5
   - matplotlib-base>=3.9,<4
   - numba>=0.61,<0.63
   - numpy>=2,<2.3
-  - packaging>=24,<26
+  - packaging>=24,<27
   - psutil>=7.2,<8
   - pandas>=2.2,<3
   - h5py>=3.11,<4

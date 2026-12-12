@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import sys
 
 _LOADED_MODULE_CODE = sys._getframe().f_code
@@ -37,6 +38,7 @@ class RawQCProject:
     chrom_sizes: dict[str, int]
     coordinate_base: int
     delivery_id: str
+    sample_manifest_sha256: str
     reference_path: Path
     tss_bed: Path
     assert_current: Callable[[], None]
@@ -86,7 +88,9 @@ def load_raw_project(
         raise ValueError(f"Expected a completed Alopex delivery in {project / '03_results'}")
     delivery_id = qc._manifest_delivery_id(manifest)
     run = manifest["run"]
-    snapshot = load_run_snapshot_basis(run["snapshot_path"])
+    snapshot_path = Path(run["snapshot_path"]).resolve()
+    snapshot_state = qc.output_file_state(snapshot_path.lstat())
+    snapshot = load_run_snapshot_basis(snapshot_path)
     basis = snapshot["basis"]
     analysis = basis["analysis"]
     representation = run["cpg_representation"]
@@ -100,7 +104,7 @@ def load_raw_project(
     records = {record["path"]: record for record in manifest["outputs"]}
     table = qc.FINAL_MANIFEST
     table_key = table.relative_to("03_results").as_posix()
-    reader = read_sealed_final_manifest(project / table, records[table_key])
+    reader = read_sealed_final_manifest(project / table, records[table_key], required=qc.REQUIRED_MANIFEST_FIELDS)
     rows = qc._active_manifest_cells(reader, protocol=analysis["protocol"], backend=analysis["methylation_backend"],
                                      representation=representation, selected=None if sample_ids is None else set(sample_ids))
     active = {cell["sample_id"]: cell for cell in rows}
@@ -115,11 +119,16 @@ def load_raw_project(
     base = qc._source_cpg_coordinate_base(representation)
     cpg_dir = project / "03_results/CpG"
     files = tuple(Path(cell["cpg_path"]).name for cell in cells)
-    selected_outputs = {table_key, *(f"CpG/{name}" for name in files)}
+    selected_outputs = {table_key}
+    for cell, name in zip(cells, files, strict=True):
+        key = f"CpG/{name}"
+        cell["cpg_output_identity"] = records[key]
+        selected_outputs.add(key)
     output_states = verified_published_output_states(project, manifest, paths=selected_outputs)
 
     def check_delivery():
         qc._check_delivery_file(manifest_file, state, manifest=True)
+        qc._check_delivery_file(snapshot_path, snapshot_state)
         for relative, expected in output_states.items():
             qc._check_delivery_file(project / "03_results" / relative, expected)
         assert_reference_current()
@@ -128,7 +137,7 @@ def load_raw_project(
     tss_bed = qc._resolve_tss_paths(run["species"], pipeline_root=Path(manifest["pipeline"]["source_root"]))
     check_delivery()
     return RawQCProject(project, cpg_dir, files, cells, run["species"], sizes,
-                        base, delivery_id, reference_path, tss_bed, check_delivery)
+                        base, delivery_id, records[table_key]["sha256"], reference_path, tss_bed, check_delivery)
 
 
 @dataclass(frozen=True)
@@ -189,15 +198,14 @@ def summarize_raw_qc(
         path = project.cpg_dir / filename
         with qc._managed_cpg_text(path) as stream:
             row = matrix.read_cpg_counts(stream, path, reference, base)
-        if len(row.indices) and cell["backend_accepted_pairs"] == 0:
-            raise ValueError(f"Zero-mapped cells must have an empty current CpG result: {sid}")
 
         # QC uses the same compensated sums as the processor. No 1 Mb matrix is built here.
         sites, coverage, fractions, _, _ = qc._summarize_cpg_row(
             row.indices, row.methyl, row.coverage, offsets, categories, window_offsets, base,
         )
         means = np.divide(fractions, sites, out=np.full(5, np.nan), where=sites > 0)
-        signals = (coverage / coverage.sum() * 100) if coverage.sum() else np.zeros(5)
+        total = qc._checked_cpg_coverage(sid, coverage, cell["expected_cpg_coverage"])
+        signals = coverage / total * 100 if total else np.full(5, np.nan)
         depths = qc._coverage_bins(row.indices, row.coverage, offsets, bins, bin_size, base, categories == 0)
         cell_summary = {
             "Sample_ID": sid,
@@ -255,6 +263,13 @@ def summarize_raw_qc(
     chr1 = chromosomes.loc[chromosomes["chrom"].eq("chr1")].set_index("Sample_ID")["coverage"]
     samples["chr1_reads_ratio"] = samples["sample"].map(chr1 / coverage.where(coverage > 0))
     samples["alopex_delivery_id"] = project.delivery_id
+    samples["alopex_sample_manifest_sha256"] = project.sample_manifest_sha256
+    samples["alopex_cpg_sha256"] = [cell["cpg_output_identity"]["sha256"] for cell in project.cells]
+    # Bind the measured primary-strand count before the editable sample sheet leaves compact QC.
+    samples["alopex_ncg_sha256"] = [
+        hashlib.sha256(f"{sid}\0{digest}\0{count}".encode()).hexdigest()
+        for sid, digest, count in zip(samples["sample"], samples["alopex_cpg_sha256"], samples["nCG"], strict=True)
+    ]
     tss = diagnostics.tss_profile_frame(profiles)
     if tss_index is not None:
         samples["TSS_score"] = samples["sample"].map(_tss_scores(tss))

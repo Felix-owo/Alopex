@@ -58,12 +58,12 @@ Process one human DD-MET3 library called `Patient001`. Use a prepared Alopex ins
 
 ### Get Alopex
 
-Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v19.10.1.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v19.10.1 release](https://github.com/Felix-owo/Alopex/releases/tag/v19.10.1), then verify and extract the archive.
+Install Conda, Git, curl, gzip, and a C compiler. Download `Alopex-v20.tar.gz`, `SHA256SUMS`, and `SOURCE_SHA256SUMS` from the [v20 release](https://github.com/Felix-owo/Alopex/releases/tag/v20), then verify and extract the archive.
 
 ```bash
 shasum -a 256 -c SHA256SUMS &&
-  tar -xzf Alopex-v19.10.1.tar.gz &&
-  cd Alopex-v19.10.1
+  tar -xzf Alopex-v20.tar.gz &&
+  cd Alopex-v20
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` is equivalent.
@@ -221,6 +221,19 @@ When final BAMs are retained, look under `02_work/bismark/` for `<Sample_ID>.pro
 
 For DD-MET3 and DD-MET5, `02_work/demux/calling/<library>/calling.json` records barcode calls, thresholds, and diagnostics. DD-MET5 also records a separate abundance review and candidate barcode lists.
 
+### Archive cell-level SNV evidence
+
+For Cabernet with Bismark, set `retention.keep_final_bam` to `true` before processing. Wait for the delivery to complete and leave the project idle. Set `ALOPEX` and `DNA_PROJECT` to absolute paths. Copy `delivery.id` from `03_results/run_manifest.json` into `DELIVERY_ID`.
+
+```bash
+PYTHONPATH="$ALOPEX/core" "$ALOPEX/conda/current/bismark/bin/python" -B -m alopex archive-variants \
+  --project "$DNA_PROJECT" --expected-delivery-id "$DELIVERY_ID"
+```
+
+Use `--library PROJECT_SAMPLE_ID` when more than one library passed. The default covers the whole reference. Use `--bed FILE` to select zero-based half-open intervals. An optional `--forced-sites FILE` TSV takes `chrom`, `pos1`, `ref` and `alt` with one-based positions. Sites without informative cells retain zero support. The archive records evidence for review and does not assign genotypes.
+
+Check `06_downstream/variant_evidence/<project_sample_id>/completion.json` after the command finishes. A matching rerun verifies the archive before reuse. If an older delivery lacks `retained_bam_sha256` for any passing cell, regenerate the delivery from verified inputs with BAM retention enabled.
+
 ---
 
 ## Run downstream notebooks
@@ -252,7 +265,9 @@ To use the lab's split-matrix export, first run [the compact QC notebook](downst
 - `out_dir/singleCpG_high_coverage.h5ad` contains cells with `nCG >= 500_000`.
 - `out_dir/singleCpG_low_coverage.h5ad` contains cells with `nCG < 500_000`.
 
-The notebook skips empty groups and requires unused output filenames. Change `coverage_cutoff` to use a different split. Both matrices retain the sample sheet's cell order and the reference BED's 1-based, end-exclusive feature labels.
+Change `coverage_cutoff` to use a different split. You can select rows, reorder cells and add annotations. Keep the compact QC identity columns, both integer counts (`nCG` and `Sample_Unique_CpG_Sites`) and all `alopex_*` checksums. If `alopex_ncg_sha256` is missing or the counts have changed, rerun compact QC from the published CpG files and reapply your annotations by sample ID.
+
+The notebook skips empty groups and requires unused output filenames. Before publishing either file, it checks the saved counts and cell order, 1-based end-exclusive BED labels, sparse indices, row offsets and observed methylation fractions. If the kernel stops while publishing, rerun the export cell to recover the interrupted group's files. It preserves existing files on other inodes.
 
 ### Register the notebook kernels
 

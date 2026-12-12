@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
-import os
 from numbers import Integral
 from pathlib import Path
 import sys
@@ -12,6 +11,7 @@ import uuid
 _LOADED_MODULE_CODE = sys._getframe().f_code
 
 from . import qc
+from ..config import validate_downstream_reference
 from ..identity import capture_loaded_source_codes, assert_loaded_sources_current, PythonSourceGraph
 from ..paths import CORE_ROOT
 
@@ -125,11 +125,17 @@ def prepare_methyltree_inputs(
             raise ValueError("No cells meet import_nCG_cutoff; no MethylTree outputs were replaced")
         single = run_paths.single_cpg
         schema = qc._require_current_single(run_paths, completed.identity)
+        bed = qc._single_bed(sealed)
+        check_bed = qc._reference_guard(bed, Path(f"{bed}.reference.json"), before_commit=completed.assert_current)
+        binding = validate_downstream_reference(sealed.reference_path, bed, "single-cpg")
+        if binding["files"][bed.name]["sha256"] != schema["input"]["bed_sha256"]:
+            raise ValueError("SingleCpG BED differs from the completed matrix; rerun the QC Processor")
 
         def assert_current():
             assert_loaded_sources_current(_LOADED_SOURCE_CODES)
-            completed.assert_current()
+            check_bed()
 
+        assert_current()
         code = PythonSourceGraph((CORE_ROOT,), loaded_sources=_LOADED_SOURCE_CODES).dependencies(
             ("alopex.downstream.methyltree._sample_info", "alopex.downstream.methyltree._write_csr_subset"))
         provenance = {
@@ -153,12 +159,17 @@ def prepare_methyltree_inputs(
             qc._fsync_file(temporary)
             assert_current()
             qc._invalidate_completion(completion)
-            os.replace(temporary, output)
-            qc._fsync_directory(output_dir)
-            qc._atomic_write_csv(samples, sample_sheet, before_commit=assert_current)
+            check_matrix = qc._replace_checked_output(temporary, output)
+            check_sheet = qc._atomic_write_csv(samples, sample_sheet, before_commit=assert_current)
+
+            def check_export():
+                assert_current()
+                check_matrix()
+                check_sheet()
+
             qc._atomic_write_json({"input": provenance, "h5ad": qc._published_file_binding(output),
                                    "sample_sheet": qc._published_file_binding(sample_sheet)},
-                                  completion, before_commit=assert_current)
+                                  completion, before_commit=check_export)
             return samples, output
         finally:
             temporary.unlink(missing_ok=True)

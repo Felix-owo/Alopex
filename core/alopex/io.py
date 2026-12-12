@@ -17,7 +17,6 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import threading
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -157,43 +156,6 @@ def stat_if_present(path: Path) -> os.stat_result | None:
         else:
             state = candidate.stat()
             return state if candidate == path else None
-
-
-class ExistingFileLocks:
-    """Acquire short-lived exclusive access to the producer's existing lock from a separate kernel. Reject access if the lock file disappears."""
-
-    def __init__(self):
-        self._guard = threading.Lock()
-        self._descriptors: set[int] = set()
-        os.register_at_fork(before=self._guard.acquire, after_in_parent=self._guard.release,
-                            after_in_child=self._close_inherited)
-
-    def _close_inherited(self):
-        # The child closes its own duplicate descriptor. The parent retains ownership of the lock.
-        for descriptor in self._descriptors:
-            os.close(descriptor)
-        self._descriptors.clear()
-        self._guard.release()
-
-    @contextmanager
-    def hold(self, path: Path):
-        owner = os.getpid()
-        with self._guard:
-            descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
-            self._descriptors.add(descriptor)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ValueError(f"Expected an existing regular lock file: {path}")
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError(f"Downstream QC is busy: {path.parent}; retry after the current writer finishes") from exc
-            yield
-        finally:
-            if os.getpid() == owner:
-                with self._guard:
-                    self._descriptors.remove(descriptor)
-                    os.close(descriptor)
 
 
 def project_temporary_parent(destination: str | Path, *, project_dir: str | Path | None = None) -> Path:

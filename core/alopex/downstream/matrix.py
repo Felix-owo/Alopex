@@ -25,6 +25,14 @@ from numba import njit
 SINGLE_CPG_INTERVAL_CONVENTION = "half-open"
 
 
+def _check_observations(indices, values, n_vars):
+    """A stored CpG fraction is a measurement. Only omitted entries represent missing observations."""
+    if indices.dtype.kind not in "iu" or (indices < 0).any() or (indices >= n_vars).any():
+        raise ValueError("CSR indices are outside the reference")
+    if values.dtype.kind not in "fiu" or (values.size and not (values.min() >= 0 and values.max() <= 1)):
+        raise ValueError("CSR methylation fractions must be finite and in [0, 1]")
+
+
 class CSRReader:
     """Slice on-disk CSR arrays directly, keeping the full obsm and feature labels out of memory."""
 
@@ -70,8 +78,7 @@ class CSRReader:
             raise IndexError("CSR row range is outside the matrix")
         lo, hi = map(int, self.indptr[[start, stop]])
         indices, values = self.group["indices"][lo:hi], self.group["data"][lo:hi]
-        if (indices < 0).any() or (indices >= self.n_vars).any():
-            raise ValueError("CSR indices are outside the reference")
+        _check_observations(indices, values, self.n_vars)
         value = sparse.csr_matrix((values, indices, self.indptr[start:stop + 1] - lo), shape=(stop - start, self.n_vars))
         if not value.has_canonical_format:
             raise ValueError("CSR indices must be sorted and unique")
@@ -123,6 +130,7 @@ class CSRWriter:
     def append(self, value):
         if value.shape[1] != self.n_vars or self.rows + value.shape[0] >= len(self.indptr):
             raise ValueError("CSR block shape differs from the output")
+        _check_observations(value.indices, value.data, self.n_vars)
         if not value.has_canonical_format:
             raise ValueError("CSR indices must be sorted and unique")
         stop = self.nnz + value.nnz

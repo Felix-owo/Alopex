@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from . import CSV_NUMERIC_NA
 
 matplotlib = mcolors = plt = ticker = sns = Line2D = PCA = StandardScaler = None
 
@@ -1211,7 +1212,8 @@ def plot_tss_profile(
     """Plot TSS methylation fractions and signal counts with the CSV identities and precision intact. Remove stale plots when there are no observations to display."""
     if isinstance(df_tss, (str, Path)):
         df_tss = pd.read_csv(
-            df_tss, converters=dict.fromkeys(("Sample_ID", "CloneID"), str),
+            df_tss, dtype=dict.fromkeys(("Sample_ID", "CloneID"), str), keep_default_na=False,
+            na_values=dict.fromkeys(("position_coarse", "meth_frac", "count"), CSV_NUMERIC_NA),
             float_precision="round_trip",
         )
     required = {'position_coarse', 'meth_frac', 'CloneID'}
@@ -1906,9 +1908,12 @@ def plot_reads_ncg_slopes(samples, *, category_key="clone_id", sample_num=30):
     _load_plot_dependencies()
     slopes = {}
     for label, group in samples.groupby(category_key, sort=False, observed=True):
-        pairs = group[["reads", "nCG"]].dropna()
+        pairs = group[["reads", "nCG"]].apply(pd.to_numeric, errors="coerce").astype(float)
+        finite = np.isfinite(pairs).all(axis=1)
+        pairs = pairs.loc[finite]
         if sample_num is not None and len(pairs) > sample_num:
-            pairs = pairs.sample(sample_num, random_state=0)
+            # A different order of the same selected cells must yield the same fit.
+            pairs = pairs.set_index(group.loc[finite, "sample"]).sort_index().sample(sample_num, random_state=0)
         if len(pairs) < 2 or pairs["reads"].nunique() < 2:
             continue
         slope, intercept = np.polyfit(pairs["reads"], pairs["nCG"], 1)
@@ -1917,8 +1922,8 @@ def plot_reads_ncg_slopes(samples, *, category_key="clone_id", sample_num=30):
         ax.scatter(pairs["reads"], pairs["nCG"], alpha=0.6)
         x = np.array([pairs["reads"].min(), pairs["reads"].max()])
         ax.plot(x, intercept + slope * x, color=Colors.MEDIAN)
-        correlation = pairs["reads"].corr(pairs["nCG"])
-        title = f"{label} (slope {slope:.4f}, r={correlation:.2f})"
+        correlation = f"{pairs['reads'].corr(pairs['nCG']):.2f}" if pairs["nCG"].nunique() > 1 else "N/A"
+        title = f"{label} (slope {slope:.4f}, r={correlation})"
         ax.set(title=title, xlabel="Input read pairs", ylabel="Covered nuclear CpGs")
         plt.show()
         plt.close(fig)
@@ -1934,9 +1939,16 @@ def plot_reads_ncg_slopes(samples, *, category_key="clone_id", sample_num=30):
 
 def plot_methyltree_qc(df_sample, nCG_cutoff=100000, category_key="clone_id"):
     """Show the coverage, mapping, methylation and spike-in plots from MethylTree QC."""
+    from .methyltree import _count_cutoff
+
     _load_plot_dependencies()
     if df_sample.empty:
         return
+
+    nCG_cutoff = _count_cutoff(nCG_cutoff, "nCG_cutoff")
+    above_cutoff = df_sample["nCG"] > nCG_cutoff
+    if not np.isfinite(df_sample["nCG"]).fillna(False).all() or not df_sample["HQ"].eq(above_cutoff).fillna(False).all():
+        raise ValueError("HQ disagrees with nCG_cutoff. Rerun summarize_raw_qc and save the sample sheet.")
 
     mapping = df_sample["Mapping_efficiency"]
     mapping = mapping[np.isfinite(mapping)].sort_values().reset_index(drop=True)
@@ -1977,20 +1989,18 @@ def plot_methyltree_qc(df_sample, nCG_cutoff=100000, category_key="clone_id"):
     plt.show()
     plt.close(fig)
 
-    hq = df_sample.loc[df_sample["HQ"]]
+    hq = df_sample.loc[above_cutoff]
     labels = {
         "met_rate": "Host methylation fraction",
         "lambda_rate": "Lambda methylation fraction",
         "chrM_rate": "Mitochondrial methylation fraction",
         "pUC19_rate": "pUC19 methylation fraction",
-        "CHG_rate": "CHG methylation fraction",
-        "CpG_rate": "CpG methylation fraction",
         "lambda_nCG": "Covered lambda CpGs",
         "pUC19_nCG": "Covered pUC19 CpGs",
         "chr1_reads_ratio": "chr1 share of CpG coverage",
         "lambda_pUC19_reads_ratio": "Lambda + pUC19 share of CpG coverage",
     }
-    for metric in ("met_rate", "lambda_rate", "chrM_rate", "pUC19_rate", "CHG_rate"):
+    for metric in ("met_rate", "lambda_rate", "chrM_rate", "pUC19_rate"):
         if metric not in hq:
             continue
         measured = hq.loc[np.isfinite(hq[metric])]
@@ -2005,7 +2015,7 @@ def plot_methyltree_qc(df_sample, nCG_cutoff=100000, category_key="clone_id"):
         plt.close(fig)
 
     pairs = (
-        ("CHG_rate", "CpG_rate"), ("lambda_rate", "pUC19_rate"), ("lambda_rate", "CHG_rate"),
+        ("lambda_rate", "pUC19_rate"),
         ("lambda_rate", "met_rate"), ("pUC19_rate", "met_rate"),
         ("lambda_nCG", "lambda_rate"), ("pUC19_nCG", "pUC19_rate"),
     )
@@ -2031,10 +2041,9 @@ def plot_tss_diagnostics(df_tss, df_sample, category_key="clone_id"):
     """Plot up to five cell profiles and the distribution of per-cell TSS scores."""
     _load_plot_dependencies()
     if not df_tss.empty:
-        sample_key = "sample" if "sample" in df_tss else "Sample_ID"
-        samples = df_tss[sample_key].drop_duplicates().head(5)
+        samples = df_tss["Sample_ID"].drop_duplicates().head(5)
         for sample in samples:
-            profile = df_tss.loc[df_tss[sample_key].eq(sample)]
+            profile = df_tss.loc[df_tss["Sample_ID"].eq(sample)]
             fig, ax = plt.subplots(figsize=(6, 4))
             sns.scatterplot(data=profile, x="position_coarse", y="meth_frac", ax=ax)
             ax.set(xlabel="Distance to TSS (bp)", ylabel="Methylation fraction", title=sample)

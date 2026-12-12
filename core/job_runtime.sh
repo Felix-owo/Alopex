@@ -64,21 +64,44 @@ dna_pipeline_scratch_filesystem() {
     fi
 }
 
+# The exclusive demux staging directory and per-job scratch both write to this project filesystem.
+dna_pipeline_check_scratch_space() {
+    local candidate="$1" disk_mb="$2" filesystem required_kb available_kb
+    [[ "$disk_mb" =~ ^[0-9]+$ ]] || {
+        echo "ERROR: invalid scratch request: $disk_mb MiB" >&2
+        return 2
+    }
+    filesystem="$(dna_pipeline_scratch_filesystem "$candidate")" || return $?
+    case "$filesystem" in
+        tmpfs|ramfs|devtmpfs)
+            echo "ERROR: project scratch is memory-backed: path=$candidate filesystem=$filesystem" >&2
+            return 2 ;;
+    esac
+    required_kb=$(((disk_mb * 1024 * 110 + 99) / 100))
+    if ! available_kb="$(set -o pipefail; cd -- "$candidate" && df -Pk . | awk 'END{print $4}')" ||
+       [[ ! "$available_kb" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: cannot determine free space for project scratch: $candidate" >&2
+        return 1
+    fi
+    if (( available_kb < required_kb )); then
+        echo "ERROR: project scratch has insufficient free space: path=$candidate available_kb=$available_kb required_with_margin_kb=$required_kb" >&2
+        return 1
+    fi
+    DNA_PIPELINE_SCRATCH_FILESYSTEM="$filesystem"
+    DNA_PIPELINE_SCRATCH_REQUIRED_KB="$required_kb"
+    DNA_PIPELINE_SCRATCH_AVAILABLE_KB="$available_kb"
+}
+
 # Put scratch for all scientific stages under the current project's 05_tmp.
-# Keep 10% free in the space check. This is a point-in-time check. Fail in place if free space is insufficient.
 dna_pipeline_allocate_scratch() {
     local namespace="$1" group="$2" cell="$3" disk_mb="$4" project_root="${5:-}"
-    local candidate required_kb available_kb filesystem scratch_parent scratch_suffix token
+    local candidate scratch_parent scratch_suffix token
     for token in "$namespace" "$group" "$cell"; do
         [[ -n "$token" && "$token" != . && "$token" != .. && "$token" != *[!A-Za-z0-9_.-]* ]] || {
             echo "ERROR: unsafe scratch path component: $token" >&2
             return 2
         }
     done
-    [[ "$disk_mb" =~ ^[0-9]+$ ]] || {
-        echo "ERROR: invalid scratch request: $disk_mb MiB" >&2
-        return 2
-    }
     [[ -n "$project_root" && "$project_root" == /* && "$project_root" != / ]] || {
         echo "ERROR: an absolute non-root project path is required for scratch" >&2
         return 2
@@ -92,22 +115,7 @@ dna_pipeline_allocate_scratch() {
     # The sentinel keeps trailing newlines in valid project paths. Bind allocation and cleanup to the same physical root.
     candidate="$(cd -P -- "$candidate" && printf '%s.' "$PWD")" || return $?
     candidate="${candidate%.}"
-    filesystem="$(dna_pipeline_scratch_filesystem "$candidate")" || return $?
-    case "$filesystem" in
-        tmpfs|ramfs|devtmpfs)
-            echo "ERROR: project scratch is memory-backed: path=$candidate filesystem=$filesystem" >&2
-            return 2 ;;
-    esac
-    required_kb=$(((disk_mb * 1024 * 110 + 99) / 100))
-    available_kb="$(cd -- "$candidate" && df -Pk . | awk 'END{print $4}')"
-    [[ "$available_kb" =~ ^[0-9]+$ ]] || {
-        echo "ERROR: cannot determine free space for project scratch: $candidate" >&2
-        return 1
-    }
-    if (( available_kb < required_kb )); then
-        echo "ERROR: project scratch has insufficient free space: path=$candidate available_kb=$available_kb required_with_margin_kb=$required_kb" >&2
-        return 1
-    fi
+    dna_pipeline_check_scratch_space "$candidate" "$disk_mb" || return $?
     scratch_parent="$candidate"
     for token in dna_pipeline "$namespace" "$group"; do
         scratch_parent="$scratch_parent/$token"
@@ -121,9 +129,6 @@ dna_pipeline_allocate_scratch() {
     [[ "$scratch_suffix" != *[!A-Za-z0-9_.-]* ]] || scratch_suffix="local.$$"
     DNA_PIPELINE_SCRATCH_DIR="$(mktemp -d "$scratch_parent/$cell.$scratch_suffix.XXXXXX")" || return $?
     DNA_PIPELINE_SCRATCH_BASE="$candidate"
-    DNA_PIPELINE_SCRATCH_FILESYSTEM="$filesystem"
-    DNA_PIPELINE_SCRATCH_REQUIRED_KB="$required_kb"
-    DNA_PIPELINE_SCRATCH_AVAILABLE_KB="$available_kb"
     TMPDIR="$DNA_PIPELINE_SCRATCH_DIR"
     export DNA_PIPELINE_SCRATCH_BASE DNA_PIPELINE_SCRATCH_DIR TMPDIR
 }
