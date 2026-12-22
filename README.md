@@ -326,4 +326,4 @@ Run `bash core/doctor.sh conda --check`, `bash core/doctor.sh demux --check`, or
 
 ## License
 
-Alopex is distributed under the [GPL-3.0 license](LICENSE).
+Alopex is distributed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
